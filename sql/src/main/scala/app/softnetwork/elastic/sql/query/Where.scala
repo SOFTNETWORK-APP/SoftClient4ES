@@ -1647,12 +1647,11 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
       // A null test IS the guard -- guarding it again would render the contradiction
       // `(p == null ? false : (p == null))`. Unreachable from SQL today (`IS NULL` takes a bare
       // name), kept total so a grammar widening cannot ship it.
-      case IS_NULL     => s"$param == null"
-      case IS_NOT_NULL => s"$param != null"
-      case _           =>
+      case op if PainlessNullLogic.isNullTest(op) => PainlessNullLogic.nullTest(param, op)
+      case _                                      =>
         // Never empty: the left operand is a metric, and nothing here handles its NULL.
         val guard = bucketPipelineGuard(None).mkString(" || ")
-        s"($guard ? false : $painlessNot(${bucketPipelineCheck(param)}))"
+        s"(${PainlessNullLogic.unknownIsFalse(guard, s"$painlessNot(${bucketPipelineCheck(param)})")})"
     }
   }
 
@@ -1722,7 +1721,7 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
   private[query] def bucketPipelineGuard(rendering: Option[String]): Seq[String] = {
     val operands = identifier +: maybeValue.toSeq.collect { case id: Identifier => id }
     if (operands.exists(readsNullDecider)) {
-      val nullTest = operator == IS_NULL || operator == IS_NOT_NULL
+      val nullTest = PainlessNullLogic.isNullTest(operator)
       val terms = operands.zipWithIndex.flatMap { case (operand, i) =>
         // a null test reads its operand's value, NULL included
         nullGuardTerms(operand, nullHandled = nullTest && i == 0)
@@ -1901,6 +1900,15 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
     if (context.isEmpty && referencesBucketMetric) return bucketPipelinePainless
     if (context.isEmpty && reducesDateMetrics)
       return s"$painlessNot(${bucketPipelineCheck(identifier.painless(None))})"
+    // 🔴 A null test returns BEFORE any guard and before its operand renders: it is never UNKNOWN,
+    // so the guards below -- which collapse an UNKNOWN comparison to `false` -- must not wrap it.
+    // Wrapped, `n IS NULL` rendered `p == null ? false : (p == null)`, false on every row, so
+    // `CASE WHEN n IS NULL …` never matched in a script field, a filter, a sort, a terms key, a
+    // metric, a HAVING, an ingest processor or a transform. Its rendering is `ISNULL(x)`'s
+    // ([[nullTestPainless]]): `x::T IS NULL` tests `x`, a cast keeping NULL and never making one.
+    // `effectiveOperator`: a NOT folds into the operator (IS NULL <-> IS NOT NULL).
+    if (PainlessNullLogic.isNullTest(effectiveOperator))
+      return nullTestPainless(effectiveOperator, context)
     val (chainRendering, innerLeft) = leftOperand(context)
 
     // The right-hand side is rendered ONCE: `painlessValue` can register a parameter on the context,
@@ -2067,7 +2075,10 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
               if !rightNullable && p == chainRendering &&
                 (implicitComparisonTarget.isEmpty || innerLeft == chainRendering) =>
             if (identifier.nullable)
-              return s"$p == null ? false : $painlessNot(${check(context, utc(p, leftUtc), utc(rightPromoted, rightUtc))})"
+              return PainlessNullLogic.unknownIsFalse(
+                PainlessNullLogic.anyNull(p),
+                s"$painlessNot(${check(context, utc(p, leftUtc), utc(rightPromoted, rightUtc))})"
+              )
             else
               return s"$painlessNot(${check(context, utc(p, leftUtc), utc(rightPromoted, rightUtc))})"
           case _ =>
@@ -2104,6 +2115,10 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
     // sort key, a `terms` script) — a different code path that this method never enters, and which
     // still emits `(param1 == null) ? null : …` (measured: `u` is `null` for the absent row).
     // That is the 21.8 Part C rule, preserved.
+    //
+    // 🔴 The ONE predicate that is never UNKNOWN is the null test (`IS [NOT] NULL`): it decides
+    // NULL itself, so it returned above, before any of these guards (story TF-1b). Every guard
+    // here is spelled by `PainlessNullLogic` (`anyNull` + `unknownIsFalse`), the rule's one owner.
     val needsLeftLocal = leftNullable || !atomic(innerLeft)
     val leftRef =
       if (needsLeftLocal) context.map(_.bindLocal(innerLeft)).getOrElse(innerLeft) else innerLeft
@@ -2127,13 +2142,16 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
       )
         context.map(_.bindLocal(innerRight, "right")).getOrElse(innerRight)
       else innerRight
-    val guards =
+    val guarded =
       Seq(
-        if (leftNullable) Some(s"$leftRef == null") else None,
-        if (rightNullable) Some(s"$rightRef == null") else None
+        if (leftNullable) Some(leftRef) else None,
+        if (rightNullable) Some(rightRef) else None
       ).flatten
-    if (guards.nonEmpty && context.nonEmpty)
-      return s"(${guards.mkString(" || ")} ? false : ($painlessNot(${check(context, utc(leftRef, leftUtc), utc(promotedRight(rightRef, context), rightUtc))})))"
+    if (guarded.nonEmpty && context.nonEmpty)
+      return "(" + PainlessNullLogic.unknownIsFalse(
+        PainlessNullLogic.anyNull(guarded),
+        s"($painlessNot(${check(context, utc(leftRef, leftUtc), utc(promotedRight(rightRef, context), rightUtc))}))"
+      ) + ")"
     // 🔴 INVARIANT (story BIDC-8, review L-11): a statement sequence is legal ONLY with no
     // `PainlessContext`. `Criteria.painless` is spliced into larger expressions -- a `Predicate`
     // joins two renderings with `&&`/`||`, and a `CASE` condition captures one as
@@ -2142,8 +2160,54 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
     // route is the HAVING / bucket-pipeline one, which is never spliced. Gated by
     // `PainlessOperandFormSpec`, which FAILS (14 shapes) if `bindLocal` stops hoisting.
     if (identifier.nullable)
-      return s"def left = $leftRef; left == null ? false : $painlessNot(${check(context, utc("left", leftUtc), utc(rightPromoted, rightUtc))})"
+      return s"def left = $leftRef; " + PainlessNullLogic.unknownIsFalse(
+        PainlessNullLogic.anyNull("left"),
+        s"$painlessNot(${check(context, utc("left", leftUtc), utc(rightPromoted, rightUtc))})"
+      )
     s"$painlessNot${check(context, utc(leftRef, leftUtc), utc(rightPromoted, rightUtc))}"
+  }
+
+  /** The null test `<operand> IS [NOT] NULL` (`op` = [[IS_NULL]] / [[IS_NOT_NULL]]), the ONE
+    * derivation behind `x IS NULL` and `ISNULL(x)` alike (#292): both read the same operand, so
+    * they cannot answer differently.
+    *
+    * The operand is the column itself -- under a context, the parameter that reads it
+    * (`ctx.addParam(identifier)`, the first registration a comparison makes too, so a bare column
+    * keeps every `paramN`). For `x::T` that is the cast's INPUT: a `::` keeps a NULL and never
+    * makes one (`CastOperator.safe = false`), so `x::T IS NULL` is `x IS NULL` -- what
+    * `ISNULL(x::T)` and `WHERE x::T IS NULL` (`must_not exists(x)`) already answered. The cast's
+    * chain is not rendered: it is never read, and in an ingest processor a date cast's parse would
+    * throw on the very NULL the test is asking about.
+    *
+    * A nameless operand (no parameter answers) is bound once and tested: hoisted to the prologue
+    * under a context, a `def left = …;` statement without one -- legal only there (the L-11
+    * invariant above).
+    */
+  protected final def nullTestPainless(
+    op: Operator,
+    context: Option[PainlessContext]
+  ): String = {
+    context match {
+      case Some(ctx) =>
+        ctx.addParam(identifier) match {
+          case Some(p) => return PainlessNullLogic.nullTest(p, op)
+          case _       =>
+        }
+      case _ =>
+    }
+    if (identifier.nullable) {
+      // See the L-11 invariant on `comparisonPainless`: the statement form is legal only with no
+      // context. A named operand makes `addParam` above answer, so this is unreachable under a
+      // context -- but a grammar widening must not be able to ship the statement form, so the
+      // binding is hoisted when there IS somewhere to hoist it to.
+      val rendered = left(context)
+      return context match {
+        case Some(ctx) => PainlessNullLogic.nullTest(ctx.bindLocal(rendered), op)
+        case None      => s"def left = $rendered; ${PainlessNullLogic.nullTest("left", op)}"
+      }
+    }
+    // ONE value: a nameless operand can render `c ? a : b`, which the test would split
+    PainlessNullLogic.nullTest(SQLTypeUtils.asOneValue(left(context)), op)
   }
 
   /** STRUCTURE only: the two operands. The TYPE rule is [[typeError]], asked once the column types
@@ -2472,30 +2536,10 @@ case class IsNullCriteria(identifier: Identifier) extends CriteriaWithConditiona
     } else
       updated
   }
-  override def painless(context: Option[PainlessContext]): String = {
-    context match {
-      case Some(ctx) =>
-        ctx.addParam(identifier) match {
-          case Some(p) => return s"$p == null" // TODO check with not
-          case _       =>
-        }
-      case _ =>
-    }
-    if (identifier.nullable) {
-      // See the L-11 invariant on `Expression.painless`: the statement form is legal only with no
-      // context. `IS NULL` takes a BARE name in the grammar today, so `addParam` above always
-      // answers and this line is unreachable under a context -- but a grammar widening must not be
-      // able to ship the statement form, so the binding is hoisted when there IS somewhere to
-      // hoist it to.
-      val rendered = left(context)
-      return context match {
-        case Some(ctx) => s"${ctx.bindLocal(rendered)} == null"
-        case None      => s"def left = $rendered; left == null"
-      }
-    }
-    // ONE value: a nameless operand can render `c ? a : b`, which the test would split
-    s"${SQLTypeUtils.asOneValue(left(context))} == null"
-  }
+
+  /** The null test `x IS NULL` renders too ([[Expression.nullTestPainless]], #292). */
+  override def painless(context: Option[PainlessContext]): String =
+    nullTestPainless(IS_NULL, context)
 
 }
 
@@ -2517,30 +2561,9 @@ case class IsNotNullCriteria(identifier: Identifier)
       updated
   }
 
-  override def painless(context: Option[PainlessContext]): String = {
-    context match {
-      case Some(ctx) =>
-        ctx.addParam(identifier) match {
-          case Some(p) => return s"$p != null" // TODO check with not
-          case _       =>
-        }
-      case _ =>
-    }
-    if (identifier.nullable) {
-      // See the L-11 invariant on `Expression.painless`: the statement form is legal only with no
-      // context. `IS NULL` takes a BARE name in the grammar today, so `addParam` above always
-      // answers and this line is unreachable under a context -- but a grammar widening must not be
-      // able to ship the statement form, so the binding is hoisted when there IS somewhere to
-      // hoist it to.
-      val rendered = left(context)
-      return context match {
-        case Some(ctx) => s"${ctx.bindLocal(rendered)} != null"
-        case None      => s"def left = $rendered; left != null"
-      }
-    }
-    // ONE value: a nameless operand can render `c ? a : b`, which the test would split
-    s"${SQLTypeUtils.asOneValue(left(context))} != null"
-  }
+  /** The null test `x IS NOT NULL` renders too ([[Expression.nullTestPainless]], #292). */
+  override def painless(context: Option[PainlessContext]): String =
+    nullTestPainless(IS_NOT_NULL, context)
 
 }
 

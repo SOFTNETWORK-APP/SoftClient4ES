@@ -277,11 +277,14 @@ class PainlessResidualsSpec extends AnyFlatSpec with Matchers with TableDrivenPr
     }
   }
 
-  it should "leave a non-temporal CASE on the null-safe ==" in {
-    // `==` is null-safe in Painless, so a numeric candidate needs no `!= null` guard -- only the
-    // binding, which is what keeps a chain from being rendered twice.
+  it should "guard a numeric CASE arm like every other arm" in {
+    // 🔴 Story TF-1b. Painless's `==` does not throw on a `null`, but it answers `null == null`
+    // TRUE where SQL's `NULL = NULL` is UNKNOWN: `CASE n WHEN m` matched a row missing both. So
+    // the numeric / boolean arm takes the `!= null` guard every other arm has; the candidate is
+    // always bound (the binding keeps a chain from being rendered twice), so the redundant guard
+    // of a literal candidate is a `def` test, never a primitive one.
     fieldOf("SELECT CASE n WHEN 1 THEN 1 ELSE 0 END AS c FROM t") should endWith(
-      "def param3 = 1; param2 == param3 ? 1 : 0"
+      "def param3 = 1; param2 != null && param3 != null && param2 == param3 ? 1 : 0"
     )
   }
 
