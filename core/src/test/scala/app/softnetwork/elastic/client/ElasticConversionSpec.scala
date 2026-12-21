@@ -3,9 +3,10 @@ package app.softnetwork.elastic.client
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-import java.time.ZonedDateTime
+import java.time.{LocalDate, LocalDateTime, LocalTime, ZoneId, ZoneOffset, ZonedDateTime}
+import java.time.format.DateTimeFormatter
 import scala.collection.immutable.ListMap
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
 class ElasticConversionSpec extends AnyFlatSpec with Matchers with ElasticConversion {
 
@@ -1616,6 +1617,88 @@ class ElasticConversionSpec extends AnyFlatSpec with Matchers with ElasticConver
     tryParseAsDateTime("1723456789000") shouldBe None
     tryParseAsDateTime("2026/08/06") shouldBe None
     tryParseAsDateTime("v1:2026") shouldBe None
+  }
+
+  // `tryParseAsDateTime` runs its two date-time attempts only on a text holding the separator
+  // `ISO_DATE_TIME` parses as a case-insensitive literal 'T': a date-only text costs one parse, not
+  // three. Pinned: each value of a corpus on both sides of that guard, equal to the unguarded chain
+  // of four attempts; and the premise, through the JDK's own parser: of every char, only 'T' and
+  // 't' separate a date from a time.
+  it should "skip the date-time attempts on a text without a T, with the same values" in {
+    val dt = DateTimeFormatter.ISO_DATE_TIME
+    def unguarded(text: String): Option[Any] =
+      if (text eq null) None
+      else
+        Try(ZonedDateTime.parse(text, dt)).toOption
+          .orElse(Try(LocalDateTime.parse(text, dt)).toOption)
+          .orElse(Try(LocalDate.parse(text, DateTimeFormatter.ISO_DATE)).toOption)
+          .orElse(Try(LocalTime.parse(text, DateTimeFormatter.ISO_TIME)).toOption)
+
+    val at = LocalDateTime.of(2026, 8, 6, 10, 15, 30)
+    val nanos = at.withNano(123456789)
+    val utc = ZoneOffset.UTC
+    val paris = ZoneId.of("Europe/Paris")
+    val corpus: Seq[(String, Option[Any])] = Seq(
+      // date-only: no separator, straight to the date attempt
+      ("2026-08-06", Some(LocalDate.of(2026, 8, 6))),
+      ("2024-02-29", Some(LocalDate.of(2024, 2, 29))),
+      ("0001-01-01", Some(LocalDate.of(1, 1, 1))),
+      ("+10000-01-01", Some(LocalDate.of(10000, 1, 1))),
+      ("-0001-01-01", Some(LocalDate.of(-1, 1, 1))),
+      ("2026-08-06Z", Some(LocalDate.of(2026, 8, 6))),
+      ("2026-08-06+02:00", Some(LocalDate.of(2026, 8, 6))),
+      // date-time, with or without an offset, a zone, a fraction
+      ("2026-08-06T10:15:30", Some(at)),
+      ("2026-08-06T10:15", Some(LocalDateTime.of(2026, 8, 6, 10, 15))),
+      ("2026-08-06T10:15:30.123", Some(at.withNano(123000000))),
+      ("2026-08-06T10:15:30Z", Some(ZonedDateTime.of(at, utc))),
+      ("2026-08-06T10:15:30.123456789Z", Some(ZonedDateTime.of(nanos, utc))),
+      ("2026-08-06T10:15:30+02:00", Some(ZonedDateTime.of(at, ZoneOffset.of("+02:00")))),
+      ("2026-08-06T10:15:30-05:30", Some(ZonedDateTime.of(at, ZoneOffset.of("-05:30")))),
+      ("2026-08-06T10:15:30+02:00[Europe/Paris]", Some(ZonedDateTime.of(at, paris))),
+      // a lower-case separator: the formatter parses it case-insensitively
+      ("2026-08-06t10:15:30", Some(at)),
+      ("2026-08-06t10:15:30Z", Some(ZonedDateTime.of(at, utc))),
+      // time-only: no separator either
+      ("10:15", Some(LocalTime.of(10, 15))),
+      ("10:15:30", Some(LocalTime.of(10, 15, 30))),
+      ("10:15:30.123", Some(LocalTime.of(10, 15, 30, 123000000))),
+      ("10:15:30+01:00", Some(LocalTime.of(10, 15, 30))),
+      // not a temporal, with and without a 'T' / 't'
+      ("2026-08-06 10:15:30", None),
+      ("2026-02-29", None),
+      ("2026-13-45", None),
+      ("2026-08-06T", None),
+      ("2026-08-06Tnoon", None),
+      ("1234-test-x", None),
+      ("1234-abcdef", None),
+      ("12:34:56:78", None),
+      ("-----", None),
+      ("Electronics", None),
+      ("2026/08/06", None),
+      ("1723456789000", None),
+      // empty and short texts
+      (null, None),
+      ("", None),
+      ("T", None),
+      ("t", None),
+      ("2026", None),
+      ("10:1", None)
+    )
+    corpus.foreach { case (text, expected) =>
+      withClue(s"[$text] ") {
+        val parsed = tryParseAsDateTime(text)
+        parsed shouldBe expected
+        parsed.map(_.getClass) shouldBe expected.map(_.getClass)
+        parsed shouldBe unguarded(text)
+      }
+    }
+
+    // the premise: of every char, only 'T' and 't' separate a date from a time
+    val separators = (Char.MinValue to Char.MaxValue).filter { c =>
+      Try(LocalDateTime.parse(s"2026-08-06${c}10:15:30", dt)).isSuccess
+    }
+    separators shouldBe Seq('T', 't')
   }
 
   // -------------------------------------------------------------------------

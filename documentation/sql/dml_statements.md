@@ -187,6 +187,29 @@ Determines:
 - For SELECT: scroll the query and convert rows to JSON; a document holds the SELECT's columns only
   (*since `0.25.0`*: a SELECT of computed columns only also copied every field of the source
   document)
+- The documents are the rows the SELECT answers when it is run on its own: a `GROUP BY`, an
+  aggregate, a `LIMIT` and a window function with a `LIMIT` are read by the one search the query
+  issues, and a `LIMIT` above `max_result_window` (10,000) is paged instead of failing. Within a
+  row:
+  - a computed column, an aggregate and a `constant_keyword` column are written as JSON scalars,
+    never as one-element arrays; a computed key column therefore gives the document id `r1`, not
+    `{0=r1}` or `List(r1)`;
+  - a NULL computed value is an absent key, so a column `DEFAULT` applies to it as it does to a NULL
+    source column and to `VALUES (NULL)`;
+  - a `keyword` or `text` source value is written exactly as stored, even when it looks like a date
+    (`2025-01-06T10:15:30.000+02:00` stays as is; it used to be rewritten
+    `2025-01-06T10:15:30+02:00`), so a key column holding such text gives the document id its exact
+    text;
+  - a `date` or `date_nanos` source value is written as before: an ISO date or date-time in its ISO
+    form (`2025-01-06` stays as is, including a window's DATE `PARTITION BY` column;
+    `2025-01-06T10:15:30.000+02:00` becomes `2025-01-06T10:15:30+02:00`: a zero fraction is
+    dropped), any other text as stored; a target whose date format requires that fraction refuses
+    it;
+  - a dotted column keeps its nested shape (`{"obj": {"a": 1}}`);
+  - a `GROUP BY` date key is written as the query answers it, a timestamp: a target whose date
+    format refuses a time refuses the write;
+  - a window function's `PARTITION BY` column, function or path that the SELECT does not output is
+    not stored.
 
 ### **6. Bulk Insert**
 Uses the Bulk API with:

@@ -31,7 +31,6 @@ import app.softnetwork.elastic.sql.macros.SQLQueryMacros
 import app.softnetwork.elastic.sql.query.{
   Field,
   GroupedRowOrder,
-  Limit,
   MultiSearch,
   SQLAggregation,
   SearchStatement,
@@ -2319,7 +2318,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     *   3. Enrich results with window values
     * }}}
     */
-  private def searchWithWindowEnrichment(
+  private[client] def searchWithWindowEnrichment(
     request: SingleSearch
   )(implicit timestamp: Long, context: ConversionContext): ElasticResult[ElasticResponse] = {
 
@@ -2652,6 +2651,11 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     * the statement keeps it, so the partition columns its base rows carried are dropped after the
     * join, in the projection's one rebuild; elsewhere today's normalization, then `_id` stripped --
     * and the doc values of the partition columns paired by instant, wherever the rows hold them.
+    *
+    * The rows a write stores (the document plan, `HitReading.document`) take the non-strict arm,
+    * which keeps a dotted column's nested shape (`{"obj": {"a": 1}}`): it also drops the `_source`
+    * key of each PARTITION BY path the statement does not output ([[unselectedPartitionKeys]]; none
+    * under `*`), which a computed-only base fetches for the join and the strict arm drops.
     */
   private[client] def windowRowProjection(
     request: SingleSearch,
@@ -2661,7 +2665,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     val keepId = keepsDocumentId(outputFields)
     baseContext match {
       case s: SchemaColumns
-          if s.reading.schema.isDefined && outputFields.nonEmpty &&
+          if !s.reading.document && s.reading.schema.isDefined && outputFields.nonEmpty &&
             !request.select.fieldsWithComputedAliases.exists(HitReading.isStar) =>
         rowNormalizer(outputFields)(
           SchemaColumns(
@@ -2672,16 +2676,43 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
         )
       case _ =>
         val normalize = rowNormalizer(outputFields)(baseContext)
-        val instants = SchemaColumns.instantRowKeys(baseContext)
-        if (instants.isEmpty) {
+        // the internal keys: the partition doc values paired by instant, the as-read keys and,
+        // in the document plan, the `_source` keys of the unselected partition paths (`*` outputs
+        // every key, so it drops none)
+        val dropped = SchemaColumns.instantRowKeys(baseContext) ++ (baseContext match {
+          case s: SchemaColumns
+              if s.reading.document &&
+                !request.select.fieldsWithComputedAliases.exists(HitReading.isStar) =>
+            unselectedPartitionKeys(request, outputFields)
+          case _ => Nil
+        })
+        if (dropped.isEmpty) {
           if (keepId) normalize
           else row => normalize(row) - ElasticConversion.DocumentIdField
         } else {
-          val internal = if (keepId) instants else ElasticConversion.DocumentIdField +: instants
+          val internal = if (keepId) dropped else ElasticConversion.DocumentIdField +: dropped
           row => normalize(row) -- internal
         }
     }
   }
+
+  /** The top-level `_source` keys a window statement's base rows may hold for its PARTITION BY
+    * paths -- each path `PartitionKeys.sourceColumns` names, the ONE list a computed-only base
+    * fetches ([[windowBaseSourceIncludes]]), so a partition naming none (`UPPER(g)`) brings no key
+    * -- that no output column of `request` is, nor lies under (`obj.b` keeps `obj`): what the rows
+    * a write stores drop, as the strict projection drops them for the query. Built once per
+    * statement; empty when every partition path is output.
+    */
+  private def unselectedPartitionKeys(
+    request: SingleSearch,
+    outputFields: Seq[String]
+  ): Seq[String] =
+    PartitionKeys
+      .sourceColumns(request)
+      .map(path => path.takeWhile(_ != '.'))
+      .filter(_.nonEmpty)
+      .distinct
+      .filterNot(top => outputFields.exists(o => o == top || o.startsWith(top + ".")))
 
   /** Enrich a single document with window values
     */
@@ -2793,21 +2824,9 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
   }
 
   // ========================================================================
-  // ROW COMPLETENESS — SCROLL ROUTING (issues #209 / #224)
+  // ROW COMPLETENESS — SCROLL ROUTING (issues #209 / #224): `RowRoute`
   // ========================================================================
 
-  /** True when a row-shaped query must page through scroll instead of the one-shot search:
-    *
-    *   - no `LIMIT` at all (#209): a one-shot search cannot honor "no LIMIT means every row" — with
-    *     no `size` Elasticsearch returns its default 10 hits;
-    *   - an explicit `LIMIT` whose window (`offset + limit`) exceeds
-    *     [[SearchApi.DefaultMaxResultWindow]] (#224): Elasticsearch rejects a one-shot search
-    *     whenever `from + size > index.max_result_window` (default 10,000), so the SAME query would
-    *     fail with `LIMIT 20000` yet succeed with no LIMIT. The window is per-index and not probed
-    *     (a multi-index query has no single window anyway); on an index tuned HIGHER the query
-    *     pages unnecessarily but stays correct — and a >10k one-shot response is better paged
-    *     regardless.
-    */
   /** Story 22.6 — true when at least one leg of a `UNION ALL` cannot be answered one-shot.
     *
     * `_msearch` sends every leg as its own one-shot request, so a row-shaped leg with no bounding
@@ -2818,7 +2837,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     */
   private def unionAllNeedsPerLeg(multiple: MultiSearch): Boolean =
     (this.isInstanceOf[ScrollApi] &&
-    multiple.requests.exists(r => r.returnsRows && requiresScrollPaging(r.limit))) ||
+    multiple.requests.exists(r => RowRoute.ofSearch(r) == RowRoute.Paged)) ||
     multiple.requests.exists(legNeedsRowWork)
 
   /** True when core works on the PARSED rows of `leg` before they are its answer, as it does for
@@ -2892,7 +2911,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
       explodeNested = single.explodeNested
     )
     this match {
-      case scrollApi: ScrollApi if single.returnsRows && requiresScrollPaging(single.limit) =>
+      case scrollApi: ScrollApi if RowRoute.ofSearch(single) == RowRoute.Paged =>
         // A row query is data-bound, not time-bound: every page request below
         // carries its own timeout, so the stream always terminates.
         Await.result(
@@ -2939,24 +2958,37 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
       collection.immutable.Seq(single.sources: _*)
     )
     this match {
-      case scrollApi: ScrollApi if single.returnsRows && requiresScrollPaging(single.limit) =>
+      case scrollApi: ScrollApi if RowRoute.ofSearch(single) == RowRoute.Paged =>
         scrollRows(scrollApi, single, elasticQuery)
       case _ =>
         if (single.windowRowQuery)
           Future.successful(searchWithWindowEnrichment(single))
         else
-          singleSearchAsync(
-            elasticQuery,
-            single.fieldAliases,
-            // an aggregate only the ORDER BY reads is read until the rows are sorted
-            GroupedRowOrder.readAggregations(single),
-            extractOutputFieldNames(single),
-            UnnestScope.rowExplosion(single),
-            rowInvariantsOf(single)
-          )(ec, SchemaColumns.of(single, context, setOperationVersion))
-            .map(_.map(inGroupedRowOrder(single, _)))
+          searchOnce(single, elasticQuery)
     }
   }
+
+  /** The ONE search of a statement answered by one search ([[RowRoute.OneSearch]]): its rows read
+    * in `context` -- by the statement's plan where `context` is native or the document marker
+    * (`SchemaColumns.of`, which hands a plan back unchanged, so a caller holding the plan builds it
+    * once) -- and the groups of a GROUP BY in the order, past the offset and to the count the
+    * statement asks for. Shared by `run`'s async route and by `ScrollApi.scrollWithSchema`, so a
+    * write and the public scroll read the rows the query answers (#293: one body).
+    */
+  private[client] def searchOnce(single: SingleSearch, elasticQuery: ElasticQuery)(implicit
+    ec: ExecutionContext,
+    context: ConversionContext
+  ): Future[ElasticResult[ElasticResponse]] =
+    singleSearchAsync(
+      elasticQuery,
+      single.fieldAliases,
+      // an aggregate only the ORDER BY reads is read until the rows are sorted
+      GroupedRowOrder.readAggregations(single),
+      extractOutputFieldNames(single),
+      UnnestScope.rowExplosion(single),
+      rowInvariantsOf(single)
+    )(ec, SchemaColumns.of(single, context, setOperationVersion))
+      .map(_.map(inGroupedRowOrder(single, _)))
 
   /** The async twin. Sequential futures — same shape, same memory argument. */
   private def unionAllByLegAsync(multiple: MultiSearch, sql: String)(implicit
@@ -3143,14 +3175,6 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
   private[client] def statementSchema(single: SingleSearch): Option[ResultSchema] =
     ResultSchemas.of(single, SetOperationValues.DateReading(setOperationVersion))
 
-  private def requiresScrollPaging(limit: Option[Limit]): Boolean =
-    limit match {
-      case None => true
-      case Some(l) =>
-        l.limit.toLong + l.offset.map(_.offset.toLong).getOrElse(0L) >
-          SearchApi.DefaultMaxResultWindow
-    }
-
   /** Issue #224 — a one-shot search whose `from + size` exceeds `index.max_result_window` is
     * rejected by Elasticsearch with an `illegal_argument_exception` that names neither the SQL
     * `LIMIT` that produced the `size` nor the remedy — and downstream consumers often flatten it
@@ -3225,12 +3249,13 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
   /** Collect the rows of a row-shaped query through the scroll path.
     *
     * The scroll path pages completely (PIT / search_after) and already handles window enrichment
-    * and script fields, so `search` / `searchAsync` route here every row query that
-    * [[requiresScrollPaging]] flags: with no LIMIT the stream is unbounded (every matching row,
-    * #209); with an explicit LIMIT above the one-shot window (#224) the stream is bounded by
-    * `maxDocuments = offset + limit` (enforced by ScrollApi's `.take`) and the first `offset` rows
-    * are dropped client-side — scroll contexts reject `from`, and per-page `size` is the scroll
-    * batch size, so the statement's LIMIT is stripped before translation. Aggregation-shaped
+    * and script fields, so `search` / `searchAsync` route here every row query
+    * [[RowRoute.ofSearch]] pages ([[RowRoute.Paged]]): with no LIMIT the stream is unbounded (every
+    * matching row, #209); with an explicit LIMIT above the one-shot window (#224) the stream is
+    * bounded by `maxDocuments = offset + limit` (enforced by ScrollApi's `.take`) and the first
+    * `offset` rows are dropped client-side — scroll contexts reject `from`, and per-page `size` is
+    * the scroll batch size, so the statement's LIMIT is stripped before translation
+    * (`ScrollApi.pagedWindow`, the ONE helper the paged scroll applies too). Aggregation-shaped
     * queries must never be routed — their result is the aggregation itself, already bounded by an
     * explicit `terms` size.
     */
@@ -3242,24 +3267,23 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     implicit val system: ActorSystem = SearchApi.scrollRoutingSystem
     implicit val ec: ExecutionContext = system.dispatcher
     val sql = elasticQuery.sql.orElse(Option(single.sql))
-    val offset = single.limit.flatMap(_.offset).map(_.offset.toLong).getOrElse(0L)
-    val maxDocuments = single.limit.map(l => offset + l.limit.toLong)
-    val statement = if (single.limit.isEmpty) single else single.copy(limit = None)
+    // #238 — an explicit LIMIT keeps the sequential PIT path (the `.drop(offset)` below needs a
+    // deterministic `_doc` order); the statement's LIMIT is stripped, so ScrollApi's paging never
+    // sees it and the window helper clamps the slices here. The no-LIMIT branch inherits the
+    // configured ceiling (`maxSlices = None`) and pages every row (`maxDocuments = None`).
+    val (statement, config, offset) =
+      scrollApi.pagedWindow(
+        single,
+        scrollApi.defaultScrollConfig.copy(maxDocuments = None, maxSlices = None)
+      )
+    // not `maxDocuments`: on Scala 2.12 a local of a named argument's name above makes the
+    // destructuring val recursive
+    val limitWindow = if (single.limit.isDefined) config.maxDocuments else None
     logger.info(
-      s"▶ Row query ${maxDocuments.fold("without LIMIT")(max => s"with LIMIT window $max above ${SearchApi.DefaultMaxResultWindow}")} — routing through scroll for row completeness:\n${sql
+      s"▶ Row query ${limitWindow.fold("without LIMIT")(max => s"with LIMIT window $max above ${SearchApi.DefaultMaxResultWindow}")} — routing through scroll for row completeness:\n${sql
         .getOrElse(elasticQuery.query)}"
     )
-    // #238 — an explicit LIMIT keeps the sequential PIT path (the `.drop(offset)` below needs a
-    // deterministic `_doc` order); the statement's LIMIT was stripped above, so ScrollApi's own
-    // clamp cannot see it and the clamp must be applied here. The no-LIMIT branch inherits the
-    // configured ceiling (`maxSlices = None`).
-    val (schema, source) = scrollApi.scrollWithSchema(
-      statement,
-      scrollApi.defaultScrollConfig.copy(
-        maxDocuments = maxDocuments,
-        maxSlices = if (single.limit.isDefined) Some(1) else None
-      )
-    )
+    val (schema, source) = scrollApi.scrollWithSchema(statement, config)
     source
       .map(_._1)
       .drop(offset)
@@ -3298,7 +3322,7 @@ object SearchApi {
 
   /** Elasticsearch's default `index.max_result_window`: the ceiling on `from + size` for a one-shot
     * search, identical across ES 6/7/8/9. Row queries whose explicit LIMIT window exceeds it are
-    * routed through scroll (#224) — see [[SearchApi.requiresScrollPaging]]. The actual per-index
+    * routed through scroll (#224) — see [[RowRoute.requiresScrollPaging]]. The actual per-index
     * setting is deliberately NOT probed; an index tuned higher just pages, an index tuned lower
     * keeps its (translated) one-shot rejection below this threshold.
     */

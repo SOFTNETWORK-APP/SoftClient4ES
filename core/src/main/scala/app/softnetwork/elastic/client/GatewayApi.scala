@@ -149,7 +149,10 @@ class SearchExecutor(api: ScrollApi with SearchApi, logger: Logger)
       // SingleSearch → SCROLL
       // ============================
       case single: SingleSearch =>
-        if (single.limit.isDefined || single.fields.isEmpty) {
+        // the door `RowRoute.streams` names: a bounded or aggregate statement is answered whole,
+        // a statement with no LIMIT streams page by page -- the route `ScrollApi.scrollWithSchema`
+        // composes with `RowRoute.ofSearch`, so a write reads the rows this door answers
+        if (!RowRoute.streams(single)) {
           logger.info(s"▶ Executing classic search on index ${single.from.tables.mkString(",")}")
           api.searchAsync(single) map {
             case ElasticSuccess(results) =>

@@ -66,10 +66,19 @@ private[client] object MultiValued {
   *   - `instants`: SCHEMA-2b -- on the base side of a window statement, each partition column
   *     paired by instant (`PartitionKeys.instantColumns`): its hit `fields` entry (the
   *     `epoch_millis` doc value the base query asks) by the row key it is read under
-  *     (`PartitionKeys.instantKey`), beside the column's stored `_source` value.
+  *     (`PartitionKeys.instantKey`), beside the column's stored `_source` value;
+  *   - `document`: the DOCUMENT plan of the rows a write stores (`DocumentContext`): every
+  *     `_source` key read as stored -- no `ignoredReaders`, `listPaths` or `inner` reader, and a
+  *     `source` reader only for a carried partition column not paired by instant and for a column
+  *     mapped as a date, at any depth (`HitReading.storedDateReaders`) --, each computed column and
+  *     doc value by its type (`scripted`), never strict nor `*`-folded, a dotted column kept
+  *     nested;
+  *   - `storedText`: TF-1a (D-TF-16) -- the document plan of a statement whose mapping is known
+  *     writes a `_source` key it has no reader for as its stored text, at every depth (a keyword, a
+  *     text: no temporal inference); a date-mapped one has its reader, typed as 0.25.0 read it.
   *
-  * A key the plan does not hold is read as it always was (`ElasticConversion.jsonNodeToAny`). Built
-  * ONCE per statement: per row, only the readers run.
+  * A key the plan does not hold is read as it always was (`ElasticConversion.jsonNodeToAny`), but
+  * under `storedText`. Built ONCE per statement: per row, only the readers run.
   */
 private[client] final class HitReading(
   val schema: Option[ResultSchema],
@@ -85,7 +94,9 @@ private[client] final class HitReading(
   private[client] val listPaths: java.util.HashMap[String, Array[HitReading.ListPath]] =
     new java.util.HashMap[String, Array[HitReading.ListPath]](),
   private[client] val asReadKeys: java.util.HashMap[String, String] =
-    new java.util.HashMap[String, String]()
+    new java.util.HashMap[String, String](),
+  private[client] val document: Boolean = false,
+  private[client] val storedText: Boolean = false
 ) {
 
   /** Whether a hit's `_ignored` must be read (D8): the plan reads some top-level `_source` key of a
@@ -186,6 +197,89 @@ private[client] object HitReading {
       (if (readsNanos(c)) Set(path) else Set.empty[String]) ++
       nanosPaths(c.multiFields, s"$path.")
     }.toSet
+
+  /** TF-1a (D-TF-16) -- whether `column` is mapped as a date (`date` / `date_nanos`: a SQL DATE,
+    * TIMESTAMP or TIME). The document plan reads its `_source` value typed, as 0.25.0 read it, and
+    * any other value as its stored text: text exact, dates typed.
+    */
+  private[client] def storesDate(column: Column): Boolean =
+    column.dateNanos || column.mappingType == "date"
+
+  /** Whether `column` holds fields of its own in `_source`: an object, or a nested list. */
+  private def holdsFields(column: Column): Boolean =
+    column.multiFields.nonEmpty &&
+    (column.mappingType == "object" || column.mappingType == "nested")
+
+  /** TF-1a (D-TF-16) -- the date fields an object or nested column holds, as the document plan
+    * reads its `_source` value ([[ElasticConversion.storedTyped]]): `dates`, each one by its path
+    * relative to the column (`at`, and `in.at` for a flat dotted key of an object under it), and
+    * `under`, each object under the column that holds one, by its relative path.
+    */
+  private[client] final class StoredDates(
+    val dates: java.util.HashSet[String],
+    val under: java.util.HashMap[String, StoredDates]
+  )
+
+  /** The [[StoredDates]] of `column`, `null` when it holds no date field. Built once per plan. */
+  private[client] def storedDates(column: Column): StoredDates =
+    if (!holdsFields(column)) null
+    else {
+      val dates = new java.util.HashSet[String]()
+      val under = new java.util.HashMap[String, StoredDates]()
+      column.multiFields.foreach { f =>
+        if (storesDate(f)) dates.add(f.name)
+        else {
+          val inner = storedDates(f)
+          if (inner ne null) {
+            under.put(f.name, inner)
+            // a flat dotted key (`{"in.at": ...}`) names the same field
+            val di = inner.dates.iterator()
+            while (di.hasNext) dates.add(s"${f.name}.${di.next()}")
+            val ui = inner.under.entrySet().iterator()
+            while (ui.hasNext) {
+              val e = ui.next()
+              under.put(s"${f.name}.${e.getKey}", e.getValue)
+            }
+          }
+        }
+      }
+      if (dates.isEmpty) null else new StoredDates(dates, under)
+    }
+
+  /** TF-1a (D-TF-16) -- the `_source` readers of the document plan, by top-level key: each column
+    * of `columns` mapped as a date by `typed` (0.25.0's reading, `Readers.asRead`: its typed value,
+    * which the write prints as 0.25.0 printed it, so a target that took 0.25.0's write takes this
+    * one); each object or nested column holding one by [[ElasticConversion.storedTyped]] (its date
+    * fields typed, any other value as its stored text), under its own key and under the flat dotted
+    * key `_source` may spell a field of it with. A column holding no date has no reader: the plan
+    * writes its value as its stored text. Built once per plan.
+    */
+  private[client] def storedDateReaders(
+    columns: Seq[Column],
+    typed: JsonNode => Any,
+    aliases: ListMap[String, String]
+  ): Seq[(String, JsonNode => Any)] = {
+    def holding(dates: StoredDates): JsonNode => Any =
+      node => ElasticConversion.storedTyped(node, dates, aliases)
+    columns.flatMap { c =>
+      if (storesDate(c)) List(c.name -> typed)
+      else {
+        val dates = storedDates(c)
+        if (dates eq null) Nil
+        else {
+          val readers = ListBuffer[(String, JsonNode => Any)](c.name -> holding(dates))
+          val di = dates.dates.iterator()
+          while (di.hasNext) readers += s"${c.name}.${di.next()}" -> typed
+          val ui = dates.under.entrySet().iterator()
+          while (ui.hasNext) {
+            val e = ui.next()
+            readers += s"${c.name}.${e.getKey}" -> holding(e.getValue)
+          }
+          readers.toList
+        }
+      }
+    }
+  }
 
   /** SCHEMA-17 fix R-172 (A-201) -- the Elasticsearch kinds, beside the dates (read by their
     * format), that take `ignore_malformed`: a value of them the hit's `_ignored` names was refused
@@ -542,6 +636,15 @@ private[client] object HitReading {
     *   decision, taken as it is): each one's hit `fields` entry -- its `epoch_millis` doc value --
     *   read under `PartitionKeys.instantKey` and kept by the strict projection; its `_source` value
     *   stays as stored.
+    * @param document
+    *   TF-1a (D6) -- the DOCUMENT plan of the rows a write stores (`DocumentContext`): each
+    *   `_source` key written as stored -- text exact, dates typed (D-TF-16): a keyword or a text as
+    *   its own text, never re-read as a temporal; a column mapped as a date, at any depth, as
+    *   0.25.0 read it ([[storedDateReaders]]), so a target that took 0.25.0's write takes it; a
+    *   dotted column in its nested shape --, but each carried column NOT paired by instant, which
+    *   keeps its typed reader for the window join; no inner-hit reader; each computed column and
+    *   doc value read by its type, as for the query; never strict, never `*`-folded. With no schema
+    *   (D7), every `_source` key is read as 0.25.0 and the query read it.
     */
   def of(
     single: SingleSearch,
@@ -549,7 +652,8 @@ private[client] object HitReading {
     multiValued: MultiValued = Default,
     elements: Set[String] = Set.empty,
     carried: Seq[Bucket] = Nil,
-    instants: Set[String] = Set.empty
+    instants: Set[String] = Set.empty,
+    document: Boolean = false
   ): HitReading = {
     // each item's and each mapped column's type, computed ONCE per statement: the schema and the
     // readers read the same value; so do the date formats and routes, built once by `dates`
@@ -616,7 +720,9 @@ private[client] object HitReading {
       onIgnored.foreach(ignoredReaders.put(key, _))
     }
     single.schema.foreach { table =>
-      if (star)
+      // the document plan reads no `_source` key by the query's readers: `*` writes each as
+      // stored (a date as 0.25.0 read it, below)
+      if (star && !document)
         table.columns.foreach { c =>
           if (!source.containsKey(c.name) && !indexed.contains(c.name))
             put(c.name, columnTypeOf(c), keepUnder(c.name))
@@ -644,7 +750,7 @@ private[client] object HitReading {
           // as a temporal, Elasticsearch's array kept
           else if (t.sqlType == SQLTypes.Varchar) scripted.put(name, readers.textAsRead)
         }
-      } else if (!id.nested && id.name.nonEmpty && single.schema.isDefined) {
+      } else if (!document && !id.nested && id.name.nonEmpty && single.schema.isDefined) {
         val name = id.name
         val t = typeOf(f)
         val dot = name.indexOf('.')
@@ -712,6 +818,9 @@ private[client] object HitReading {
           val id = b.identifier
           val name = id.name
           if (id.nested || id.functions.nonEmpty || name.isEmpty || name.indexOf('.') >= 0) None
+          // TF-1a (D6) -- the document plan keeps the stored text of a column paired by instant:
+          // the join reads its doc value (`instants`), the target receives the text it stored
+          else if (document && instants.contains(name)) Some(name)
           else {
             val t = MultiSearch.partitionType(b)
             t.sqlType match {
@@ -726,6 +835,15 @@ private[client] object HitReading {
             Some(name)
           }
         }
+    // TF-1a (D-TF-16) -- text exact, dates typed: the document plan reads each column mapped as a
+    // date, at any depth, as 0.25.0 read it, and writes every other `_source` value as its stored
+    // text (`storedText`)
+    if (document)
+      single.schema.foreach { table =>
+        storedDateReaders(table.columns, readers.asRead, aliases).foreach { case (key, reader) =>
+          if (!source.containsKey(key) && !indexed.contains(key)) source.put(key, reader)
+        }
+      }
     // SCHEMA-2b -- each carried column paired by instant: its `epoch_millis` doc value, under its
     // own row key (never over the stored value). `instants` is the statement's ONE decision
     // (`PartitionKeys.instantColumns`), the window aggregation's too: taken as it is
@@ -734,7 +852,7 @@ private[client] object HitReading {
       instants.foreach(name => instantKeys.put(name, PartitionKeys.instantKey(name)))
     // UNNEST element fields, by inner hit; a column with an element conversion keeps its raw value
     val inner: Map[String, java.util.HashMap[String, JsonNode => Any]] =
-      if (single.schema.isEmpty) Map.empty
+      if (single.schema.isEmpty || document) Map.empty
       else
         (single.nestedHitsMappings ++ UnnestScope.rowExplosion(single)).flatMap {
           case (hit, mappings) =>
@@ -756,7 +874,7 @@ private[client] object HitReading {
             if (byField.isEmpty) None else Some(hit -> byField)
         }
     val strict =
-      schema.isDefined && !single.windowRowQuery && single.sqlAggregations.isEmpty &&
+      !document && schema.isDefined && !single.windowRowQuery && single.sqlAggregations.isEmpty &&
       GroupedRowOrder.of(single).isEmpty && !fields.exists(isStar)
     // `_id` when it is kept, and every inner hit the row explosion reads AFTER the scroll's
     // normalizer -- an UNNEST its WHERE filters per element included (`UnnestScope.rowExplosion`)
@@ -786,11 +904,13 @@ private[client] object HitReading {
       ignoredReaders,
       strict,
       keep,
-      star && schema.isDefined && fields.forall(isStar),
+      !document && star && schema.isDefined && fields.forall(isStar),
       flatReaders,
       instantKeys,
       listPaths,
-      asReadKeys
+      asReadKeys,
+      document,
+      document && single.schema.isDefined
     )
   }
 

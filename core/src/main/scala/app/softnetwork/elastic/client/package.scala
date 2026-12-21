@@ -606,11 +606,12 @@ package object client extends SerializationApi {
 
   case object EntityContext extends ConversionContext
 
-  /** SCHEMA-12 (D13) — the rows an INSERT ... SELECT writes as DOCUMENTS. Native everywhere (every
-    * `context match` reads it as `NativeContext`), but an un-aliased dotted column is not read
-    * through its nested path: a document is not a SQL row, and core's ingest scripts read a dotted
-    * column as `ctx.obj?.a`, so a document keeps the shape it was read in: a nested source stays
-    * nested (`{"obj": {"a": 1}}`; the row's null `obj.a` cell is not written).
+  /** SCHEMA-12 (D13) — the marker of the rows an INSERT ... SELECT or a CREATE TABLE ... AS SELECT
+    * writes as DOCUMENTS. [[SchemaColumns.of]] builds the statement's DOCUMENT plan for it
+    * (`HitReading.document`): the rows the query answers, each `_source` key as stored -- a
+    * document is not a SQL row, and core's ingest scripts read a dotted column as `ctx.obj?.a`, so
+    * a nested source stays nested (`{"obj": {"a": 1}}`; the row's null `obj.a` cell is not written)
+    * and a date keeps the text its target's format accepts --, each computed value by its type.
     */
   private[client] case object DocumentContext extends ConversionContext
 
@@ -639,7 +640,8 @@ package object client extends SerializationApi {
 
   private[client] object SchemaColumns {
 
-    /** `context` for the rows of `single`: [[SchemaColumns]] when it is native, `context` itself
+    /** `context` for the rows of `single`: [[SchemaColumns]] when it is native, or the document
+      * marker ([[DocumentContext]]: the document plan, `HitReading.document`), `context` itself
       * otherwise. Its dates -- and the conversion of each bare UNNEST element column `single`
       * projects (`ElementConversions`) -- are read as the Elasticsearch `version` reads them, asked
       * only when a date is read.
@@ -659,7 +661,7 @@ package object client extends SerializationApi {
       instants: SetOperationValues.DateReading => Set[String]
     ): ConversionContext =
       context match {
-        case NativeContext =>
+        case NativeContext | DocumentContext =>
           // ONE date reading per statement: each date format built once, for every reader
           val dates = SetOperationValues.DateReading(version)
           val elements = ElementConversions.of(single, dates)
@@ -668,7 +670,8 @@ package object client extends SerializationApi {
               single,
               dates,
               HitReading.multiValuedFor(single, dates.elasticVersion),
-              elements.keySet
+              elements.keySet,
+              document = context == DocumentContext
             ),
             single.doubleKeyLevels
           )(elements, AggregateReading.of(single, dates, instants(dates)))
@@ -681,8 +684,8 @@ package object client extends SerializationApi {
       * (`HitReading.of(carried)`), so the base row holds the partition key the window values are
       * joined on -- a column paired by instant (`PartitionKeys.instantColumns`, the set
       * [[ofWindowAggregation]] reads too) by its `epoch_millis` doc value too
-      * (`HitReading.of(instants)`, which the base request asks); `context` itself when it is not
-      * native.
+      * (`HitReading.of(instants)`, which the base request asks); the document plan under
+      * [[DocumentContext]]; `context` itself otherwise.
       */
     def ofWindowBase(
       request: SingleSearch,
@@ -691,7 +694,8 @@ package object client extends SerializationApi {
       version: => Option[String]
     ): ConversionContext =
       context match {
-        case NativeContext =>
+        case NativeContext | DocumentContext =>
+          val document = context == DocumentContext
           val dates = SetOperationValues.DateReading(version)
           val elements = ElementConversions.of(base, dates)
           SchemaColumns(
@@ -701,7 +705,8 @@ package object client extends SerializationApi {
               HitReading.multiValuedFor(base, dates.elasticVersion),
               elements.keySet,
               request.windowFunctions.flatMap(_.buckets),
-              PartitionKeys.instantColumns(request, dates)
+              PartitionKeys.instantColumns(request, dates, document),
+              document
             ),
             base.doubleKeyLevels
           )(elements)
@@ -719,7 +724,12 @@ package object client extends SerializationApi {
       context: ConversionContext,
       version: => Option[String]
     ): ConversionContext =
-      read(aggRequest, context, version, dates => PartitionKeys.instantColumns(request, dates))
+      read(
+        aggRequest,
+        context,
+        version,
+        dates => PartitionKeys.instantColumns(request, dates, context == DocumentContext)
+      )
 
     /** The partition columns' doc values the base query of a window statement read in `context`
       * asks (`PartitionKeys.withInstantDocValues`), sorted; none elsewhere.

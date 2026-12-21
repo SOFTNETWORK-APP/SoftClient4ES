@@ -606,8 +606,9 @@ trait ElasticConversion {
     *     (see [[ElasticConversion.NestedPathColumns]]);
     *   - a qualifying path that is also an aliased source reads its alias's value (A-6).
     *
-    * `None` when nothing qualifies, and under [[DocumentContext]]: an INSERT ... SELECT writes
-    * documents, not SQL rows, and keeps main's document shape (D13).
+    * `None` when nothing qualifies, and in the document plan (`HitReading.document`, built for
+    * [[DocumentContext]]): an INSERT ... SELECT writes documents, not SQL rows, and keeps main's
+    * document shape (D13).
     */
   private[client] def nestedPathColumns(
     sourceFields: Seq[String],
@@ -615,7 +616,7 @@ trait ElasticConversion {
     nestedHits: Map[String, Seq[(String, String)]]
   )(implicit context: ConversionContext): Option[ElasticConversion.NestedPathColumns] =
     context match {
-      case DocumentContext => None
+      case s: SchemaColumns if s.reading.document => None
       case _ =>
         val aliasValues: Set[String] = fieldAliases.values.toSet
         val unnestOutputs: Set[String] = nestedHits.valuesIterator.flatMap(_.map(_._2)).toSet
@@ -672,10 +673,10 @@ trait ElasticConversion {
     }
 
   /** SCHEMA-12 — `project`, preceded by the reader of the projection's un-aliased dotted columns
-    * ([[nestedPathColumns]]). Returns the `project` INSTANCE itself when nothing qualifies, or
-    * under [[DocumentContext]], so a statement without such a column runs the projection it ran
-    * before, and no per-row work is added (D7). The only way core builds a row from hits against a
-    * projection: `jsonToRows`' tail (hit rows) and `ScrollApi.scroll`'s normalizer.
+    * ([[nestedPathColumns]]). Returns the `project` INSTANCE itself when nothing qualifies, or in
+    * the document plan, so a statement without such a column runs the projection it ran before, and
+    * no per-row work is added (D7). The only way core builds a row from hits against a projection:
+    * `jsonToRows`' tail (hit rows) and `ScrollApi.scroll`'s normalizer.
     */
   private[client] def withNestedPaths(
     sourceFields: Seq[String],
@@ -714,8 +715,10 @@ trait ElasticConversion {
     }
   }
 
-  /** The hits of a statement read in a context that types none of its values (an entity, a
-    * document, a window-enriched statement): every value as `jsonNodeToAny` reads it.
+  /** The hits of a statement read in a context that types none of its values (an entity, a context
+    * with no plan): every value as `jsonNodeToAny` reads it. A document's hits are read by its plan
+    * (`HitReading.document`), whose `_source` keys are read as stored: text exact, dates typed
+    * (D-TF-16).
     */
   private def parseHitsAsRead(
     hits: List[JsonNode],
@@ -821,7 +824,8 @@ trait ElasticConversion {
 
   /** A hit's `_source` through the plan (D4): a key it holds by its reader, a flat dotted key under
     * `*` folded into its mapped parent (a non-null flat value wins, A-3), an unmapped key under `*`
-    * dropped, any other key as read.
+    * dropped, any other key as read -- under the document plan of a mapped statement as its stored
+    * text ([[storedValue]]; a date-mapped key has its reader, `HitReading.storedDateReaders`).
     */
   private def readSource(
     node: JsonNode,
@@ -834,6 +838,9 @@ trait ElasticConversion {
     // SCHEMA-6 (A-26) -- the selected paths of a parent read whole that holds a list of objects
     var collectedPaths: ListBuffer[(String, Any)] = null
     val listPaths = reading.listPaths
+    // TF-1a (A-2, D-TF-16) -- one decision per hit: the document plan of a mapped statement writes
+    // a key it has no reader for as its stored text (a date-mapped key has one)
+    val storedText = reading.storedText
     val it = node.properties().iterator()
     while (it.hasNext) {
       val e = it.next()
@@ -873,7 +880,10 @@ trait ElasticConversion {
           if (folds eq null) folds = ListBuffer.empty
           folds += ((parent, key, e.getValue))
         } else if (!reading.star)
-          entries += fieldAliases.getOrElse(key, key) -> jsonNodeToAny(e.getValue, fieldAliases)
+          entries += fieldAliases.getOrElse(key, key) -> (
+            if (storedText) storedValue(e.getValue, fieldAliases)
+            else jsonNodeToAny(e.getValue, fieldAliases)
+          )
       }
     }
     val read = entries.result()
@@ -896,6 +906,72 @@ trait ElasticConversion {
         }
       }
   }
+
+  /** TF-1a (A-2, D-TF-16) -- a `_source` value the document plan has no reader for, as a write
+    * stores it: the shape of [[jsonNodeToAny]] (a number, a boolean, a list, a map whose keys
+    * `fieldAliases` names), except that a text is its own text at every depth, never re-read as a
+    * temporal ([[tryParseAsDateTime]]). The target receives the text its source stored -- a
+    * date-like keyword's fraction and offset included, as the query answers it -- and no row pays
+    * the temporal parse attempts. A field mapped as a date never reaches it: it has its reader
+    * (`HitReading.storedDateReaders`, [[storedTyped]]).
+    */
+  private[client] def storedValue(node: JsonNode, fieldAliases: ListMap[String, String]): Any =
+    if (node == null || node.isNull) null
+    else if (node.isTextual) node.asText()
+    else if (node.isNumber) node.numberValue()
+    else if (node.isBoolean) node.booleanValue()
+    else if (node.isArray) {
+      val values = ListBuffer.empty[Any]
+      val it = node.elements()
+      while (it.hasNext) values += storedValue(it.next(), fieldAliases)
+      values.toList
+    } else if (node.isObject) {
+      val entries = ListMap.newBuilder[String, Any]
+      val it = node.properties().iterator()
+      while (it.hasNext) {
+        val e = it.next()
+        entries += fieldAliases.getOrElse(e.getKey, e.getKey) -> storedValue(
+          e.getValue,
+          fieldAliases
+        )
+      }
+      entries.result()
+    } else node.asText()
+
+  /** TF-1a (D-TF-16) -- the `_source` value of an object or nested column holding date fields
+    * (`dates`), as the document plan writes it: each date field as 0.25.0 read it
+    * ([[jsonNodeToAny]], its typed value, which the write prints as 0.25.0 printed it), every other
+    * value as its stored text ([[storedValue]]); a list, element by element. Text exact, dates
+    * typed, at every depth.
+    */
+  private[client] def storedTyped(
+    node: JsonNode,
+    dates: HitReading.StoredDates,
+    fieldAliases: ListMap[String, String]
+  ): Any =
+    if (node == null || node.isNull) null
+    else if (node.isArray) {
+      val values = ListBuffer.empty[Any]
+      val it = node.elements()
+      while (it.hasNext) values += storedTyped(it.next(), dates, fieldAliases)
+      values.toList
+    } else if (node.isObject) {
+      val entries = ListMap.newBuilder[String, Any]
+      val it = node.properties().iterator()
+      while (it.hasNext) {
+        val e = it.next()
+        val key = e.getKey
+        val value =
+          if (dates.dates.contains(key)) jsonNodeToAny(e.getValue, fieldAliases)
+          else {
+            val under = dates.under.get(key)
+            if (under ne null) storedTyped(e.getValue, under, fieldAliases)
+            else storedValue(e.getValue, fieldAliases)
+          }
+        entries += fieldAliases.getOrElse(key, key) -> value
+      }
+      entries.result()
+    } else storedValue(node, fieldAliases)
 
   /** A hit's `fields` through the plan: a computed column's entry by its reader (one value, not
     * Elasticsearch's array), any other entry as read.
@@ -1715,15 +1791,32 @@ trait ElasticConversion {
     }
   }
 
-  /** Try to parse a string as ZonedDateTime, LocalDateTime, LocalDate or LocalTime
+  /** Whether `text` can be a date-time: `ISO_DATE_TIME` parses the separator between the date and
+    * the time as the literal 'T', case-insensitively, and only 'T' and 't' match it (pinned in
+    * `ElasticConversionSpec`). A text holding neither, a date-only text included, can only be a
+    * date or a time.
+    */
+  private def mayBeDateTime(text: String): Boolean =
+    text.indexOf('T') >= 0 || text.indexOf('t') >= 0
+
+  /** Try to parse a string as ZonedDateTime, LocalDateTime, LocalDate or LocalTime.
+    *
+    * The two date-time attempts run only when the text can be one ([[mayBeDateTime]]): a date-only
+    * text goes straight to its `LocalDate` parse instead of paying two failed date-time parses
+    * first. Same values, the attempts that are skipped cannot succeed.
     */
   def tryParseAsDateTime(text: String): Option[Any] = {
     if ((text eq null) || !looksLikeTemporal(text)) None
-    else
-      Try(ZonedDateTime.parse(text, isoDateTimeFormatter)).toOption
-        .orElse(Try(LocalDateTime.parse(text, isoDateTimeFormatter)).toOption)
+    else {
+      val dateTime: Option[Any] =
+        if (mayBeDateTime(text))
+          Try(ZonedDateTime.parse(text, isoDateTimeFormatter)).toOption
+            .orElse(Try(LocalDateTime.parse(text, isoDateTimeFormatter)).toOption)
+        else None
+      dateTime
         .orElse(Try(LocalDate.parse(text, isoDateFormatter)).toOption)
         .orElse(Try(LocalTime.parse(text, isoTimeFormatter)).toOption)
+    }
   }
 
   private def parseDoubleOpt(s: String): Option[Double] = Try(s.toDouble).toOption
