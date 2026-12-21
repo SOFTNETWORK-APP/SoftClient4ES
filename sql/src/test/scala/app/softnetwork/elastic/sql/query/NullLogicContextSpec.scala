@@ -27,9 +27,9 @@ import org.scalatest.matchers.should.Matchers
   * ([[PainlessNullLogic]], A-TF4).
   *
   *   - A null test (`IS [NOT] NULL`) is never UNKNOWN, so it is never placed under a null guard: `p
-  *     == null ? false : (p == null)` was `false` on every row (C3).
+  * == null ? false : (p == null)` was `false` on every row (C3).
   *   - Every arm of a simple `CASE e WHEN c` compares KNOWN operands only: Painless answers `null
-  *     == null` TRUE where SQL's `NULL = NULL` is UNKNOWN (C4).
+  * == null` TRUE where SQL's `NULL = NULL` is UNKNOWN (C4).
   *   - Contexts differ in how they ACCESS a column, never in the rule (A-TF3): `x IS NULL` renders
   *     what `ISNULL(x)` renders, bare or cast, with no context and under a query, an ingest
   *     processor and a transform.
