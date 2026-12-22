@@ -15,6 +15,15 @@ The **Scroll API** provides efficient streaming access to large result sets from
 - **Memory-efficient streaming** for large datasets
 - **Configurable batch sizes** and limits
 
+**Which rows.** `scroll` streams the rows `run` answers for the same statement. A statement with
+aggregations (a `GROUP BY` or a global aggregate), a `LIMIT` within `max_result_window` (10,000) and
+a window function with such a `LIMIT` are read by the ONE search `run` issues: no scroll context
+and no PIT are opened, `maxDocuments` still bounds the stream, and every row carries one
+`ScrollMetrics` (one batch, one slice). Every other statement is paged by the strategies below; a
+`LIMIT` above `max_result_window` is paged sequentially, bounded at `offset + limit` rows. The typed
+`scrollAs` / `scrollAsUnchecked` answer the entities `searchAs` / `searchAsUnchecked` answer, and an
+`INSERT ... AS SELECT` or `CREATE TABLE ... AS SELECT` stores these rows.
+
 **Dependencies:**
 - Requires `SearchApi` for query execution
 - Requires Akka Streams for reactive streaming
@@ -42,7 +51,11 @@ The **Scroll API** provides efficient streaming access to large result sets from
 
 ### Scrolling Strategies
 
-The API automatically selects the best strategy based on your query and the Elasticsearch version:
+The API automatically selects the best strategy based on your query and the Elasticsearch version.
+It applies to the statements that are paged (see [Which rows](#overview)): a statement with
+aggregations, or with a `LIMIT` within `max_result_window`, is read by one search instead; the
+"Classic scroll" rows below are reached by a paged statement whose query body still carries
+aggregations.
 
 **Strategy Selection Matrix:**
 
@@ -156,7 +169,7 @@ clock improve when shards and nodes are added.
 |-----------|--------|
 | Strategy is not PIT + search_after (aggregations, classic scroll opt-out, ES < 7.12) | 1 |
 | The statement has an `ORDER BY` (AST or JSON `sort`) | 1 |
-| The statement has an explicit `LIMIT` (incl. the `LIMIT > max_result_window` route) | 1 |
+| The statement has an explicit `LIMIT` above `max_result_window` (a `LIMIT` within it is read by one search, no PIT) | 1 |
 | Effective ceiling `maxSlices.getOrElse(elastic.scroll.max-slices)` is `<= 1` | 1 |
 | ES < 7.15 (PIT without slicing) | 1 |
 | Otherwise | `max(1, min(Σ number_of_shards of the resolved indices, ceiling))` |
@@ -268,7 +281,8 @@ measured.
 
 ### Classic Scroll
 
-**Best for:** Queries with aggregations, consistent snapshots required
+**Best for:** Consistent snapshots, clusters without PIT (a statement with aggregations is read by
+one search, see [Which rows](#overview))
 
 **Advantages:**
 - ✅ Supports aggregations
@@ -283,7 +297,7 @@ measured.
 - ⚠️ Limited deep pagination
 
 ```scala
-// Automatically used when aggregations are present
+// A statement with aggregations is read by ONE search, as `run` reads it: one row per group
 val query = SQLQuery(
   query = """
     SELECT 
@@ -295,7 +309,7 @@ val query = SQLQuery(
   """
 )
 
-// Will use classic scroll strategy
+// One search, no scroll context
 client.scroll(query).runWith(Sink.seq)
 ```
 

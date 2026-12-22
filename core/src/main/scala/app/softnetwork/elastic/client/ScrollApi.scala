@@ -278,6 +278,12 @@ trait ScrollApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     * resolve is synchronous, so the schema is known when the source is returned. ONE pipeline:
     * [[scroll]] is its source. A window-enriched statement's schema is the statement's as written,
     * never its base query's; `None` where no schema is known.
+    *
+    * The rows are the rows `run` answers: a statement is fetched by its route ([[RowRoute.of]], the
+    * composition `run` applies) -- an aggregation, a LIMIT within `max_result_window` and a window
+    * with such a LIMIT by ONE search (the search `run` issues), every other row statement page by
+    * page, a LIMIT above the window included ([[pagedWindow]]). `INSERT ... AS SELECT` and `CREATE
+    * TABLE ... AS SELECT` read their SELECT here, so a write stores what the query answers.
     */
   private[client] def scrollWithSchema(
     statement: SearchStatement,
@@ -286,7 +292,6 @@ trait ScrollApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     system: ActorSystem,
     context: ConversionContext
   ): (Option[ResultSchema], Source[(ListMap[String, Any], ScrollMetrics), NotUsed]) = {
-    implicit def timestamp: Long = System.currentTimeMillis()
     statement match {
       // Select statement
       case select: SelectStatement =>
@@ -330,69 +335,16 @@ trait ScrollApi extends ElasticClientHelpers with SchemaCacheTtlApi {
           case ElasticSuccess(resolved) => resolved
           case ElasticFailure(error)    => throw error
         }
-        // #238 — an explicit LIMIT keeps the sequential PIT path on EVERY branch, including the
-        // window-enrichment branch below (createBaseQuery keeps the LIMIT — AC 6).
-        val config0 = if (single.limit.isDefined) config.copy(maxSlices = Some(1)) else config
-        if (
-          single.windowFunctions.exists(_.isWindowing) && (!single.select.fields.forall(
-            _.isAggregation
-          ) || single.scriptFields.nonEmpty)
-        )
-          return statementSchema(single) -> scrollWithWindowEnrichment(single, config0)
-
-        val requestedFields = extractOutputFieldNames(single)
-        // each value of `single` read by its declared type (`SchemaColumns`), and each
-        // conversion of a bare UNNEST element column by its reader, its dates as the cluster's
-        // major reads them (`ElementConversions`)
-        val textContext: ConversionContext =
-          SchemaColumns.of(
-            single,
-            context,
-            this match {
-              case api: VersionApi => api.dateDialectVersion
-              case _               => None
-            }
-          )
-        val elasticQuery =
-          ElasticQuery(
-            single,
-            collection.immutable.Seq(single.sources: _*),
-            // Story 22.2 — the statement AS WRITTEN, not the resolved one, exactly as `search`
-            // has always done (`sql = Some(query)` there). A resolved WHERE subquery carries up to
-            // 65,536 literals, and this render reaches the `Row query …` INFO line and
-            // `ElasticResponse.sql`.
-            sql = Some(parsed.sql),
-            explodeNested = single.explodeNested
-          )
-        val rows = scrollWithMetrics(
-          elasticQuery,
-          single.fieldAliases,
-          // an aggregate only the ORDER BY reads is read until the rows are sorted
-          GroupedRowOrder.readAggregations(single),
-          // `_id` is injected at parse time only when it will be kept — the streamed rows
-          // need no per-row strip on this hot path.
-          config0.copy(retainDocumentId = keepsDocumentId(requestedFields)),
-          single.sorts.nonEmpty,
-          requestedFields,
-          UnnestScope.rowExplosion(single)
-        )(system, textContext)
-        // The rows of a GROUP BY, in the order, past the offset and to the count the statement
-        // asks for (`ElasticConversion.orderGroupedRows`). They are the rows of ONE aggregation
-        // response, so collecting them holds nothing the response did not already.
-        SchemaColumns.schemaOf(textContext) -> (GroupedRowOrder.of(single) match {
-          case Some(order) =>
-            rows
-              .fold(Vector.empty[(ListMap[String, Any], ScrollMetrics)])(_ :+ _)
-              .mapConcat(all =>
-                ElasticConversion
-                  .orderGroupedRows(all, order)(_._1)
-                  .map { case (row, metrics) =>
-                    (ElasticConversion.withoutCarried(order)(row), metrics)
-                  }
-                  .toList
-              )
-          case None => rows
-        })
+        RowRoute.of(parsed, single) match {
+          case RowRoute.OneSearch    => oneSearch(parsed, single, config)
+          case RowRoute.WindowSearch => windowSearch(single, config)
+          case RowRoute.Paged        =>
+            // a LIMIT reaches this arm only above `max_result_window` (`RowRoute`): stripped,
+            // bounded and kept sequential by the window helper, its offset skipped here
+            val (unbounded, pagedConfig, offset) = pagedWindow(single, config)
+            val (schema, rows) = paged(parsed, unbounded, pagedConfig)
+            schema -> (if (offset > 0L) rows.drop(offset) else rows)
+        }
 
       // Multi search
       case _: MultiSearch =>
@@ -406,6 +358,157 @@ trait ScrollApi extends ElasticClientHelpers with SchemaCacheTtlApi {
         )
     }
   }
+
+  /** [[RowRoute.OneSearch]] -- the ONE search `run` issues for `single` (`SearchApi.searchOnce`),
+    * its rows read in this caller's context: a native or document plan built once here and handed
+    * to `searchOnce` as is, an entity's rows as `searchAs` reads them. The request is translated
+    * here, on the calling thread, so a translation refusal is thrown as on the paged route (#222);
+    * the search runs when the stream is.
+    */
+  private def oneSearch(
+    parsed: SingleSearch,
+    single: SingleSearch,
+    config: ScrollConfig
+  )(implicit
+    system: ActorSystem,
+    context: ConversionContext
+  ): (Option[ResultSchema], Source[(ListMap[String, Any], ScrollMetrics), NotUsed]) = {
+    implicit def timestamp: Long = System.currentTimeMillis()
+    val textContext: ConversionContext = SchemaColumns.of(single, context, dateDialectVersion)
+    val elasticQuery =
+      ElasticQuery(
+        single,
+        collection.immutable.Seq(single.sources: _*),
+        // the statement AS WRITTEN (story 22.2, as on the paged route)
+        sql = Some(parsed.sql),
+        // `scrollAs` reads without the nested explosion, as `searchAs` does
+        explodeNested = single.explodeNested
+      )
+    SchemaColumns.schemaOf(textContext) -> oneResponse(config) { () =>
+      searchOnce(single, elasticQuery)(system.dispatcher, textContext)
+    }
+  }
+
+  /** [[RowRoute.WindowSearch]] -- the window enrichment `run` runs for `single` (one aggregation
+    * search, one base search), off the caller's thread when the stream runs; the statement's schema
+    * as written.
+    */
+  private def windowSearch(
+    single: SingleSearch,
+    config: ScrollConfig
+  )(implicit
+    system: ActorSystem,
+    context: ConversionContext
+  ): (Option[ResultSchema], Source[(ListMap[String, Any], ScrollMetrics), NotUsed]) = {
+    implicit def timestamp: Long = System.currentTimeMillis()
+    statementSchema(single) -> oneResponse(config) { () =>
+      Future(scala.concurrent.blocking(searchWithWindowEnrichment(single)))(system.dispatcher)
+    }
+  }
+
+  /** [[RowRoute.Paged]] -- `single` (resolved, its LIMIT stripped by [[pagedWindow]]) page by page:
+    * scroll, PIT or search_after, a window-enriched statement through its base query's pages.
+    */
+  private def paged(
+    parsed: SingleSearch,
+    single: SingleSearch,
+    config: ScrollConfig
+  )(implicit
+    system: ActorSystem,
+    context: ConversionContext
+  ): (Option[ResultSchema], Source[(ListMap[String, Any], ScrollMetrics), NotUsed]) = {
+    implicit def timestamp: Long = System.currentTimeMillis()
+    if (
+      single.windowFunctions.exists(_.isWindowing) && (!single.select.fields.forall(
+        _.isAggregation
+      ) || single.scriptFields.nonEmpty)
+    )
+      statementSchema(single) -> scrollWithWindowEnrichment(single, config)
+    else {
+      val requestedFields = extractOutputFieldNames(single)
+      // each value of `single` read by its declared type (`SchemaColumns`), and each
+      // conversion of a bare UNNEST element column by its reader, its dates as the cluster's
+      // major reads them (`ElementConversions`)
+      val textContext: ConversionContext = SchemaColumns.of(single, context, dateDialectVersion)
+      val elasticQuery =
+        ElasticQuery(
+          single,
+          collection.immutable.Seq(single.sources: _*),
+          // Story 22.2 — the statement AS WRITTEN, not the resolved one, exactly as `search`
+          // has always done (`sql = Some(query)` there). A resolved WHERE subquery carries up to
+          // 65,536 literals, and this render reaches the `Row query …` INFO line and
+          // `ElasticResponse.sql`.
+          sql = Some(parsed.sql),
+          explodeNested = single.explodeNested
+        )
+      // A GROUP BY never reaches this arm (`RowRoute`: its `fields` are empty and it returns no
+      // rows), so its groups are ordered by `searchOnce`, not here.
+      SchemaColumns.schemaOf(textContext) -> scrollWithMetrics(
+        elasticQuery,
+        single.fieldAliases,
+        // an aggregate only the ORDER BY reads is read until the rows are sorted
+        GroupedRowOrder.readAggregations(single),
+        // `_id` is injected at parse time only when it will be kept — the streamed rows
+        // need no per-row strip on this hot path.
+        config.copy(retainDocumentId = keepsDocumentId(requestedFields)),
+        single.sorts.nonEmpty,
+        requestedFields,
+        UnnestScope.rowExplosion(single)
+      )(system, textContext)
+    }
+  }
+
+  /** The rows of ONE response as a stream: run on first demand (never for a source built but not
+    * run), a failure failing the stream, `config.maxDocuments` honoured, every row carrying the
+    * stream's one metrics (one batch, one slice).
+    */
+  private def oneResponse(config: ScrollConfig)(
+    response: () => Future[ElasticResult[ElasticResponse]]
+  )(implicit system: ActorSystem): Source[(ListMap[String, Any], ScrollMetrics), NotUsed] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    Source
+      .lazyFuture { () =>
+        response().flatMap {
+          case ElasticSuccess(r)     => Future.successful(r.results)
+          case ElasticFailure(error) => Future.failed(error)
+        }
+      }
+      .mapConcat { results =>
+        val rows = config.maxDocuments match {
+          case Some(max) if max < results.size.toLong => results.take(math.max(max, 0L).toInt)
+          case _                                      => results
+        }
+        val metrics = config.metrics
+          .copy(totalDocuments = rows.size.toLong, totalBatches = 1L, slices = 1)
+          .complete
+        rows.map(row => (row, metrics)).toList
+      }
+  }
+
+  /** D4 (#224, #238) -- the ONE helper that pages a statement's LIMIT window: `single` without its
+    * LIMIT (`copy` without `update()`: a row statement's LIMIT sizes no bucket), `config` bounded
+    * at `offset + limit` documents and kept sequential (`maxSlices = Some(1)`: the offset is
+    * skipped by the caller, which needs a deterministic `_doc` order), and that offset; `single`,
+    * `config` and 0 without a LIMIT. `SearchApi.scrollRows` and the paged scroll apply it.
+    */
+  private[client] def pagedWindow(
+    single: SingleSearch,
+    config: ScrollConfig
+  ): (SingleSearch, ScrollConfig, Long) =
+    single.limit match {
+      case Some(l) =>
+        val offset = l.offset.map(_.offset.toLong).getOrElse(0L)
+        val window = offset + l.limit.toLong
+        (
+          single.copy(limit = None),
+          config.copy(
+            maxDocuments = Some(config.maxDocuments.fold(window)(math.min(_, window))),
+            maxSlices = Some(1)
+          ),
+          offset
+        )
+      case None => (single, config, 0L)
+    }
 
   /** Classic scroll (works for both hits and aggregations)
     */

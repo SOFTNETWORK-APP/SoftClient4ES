@@ -27,6 +27,7 @@ import app.softnetwork.elastic.client.result.{
 }
 import app.softnetwork.elastic.client.scroll.{ScrollConfig, ScrollMetrics}
 import app.softnetwork.elastic.sql.query.{SQLAggregation, SelectStatement, SingleSearch}
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.mockito.{ArgumentMatchersSugar, MockitoSugar}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
@@ -35,7 +36,7 @@ import org.slf4j.Logger
 
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.collection.immutable.ListMap
-import scala.concurrent.Await
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 
 /** #238 — the slice POLICY, decided once per stream in core (`ScrollApi.resolveSlices`) and handed
@@ -256,9 +257,11 @@ class ScrollSlicingSpec
     client.pitConfig.get().slices shouldBe 1
   }
 
+  // TF-1a (D9) -- a LIMIT is paged only above `max_result_window` (`RowRoute`), where #238's
+  // clamp lives (`ScrollApi.pagedWindow`)
   it should "keep an explicit LIMIT sequential" in {
     val client = new SlicingClient(mock[Logger])
-    run(client, "SELECT id FROM idx_a LIMIT 5").head._2.slices shouldBe 1
+    run(client, "SELECT id FROM idx_a LIMIT 10001").head._2.slices shouldBe 1
     client.pitConfig.get().maxSlices shouldBe Some(1)
   }
 
@@ -266,12 +269,39 @@ class ScrollSlicingSpec
     val client = new SlicingClient(mock[Logger])
     run(
       client,
-      "SELECT id, value, ROW_NUMBER() OVER (PARTITION BY id ORDER BY value) AS rn FROM idx_a LIMIT 5"
+      "SELECT id, value, ROW_NUMBER() OVER (PARTITION BY id ORDER BY value) AS rn FROM idx_a " +
+      "LIMIT 10001"
     )
     val cfg = client.pitConfig.get()
     cfg should not be null
     cfg.maxSlices shouldBe Some(1)
     cfg.slices shouldBe 1
+  }
+
+  it should "answer a LIMIT within max_result_window by ONE search, opening no PIT (TF-1a)" in {
+    val searches = new AtomicInteger(0)
+    val hits =
+      """{"hits": {"total": 2, "hits": [{"_id": "1", "_source": {"id": "doc-0"}},
+        | {"_id": "2", "_source": {"id": "doc-1"}}]}}""".stripMargin
+    val client = new SlicingClient(mock[Logger]) {
+      override private[client] def executeSingleSearchAsync(elasticQuery: ElasticQuery)(implicit
+        ec: ExecutionContext
+      ): Future[ElasticResult[Option[JsonNode]]] = {
+        searches.incrementAndGet()
+        Future.successful(ElasticSuccess(Some(new ObjectMapper().readTree(hits))))
+      }
+    }
+    val rows = run(client, "SELECT id FROM idx_a LIMIT 5")
+    rows.map(_._1) shouldBe Seq(ListMap("id" -> "doc-0"), ListMap("id" -> "doc-1"))
+    searches.get() shouldBe 1
+    client.pitConfig.get() shouldBe null
+    client.pitCalls.get() shouldBe 0
+    client.classicConfig.get() shouldBe null
+    client.settingsCalls.get() shouldBe 0
+    rows.head._2.slices shouldBe 1
+    rows.head._2.totalBatches shouldBe 1L
+    rows.head._2.totalDocuments shouldBe 2L
+    slicedInfo(client.mockLogger, 0)
   }
 
   it should "keep a windowed statement WITHOUT a LIMIT sliced" in {

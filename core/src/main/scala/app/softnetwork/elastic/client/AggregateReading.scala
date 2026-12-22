@@ -565,16 +565,25 @@ private[client] object PartitionKeys {
     * ONE function for both sides, its set taken as it is by each (`SchemaColumns.ofWindowBase`: the
     * base reading and the base request's `docvalue_fields`; `SchemaColumns.ofWindowAggregation`:
     * the bucket keys), decided per statement from the declared types, the mapping formats, the
-    * major (`dates`) and the base statement's projection.
+    * major (`dates`), the base statement's projection and the plan (`document`).
+    *
+    * The rows a write stores (`document`, `HitReading.document`) pair EVERY plain DATE / TIMESTAMP
+    * / TIME partition column by instant, not only one read as stored: the row keeps the stored
+    * text, which a typed reader would rewrite (`2025-01-06` as `2025-01-06T00:00:00Z`, which a
+    * `yyyy-MM-dd` target refuses), so both sides pair by the instant Elasticsearch supplies.
     */
-  def instantColumns(request: SingleSearch, dates: SetOperationValues.DateReading): Set[String] =
+  def instantColumns(
+    request: SingleSearch,
+    dates: SetOperationValues.DateReading,
+    document: Boolean
+  ): Set[String] =
     if (request.schema.isEmpty) Set.empty
     else {
       val candidates = request.windowFunctions
         .flatMap(wf => wf.partitionBy.zip(wf.buckets))
         .collect {
           case (id, bucket)
-              if id.aliasOrName == bucket.identifier.name && byInstant(bucket, dates) =>
+              if id.aliasOrName == bucket.identifier.name && byInstant(bucket, dates, document) =>
             id.aliasOrName
         }
         .toSet
@@ -593,8 +602,14 @@ private[client] object PartitionKeys {
       }
     }
 
-  /** A plain date column whose key is read as stored (see [[instantColumns]]). */
-  private def byInstant(bucket: Bucket, dates: SetOperationValues.DateReading): Boolean = {
+  /** A plain date column whose key is read as stored, or any plain date column of the rows a write
+    * stores (see [[instantColumns]]).
+    */
+  private def byInstant(
+    bucket: Bucket,
+    dates: SetOperationValues.DateReading,
+    document: Boolean
+  ): Boolean = {
     val id = bucket.identifier
     val name = id.name
     val plain =
@@ -604,7 +619,7 @@ private[client] object PartitionKeys {
       val t = MultiSearch.partitionType(bucket)
       t.sqlType match {
         case SQLTypes.Date | SQLTypes.Timestamp | SQLTypes.Time =>
-          DateRoute.of(t.sqlType, t.format, dates).isInstanceOf[DateRoute.AsStored]
+          document || DateRoute.of(t.sqlType, t.format, dates).isInstanceOf[DateRoute.AsStored]
         case _ => false
       }
     }

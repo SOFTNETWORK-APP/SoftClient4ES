@@ -449,9 +449,21 @@ class NestedPathColumnsSpec
     s"SELECT obj.a AS k FROM $t UNION ALL SELECT n FROM $t"
   )
 
-  it should "drop no parent in the entity context, and read nothing under DocumentContext" in {
+  /** TF-1a (D5, D9) -- the context a write reads `leg` in: the document plan
+    * (`HitReading.document`) [[SchemaColumns.of]] builds for the [[DocumentContext]] marker.
+    */
+  private def documentPlan(leg: SingleSearch): ConversionContext =
+    SchemaColumns.of(leg, DocumentContext, Some("8.18.3")) match {
+      case s: SchemaColumns if s.reading.document => s
+      case other                                  => fail(s"[${leg.sql}] no document plan: $other")
+    }
+
+  it should "drop no parent in the entity context, and read nothing in the document plan" in {
     plan(s"SELECT obj.a FROM $t", EntityContext) shouldBe Seq(Some((List("obj.a"), Nil, Nil)))
-    plan(s"SELECT obj.a FROM $t", DocumentContext) shouldBe Seq(None)
+    legs(s"SELECT obj.a FROM $t").map { leg =>
+      val (fields, aliases, nested) = client.projection(leg)
+      nestedPathColumns(fields, aliases, nested)(documentPlan(leg))
+    } shouldBe Seq(None)
   }
 
   it should "hand back the projector INSTANCE when nothing qualifies (D7)" in {
@@ -460,7 +472,7 @@ class NestedPathColumnsSpec
       val (fields, aliases, nested) = client.projection(leg)
       withClue(s"[${leg.sql}] ") {
         withNestedPaths(fields, aliases, nested)(project)(
-          DocumentContext
+          documentPlan(leg)
         ) should be theSameInstanceAs project
       }
     }
@@ -534,9 +546,9 @@ class NestedPathColumnsSpec
     parseResponseTree(mapper.readTree(whole), ListMap.empty, ListMap.empty, Seq("obj.a", "id"))(
       NativeContext
     ).get.map(_.toList) shouldBe Seq(List("obj.a" -> 1, "id" -> "d1", "n" -> 3))
-    // the same row under DocumentContext: main's document shape, the null cell included
+    // the same row in the document plan: main's document shape, the null cell included
     parseResponseTree(mapper.readTree(whole), ListMap.empty, ListMap.empty, Seq("obj.a", "id"))(
-      DocumentContext
+      documentPlan(legs(s"SELECT obj.a, id FROM $t").head)
     ).get.map(_.toList) shouldBe Seq(
       List("obj.a" -> null, "id" -> "d1", "n" -> 3, "obj" -> Map("a" -> 1, "b" -> 6))
     )

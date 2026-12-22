@@ -1452,12 +1452,13 @@ class CoreDqlExtensionSpec extends AnyFlatSpec with Matchers {
     *
     * I recorded, in the code and in a commit message, that `dqlExecutor.execute` collects every
     * stream it opens and answers `QueryStructured`, so the `QueryStream` arm was unreachable. It is
-    * not. `DqlRouterExecutor` routes a `SingleSearch` on `limit.isDefined || fields.isEmpty`, and
-    * `fields` is empty only under GROUP BY or windowing — so a leg with NO limit and non-empty
-    * fields is answered as `QueryStream(api.scroll(single))`. The probe that "measured" the
-    * opposite only ever asked about shapes satisfying that condition, which is why it agreed with
-    * me. The oracle here is the ROUTER'S OWN CONDITION, computed per statement, so the row cannot
-    * agree with a wrong expectation twice.
+    * not. `DqlRouterExecutor` routes a `SingleSearch` on `RowRoute.streams` (no LIMIT, fields
+    * projected; `RowRouteSpec` pins it against the former door), and `fields` is empty only under
+    * GROUP BY or windowing — so a leg with NO limit and non-empty fields is answered as
+    * `QueryStream(api.scroll(single))`. The probe that "measured" the opposite only ever asked
+    * about shapes satisfying that condition, which is why it agreed with me. The oracle here is the
+    * ROUTER'S OWN CONDITION, computed per statement, so the row cannot agree with a wrong
+    * expectation twice.
     */
   it should "pin which result variants the cap fold can actually receive" in {
     implicit val ctx: ConversionContext = NativeContext
@@ -1482,7 +1483,7 @@ class CoreDqlExtensionSpec extends AnyFlatSpec with Matchers {
     shapes.foreach { sql =>
       val leg = legOf(sql)
       val expected =
-        if (leg.limit.isDefined || leg.fields.isEmpty) "QueryStructured" else "QueryStream"
+        if (!RowRoute.streams(leg)) "QueryStructured" else "QueryStream"
       withClue(s"[$sql] returnsRows=${leg.returnsRows} fields=${leg.fields.size}: ") {
         variantOf(sql) shouldBe expected
       }

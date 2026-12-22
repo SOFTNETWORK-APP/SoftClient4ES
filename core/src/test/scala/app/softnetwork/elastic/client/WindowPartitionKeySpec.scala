@@ -453,9 +453,11 @@ class WindowPartitionKeySpec extends AnyFlatSpec with Matchers {
 
   it should "pair by instant on both sides through ONE function (instantColumns)" in {
     val dates = SetOperationValues.DateReading(Some(version))
-    PartitionKeys.instantColumns(windowStatement("pz"), dates) shouldBe Set("pz")
+    PartitionKeys.instantColumns(windowStatement("pz"), dates, document = false) shouldBe Set("pz")
     Seq("pk1", "pk2", "pt", "pb", "pd", "pe", "pn", "tm").foreach { p =>
-      withClue(s"$p ") { PartitionKeys.instantColumns(windowStatement(p), dates) shouldBe empty }
+      withClue(s"$p ") {
+        PartitionKeys.instantColumns(windowStatement(p), dates, document = false) shouldBe empty
+      }
     }
   }
 
@@ -484,7 +486,7 @@ class WindowPartitionKeySpec extends AnyFlatSpec with Matchers {
     ).foreach { case (item, computed) =>
       withClue(s"$item ") {
         val r = statement(s"SELECT id, n, $item, SUM(n) OVER (PARTITION BY pz) AS s FROM s2b_w")
-        PartitionKeys.instantColumns(r, dates) shouldBe empty
+        PartitionKeys.instantColumns(r, dates, document = false) shouldBe empty
         instantsOf(r) shouldBe empty
         baseQuery(r, NativeContext) shouldBe body
         baseKey(r, source, fields = Some(s"""{"pz": ["$computed"]}""")) shouldBe
@@ -494,7 +496,7 @@ class WindowPartitionKeySpec extends AnyFlatSpec with Matchers {
     }
     // the plain column keeps pairing by instant, on both sides
     val plain = statement("SELECT id, n, pz, SUM(n) OVER (PARTITION BY pz) AS s FROM s2b_w")
-    PartitionKeys.instantColumns(plain, dates) shouldBe Set("pz")
+    PartitionKeys.instantColumns(plain, dates, document = false) shouldBe Set("pz")
     instantsOf(plain) shouldBe Set("pz")
     val json = new com.fasterxml.jackson.databind.ObjectMapper()
     json.readTree(baseQuery(plain, NativeContext)) shouldBe json.readTree(

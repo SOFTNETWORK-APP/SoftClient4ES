@@ -398,14 +398,13 @@ class CoreDqlExtension extends ExtensionSpi {
   /** The running budget itself: leg `i` reads at most what legs `0..i-1` left unread, and once the
     * budget is spent the remaining legs are never executed at all.
     *
-    * 🔴 ONLY an UN-LIMITED row leg is scrolled, and the `limit.isEmpty` test is the whole point:
-    * `ScrollApi.scroll(statement, config)` does NOT honour the statement's own `LIMIT` (a
-    * pre-existing defect — `cappedScroll` only ever scrolls `limit.isEmpty` statements, so nothing
-    * reached it). Scrolling every row leg made that defect REACHABLE and DROPPED the branch's
-    * LIMIT: MEASURED on real ES 8.18, `SELECT id FROM a LIMIT 3 UNION ALL SELECT id FROM b` over
-    * 30- and 24-document indices returned 54 rows where SQL says 27 and where `main` — with the
-    * #209 truncation still in place — returned 13. A silent wrong answer introduced inside the
-    * commit written to close one.
+    * 🔴 ONLY an UN-LIMITED row leg is scrolled. `ScrollApi.scroll(statement, config)` once did NOT
+    * honour the statement's own `LIMIT`, and scrolling every row leg made that defect REACHABLE and
+    * DROPPED the branch's LIMIT: MEASURED on real ES 8.18, `SELECT id FROM a LIMIT 3 UNION ALL
+    * SELECT id FROM b` over 30- and 24-document indices returned 54 rows where SQL says 27. The
+    * scroll now reads the rows `run` answers (`RowRoute`: a LIMIT within `max_result_window` by one
+    * search, above it bounded page by page), so the `limit.isEmpty` test is no longer what keeps
+    * the answer right; it keeps a LIMITed leg on the one request `dqlExecutor` issues for it.
     *
     * So: an un-LIMITed row leg is scrolled bounded by the remaining budget (the same mechanism
     * [[cappedScroll]] uses, so paging past `index.max_result_window` works on every ES major). The
@@ -495,12 +494,12 @@ class CoreDqlExtension extends ExtensionSpi {
                 // 🔴 REACHABLE, and my earlier claim that it was not is REFUTED. I wrote that
                 // `dqlExecutor.execute` collects every stream it opens and answers
                 // `QueryStructured`; it does not. `DqlRouterExecutor` routes a `SingleSearch` on
-                // `limit.isDefined || fields.isEmpty`, and `fields` is empty only under GROUP BY or
-                // windowing — so a leg that is NOT row-shaped, carries no LIMIT and projects
-                // fields (`SELECT amount, MAX(amount) AS m FROM r`, `SELECT category FROM l ORDER
-                // BY COUNT(*)`) is answered as `QueryStream(api.scroll(single))`. The arm is what
-                // keeps those statements working; the pin below it now uses one of those two
-                // shapes, so it fails for the reason it names.
+                // `RowRoute.streams` (no LIMIT, fields projected), and `fields` is empty only
+                // under GROUP BY or windowing — so a leg that is NOT row-shaped, carries no LIMIT
+                // and projects fields (`SELECT amount, MAX(amount) AS m FROM r`, `SELECT category
+                // FROM l ORDER BY COUNT(*)`) is answered as `QueryStream(api.scroll(single))`.
+                // The arm is what keeps those statements working; the pin below it now uses one of
+                // those two shapes, so it fails for the reason it names.
                 case ElasticSuccess(q: QueryStream) =>
                   q.stream.map(_._1).take(probe).runWith(Sink.seq).map { rows =>
                     ElasticResult.success(keep(rows))
@@ -538,15 +537,15 @@ class CoreDqlExtension extends ExtensionSpi {
   /** Issue #355 — a leg the budget cannot pay for, bounded so that "is this statement TRUNCATED?"
     * is answered by a fact rather than by the assumption that a dropped leg had rows.
     *
-    * 🔴 The rewrite is gated on the SAME predicate `SearchExecutor` routes on (`limit.isDefined ||
-    * fields.isEmpty`), not on a proxy for it, because its whole job is to keep the probe off the
-    * scroll path — a leg the budget cannot pay for must never be SCROLLED, which is what "never
-    * paged, never materialised beyond a row" means here. So exactly the shape that would otherwise
-    * scroll — no `LIMIT` of its own, fields projected — is given `LIMIT 1` and becomes a one-shot
-    * `"size": 1` request. That covers a plain row leg AND the aggregation-BEARING-but-not-grouped
-    * shape (`SELECT amount, MAX(amount) AS m FROM y`, whose `fields` is `List(amount)` because
-    * `fields` drops the aggregates), which `SearchExecutor` answers as `QueryStream(api.scroll(…))`
-    * — MEASURED: a `returnsRows` gate left it SCROLLED.
+    * 🔴 The rewrite is gated on the SAME predicate `SearchExecutor` routes on (`RowRoute.streams`:
+    * no `LIMIT`, fields projected), not on a proxy for it, because its whole job is to keep the
+    * probe off the scroll path — a leg the budget cannot pay for must never be SCROLLED, which is
+    * what "never paged, never materialised beyond a row" means here. So exactly the shape that
+    * would otherwise scroll — no `LIMIT` of its own, fields projected — is given `LIMIT 1` and
+    * becomes a one-shot `"size": 1` request. That covers a plain row leg AND the
+    * aggregation-BEARING-but-not-grouped shape (`SELECT amount, MAX(amount) AS m FROM y`, whose
+    * `fields` is `List(amount)` because `fields` drops the aggregates), which `SearchExecutor`
+    * answers as `QueryStream(api.scroll(…))` — MEASURED: a `returnsRows` gate left it SCROLLED.
     *
     * Everything else is executed AS ITSELF, and neither case reaches a scroll:
     *
@@ -567,7 +566,7 @@ class CoreDqlExtension extends ExtensionSpi {
     * renders (lazy vals on the new instance).
     */
   private def existenceProbeIfSpent(leg: SingleSearch, remaining: Long): SingleSearch =
-    if (remaining > 0L || leg.limit.isDefined || leg.fields.isEmpty) leg
+    if (remaining > 0L || !RowRoute.streams(leg)) leg
     else leg.copy(limit = Some(Limit(1, None)))
 
   /** Apply the single-index result-boundary rule (ADR D4) at the (licensed) quota.

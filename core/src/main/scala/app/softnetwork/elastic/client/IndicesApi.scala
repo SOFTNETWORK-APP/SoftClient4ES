@@ -1797,7 +1797,8 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
 
         // INSERT … AS SELECT
         case Left(single: SingleSearch) =>
-          // SCHEMA-12 (D13): the rows become DOCUMENTS, written in main's shape
+          // SCHEMA-12 (D13): the rows become DOCUMENTS, written in main's shape -- the marker of
+          // the document plan: `scroll` reads the rows the query answers (`RowRoute`)
           implicit val context: ConversionContext = DocumentContext
           Right(
             scroll(single).map { case (row, _) =>
