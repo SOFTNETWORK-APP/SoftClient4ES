@@ -335,15 +335,31 @@ trait ScrollApi extends ElasticClientHelpers with SchemaCacheTtlApi {
           case ElasticSuccess(resolved) => resolved
           case ElasticFailure(error)    => throw error
         }
-        RowRoute.of(parsed, single) match {
+        val (schema, rows) = RowRoute.of(parsed, single) match {
           case RowRoute.OneSearch    => oneSearch(parsed, single, config)
           case RowRoute.WindowSearch => windowSearch(single, config)
           case RowRoute.Paged        =>
             // a LIMIT reaches this arm only above `max_result_window` (`RowRoute`): stripped,
             // bounded and kept sequential by the window helper, its offset skipped here
             val (unbounded, pagedConfig, offset) = pagedWindow(single, config)
-            val (schema, rows) = paged(parsed, unbounded, pagedConfig)
-            schema -> (if (offset > 0L) rows.drop(offset) else rows)
+            val (pagedSchema, pagedRows) = paged(parsed, unbounded, pagedConfig)
+            pagedSchema -> (if (offset > 0L) pagedRows.drop(offset) else pagedRows)
+        }
+        // TF-1e (D2) -- a write's target dates: each text the statement did not read as a date,
+        // at a path the target indexes as one, cast on the FINAL row of every route (the window
+        // arms read through their own scrolls, never this one: no row is cast twice). Any other
+        // stream, and a write with nothing to cast, is returned as is.
+        context match {
+          case DocumentContext(Some(target)) =>
+            WriteDates.of(single, target) match {
+              case Some(dates) =>
+                schema -> rows.map { entry =>
+                  val row = WriteDates.cast(entry._1, dates)
+                  if (row eq entry._1) entry else (row, entry._2)
+                }
+              case None => schema -> rows
+            }
+          case _ => schema -> rows
         }
 
       // Multi search

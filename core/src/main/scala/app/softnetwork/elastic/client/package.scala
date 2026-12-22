@@ -600,6 +600,11 @@ package object client extends SerializationApi {
       * for every context but the one [[SchemaColumns.of]] builds for such a statement.
       */
     private[client] def elementConversions: Map[String, Any => Any] = Map.empty
+
+    /** TF-1e (D4) -- whether this context reads the rows a write stores ([[DocumentContext]]): THE
+      * predicate of every site that builds the document plan (#292), never a test of one marker.
+      */
+    private[client] def document: Boolean = false
   }
 
   case object NativeContext extends ConversionContext
@@ -612,8 +617,17 @@ package object client extends SerializationApi {
     * document is not a SQL row, and core's ingest scripts read a dotted column as `ctx.obj?.a`, so
     * a nested source stays nested (`{"obj": {"a": 1}}`; the row's null `obj.a` cell is not written)
     * and a date keeps the text its target's format accepts --, each computed value by its type.
+    *
+    * TF-1e (D4) -- `targetDates` is the write's target date tree (`WriteDates.target`: each path
+    * the target indexes as a date), built once per write from the target it already loads; with it,
+    * `ScrollApi.scrollWithSchema` casts a text the statement did not read as a date at such a path,
+    * on the final row (`WriteDates.cast`). `None` (the default) adds no stage.
     */
-  private[client] case object DocumentContext extends ConversionContext
+  private[client] final case class DocumentContext(
+    targetDates: Option[HitReading.StoredDates] = None
+  ) extends ConversionContext {
+    override private[client] def document: Boolean = true
+  }
 
   /** SCHEMA-2 (D3) -- the rows of a statement read natively (as [[NativeContext]]), each value by
     * its column's declared type where it is first read ([[HitReading]]), and the statement's
@@ -661,7 +675,7 @@ package object client extends SerializationApi {
       instants: SetOperationValues.DateReading => Set[String]
     ): ConversionContext =
       context match {
-        case NativeContext | DocumentContext =>
+        case NativeContext | _: DocumentContext =>
           // ONE date reading per statement: each date format built once, for every reader
           val dates = SetOperationValues.DateReading(version)
           val elements = ElementConversions.of(single, dates)
@@ -671,7 +685,7 @@ package object client extends SerializationApi {
               dates,
               HitReading.multiValuedFor(single, dates.elasticVersion),
               elements.keySet,
-              document = context == DocumentContext
+              document = context.document
             ),
             single.doubleKeyLevels
           )(elements, AggregateReading.of(single, dates, instants(dates)))
@@ -694,8 +708,8 @@ package object client extends SerializationApi {
       version: => Option[String]
     ): ConversionContext =
       context match {
-        case NativeContext | DocumentContext =>
-          val document = context == DocumentContext
+        case NativeContext | _: DocumentContext =>
+          val document = context.document
           val dates = SetOperationValues.DateReading(version)
           val elements = ElementConversions.of(base, dates)
           SchemaColumns(
@@ -728,7 +742,7 @@ package object client extends SerializationApi {
         aggRequest,
         context,
         version,
-        dates => PartitionKeys.instantColumns(request, dates, context == DocumentContext)
+        dates => PartitionKeys.instantColumns(request, dates, context.document)
       )
 
     /** The partition columns' doc values the base query of a window statement read in `context`

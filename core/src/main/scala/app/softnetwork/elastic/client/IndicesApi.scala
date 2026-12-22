@@ -1798,8 +1798,10 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
         // INSERT … AS SELECT
         case Left(single: SingleSearch) =>
           // SCHEMA-12 (D13): the rows become DOCUMENTS, written in main's shape -- the marker of
-          // the document plan: `scroll` reads the rows the query answers (`RowRoute`)
-          implicit val context: ConversionContext = DocumentContext
+          // the document plan: `scroll` reads the rows the query answers (`RowRoute`). TF-1e (D3):
+          // with the target's date tree, from the index loaded above (no request added), so a
+          // text is written as a date where the target indexes one
+          implicit val context: ConversionContext = DocumentContext(WriteDates.target(idx))
           Right(
             scroll(single).map { case (row, _) =>
               // Even with `elastic.include-document-id` enabled, the id column must never be

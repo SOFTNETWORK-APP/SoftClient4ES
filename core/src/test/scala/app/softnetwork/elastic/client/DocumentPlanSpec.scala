@@ -61,7 +61,7 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
   }
 
   private def document(single: SingleSearch): SchemaColumns =
-    SchemaColumns.of(single, DocumentContext, Some(version)) match {
+    SchemaColumns.of(single, DocumentContext(), Some(version)) match {
       case s: SchemaColumns => s
       case other            => fail(s"[${single.sql}] expected the document plan, got $other")
     }
@@ -326,7 +326,7 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
       statement("SELECT LOWER(id) AS rid, d, SUM(n) OVER (PARTITION BY d) AS sd FROM tf1a_dp")
     // ONE decision, both sides: every plain date partition is paired by instant in the plan
     PartitionKeys.instantColumns(request, dates, document = true) shouldBe Set("d")
-    val ctx = baseContext(request, DocumentContext)
+    val ctx = baseContext(request, DocumentContext())
     SchemaColumns.instantFields(ctx) shouldBe Seq("d")
     ctx match {
       case s: SchemaColumns =>
@@ -338,7 +338,7 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
     val row = baseRow(
       request,
       """{"id": "R1", "n": 1, "d": "2025-01-06"}""",
-      DocumentContext,
+      DocumentContext(),
       fields = Some("""{"d": ["1736121600000"]}""")
     )
     // no `exact` reader: the write stores the stored text (W20f), not `2025-01-06T00:00:00Z`
@@ -352,7 +352,7 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
       "d",
       """{"key": 1736121600000, "key_as_string": "2025-01-06", "doc_count": 1,
         | "sd": {"value": 1.0}}""".stripMargin,
-      DocumentContext
+      DocumentContext()
     )
     base shouldBe cache
     base.hashCode shouldBe cache.hashCode
@@ -367,7 +367,7 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
     val request =
       statement("SELECT LOWER(id) AS rid, g, SUM(n) OVER (PARTITION BY g) AS sg FROM tf1a_dp")
     PartitionKeys.instantColumns(request, dates, document = true) shouldBe empty
-    baseContext(request, DocumentContext) match {
+    baseContext(request, DocumentContext()) match {
       case s: SchemaColumns =>
         s.reading.document shouldBe true
         s.reading.source.containsKey("g") shouldBe true
@@ -388,7 +388,7 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
     )
     def projected(sql: String): ListMap[String, Any] = {
       val request = statement(sql)
-      client.windowRowProjection(request, baseContext(request, DocumentContext))(source)
+      client.windowRowProjection(request, baseContext(request, DocumentContext()))(source)
     }
     // W34: a computed-only base, `g` not selected
     val w34 = projected(
@@ -413,7 +413,7 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
       .windowBaseSourceIncludes(w34u, w34u.withoutWindows)
       .map(path => path.takeWhile(_ != '.') -> "a")
     client
-      .windowRowProjection(w34u, baseContext(w34u, DocumentContext))(w34uRow)
+      .windowRowProjection(w34u, baseContext(w34u, DocumentContext()))(w34uRow)
       .keySet shouldBe Set("rid", "c")
     // W34d: a path
     projected(

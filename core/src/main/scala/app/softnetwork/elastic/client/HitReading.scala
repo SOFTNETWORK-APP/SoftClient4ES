@@ -206,7 +206,7 @@ private[client] object HitReading {
     column.dateNanos || column.mappingType == "date"
 
   /** Whether `column` holds fields of its own in `_source`: an object, or a nested list. */
-  private def holdsFields(column: Column): Boolean =
+  private[client] def holdsFields(column: Column): Boolean =
     column.multiFields.nonEmpty &&
     (column.mappingType == "object" || column.mappingType == "nested")
 
@@ -223,28 +223,36 @@ private[client] object HitReading {
   /** The [[StoredDates]] of `column`, `null` when it holds no date field. Built once per plan. */
   private[client] def storedDates(column: Column): StoredDates =
     if (!holdsFields(column)) null
-    else {
-      val dates = new java.util.HashSet[String]()
-      val under = new java.util.HashMap[String, StoredDates]()
-      column.multiFields.foreach { f =>
-        if (storesDate(f)) dates.add(f.name)
-        else {
-          val inner = storedDates(f)
-          if (inner ne null) {
-            under.put(f.name, inner)
-            // a flat dotted key (`{"in.at": ...}`) names the same field
-            val di = inner.dates.iterator()
-            while (di.hasNext) dates.add(s"${f.name}.${di.next()}")
-            val ui = inner.under.entrySet().iterator()
-            while (ui.hasNext) {
-              val e = ui.next()
-              under.put(s"${f.name}.${e.getKey}", e.getValue)
-            }
+    else storedDatesOf(column.multiFields, storesDate)
+
+  /** TF-1e (AC5) -- THE builder of a date tree: the [[StoredDates]] of `fields`, each field that
+    * `isDate` names by its name, each object or nested field holding one under its name (and its
+    * dates and objects under their flat dotted spellings too); `null` when none is. Its keys'
+    * predicates: "read as a date by the plan" = [[storesDate]] ([[storedDates]]), "the target
+    * indexes it as a date" = `WriteDates.indexedAsDate` (`WriteDates.target`).
+    */
+  private[client] def storedDatesOf(fields: Seq[Column], isDate: Column => Boolean): StoredDates = {
+    val dates = new java.util.HashSet[String]()
+    val under = new java.util.HashMap[String, StoredDates]()
+    fields.foreach { f =>
+      if (isDate(f)) dates.add(f.name)
+      else {
+        val inner = if (holdsFields(f)) storedDatesOf(f.multiFields, isDate) else null
+        if (inner ne null) {
+          under.put(f.name, inner)
+          // a flat dotted key (`{"in.at": ...}`) names the same field
+          val di = inner.dates.iterator()
+          while (di.hasNext) dates.add(s"${f.name}.${di.next()}")
+          val ui = inner.under.entrySet().iterator()
+          while (ui.hasNext) {
+            val e = ui.next()
+            under.put(s"${f.name}.${e.getKey}", e.getValue)
           }
         }
       }
-      if (dates.isEmpty) null else new StoredDates(dates, under)
     }
+    if (dates.isEmpty) null else new StoredDates(dates, under)
+  }
 
   /** TF-1a (D-TF-16) -- the `_source` readers of the document plan, by top-level key: each column
     * of `columns` mapped as a date by `typed` (0.25.0's reading, `Readers.asRead`: its typed value,

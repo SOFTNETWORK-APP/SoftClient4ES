@@ -453,7 +453,7 @@ class NestedPathColumnsSpec
     * (`HitReading.document`) [[SchemaColumns.of]] builds for the [[DocumentContext]] marker.
     */
   private def documentPlan(leg: SingleSearch): ConversionContext =
-    SchemaColumns.of(leg, DocumentContext, Some("8.18.3")) match {
+    SchemaColumns.of(leg, DocumentContext(), Some("8.18.3")) match {
       case s: SchemaColumns if s.reading.document => s
       case other                                  => fail(s"[${leg.sql}] no document plan: $other")
     }

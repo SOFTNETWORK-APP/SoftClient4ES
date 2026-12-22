@@ -78,6 +78,9 @@ case class WriteRowSourceRank(id: String, g: String, rn: Long)
   *     verbatim, as the query answers it; a date as 0.25.0 stored it (a DATE `2025-01-06` as is,
   *     including a DATE PARTITION BY column carried beside a window), so a target that took
   *     0.25.0's write takes it --, and a dotted column keeps its nested shape.
+  *   - A text written into a column the target indexes as a date (a date, a date multi-field) is
+  *     written as a date, as 0.25.0 wrote it, on every route: the target's doc value is the query's
+  *     instant. `INSERT ... VALUES` writes its literal as spelled.
   *   - A window over a DATE PARTITION BY column the SELECT does not output stores the window's
   *     value: the one exception to the query oracle, whose answer there is NULL.
   *   - A computed NULL written into a column with a DEFAULT takes the DEFAULT.
@@ -401,11 +404,12 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
       "wrs_w26",
       "wrs_w26_c"
     ) ++
-    Seq("wrs_w20u", "wrs_w20u_c", "wrs_txt", "wrs_txt_t", "wrs_txt_c", "wrs_txt_f")
+    Seq("wrs_w20u", "wrs_w20u_c", "wrs_txt", "wrs_txt_t", "wrs_txt_c", "wrs_txt_f") ++
+    dateCells.indices.map(i => s"${tgt}_$i") ++ Seq(s"${tgt}_v")
 
   override def beforeAll(): Unit = {
     super.beforeAll()
-    (Seq(src, emptySrc, big) ++ targets).foreach(drop)
+    (Seq(src, emptySrc, big, tgt) ++ targets).foreach(drop)
     create(src, srcMapping)
     srcDocs.foreach { case (id, source) =>
       client.index(src, id, source) match {
@@ -414,6 +418,14 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
       }
     }
     client.refresh(src)
+    create(tgt, tgtMapping)
+    tgtDocs.foreach { case (id, source) =>
+      client.index(tgt, id, source) match {
+        case ElasticSuccess(true) =>
+        case other                => fail(s"indexing $id into $tgt: $other")
+      }
+    }
+    client.refresh(tgt)
     create(emptySrc, srcMapping)
     client.refresh(emptySrc)
     create(big, """{"properties": {"id": {"type": "keyword"}, "v": {"type": "integer"}}}""")
@@ -428,7 +440,7 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
   }
 
   override def afterAll(): Unit = {
-    (Seq(src, emptySrc, big) ++ targets).foreach(drop)
+    (Seq(src, emptySrc, big, tgt) ++ targets).foreach(drop)
     super.afterAll()
   }
 
@@ -845,6 +857,242 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
           }
         }
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // TF-1e -- a text written into a column the target indexes as a date is written as a date
+  // ---------------------------------------------------------------------------------------------
+
+  private val tgt = "wrs_tgt"
+
+  private val tgtText = "2025-01-06T10:15:30.000+02:00"
+  private val tgtText2 = "2025-01-07T10:15:30.000+02:00"
+
+  /** The instants of [[tgtText]] and [[tgtText2]]. */
+  private val tgtInstant = 1736151330000L
+  private val tgtInstant2 = 1736237730000L
+
+  /** Every text column of [[tgt]] is a keyword holding a date-like text: on `t1`, a scalar, an
+    * array of two, an object's field and a nested list's; `t2` holds none of them (NULL is never
+    * cast).
+    */
+  private val tgtMapping =
+    """{"properties": {"id": {"type": "keyword"}, "n": {"type": "integer"},
+      | "kw": {"type": "keyword"}, "ka": {"type": "keyword"},
+      | "obj": {"properties": {"at": {"type": "keyword"}}},
+      | "items": {"type": "nested", "properties": {"at": {"type": "keyword"}}}}}""".stripMargin
+
+  private val tgtDocs: Seq[(String, String)] = Seq(
+    "t1" -> (s"""{"id":"t1","n":1,"kw":"$tgtText","ka":["$tgtText","$tgtText2"],""" +
+    s""""obj":{"at":"$tgtText"},"items":[{"at":"$tgtText"},{"at":"$tgtText2"}]}"""),
+    "t2" -> """{"id":"t2","n":2}"""
+  )
+
+  /** A date taking 0.25.0's spelling of [[tgtText]] (no fraction) only, never its own: java.time's
+    * offset pattern, Joda's on Elasticsearch 6 (which refuses `XXX`).
+    */
+  private def tgtNarrow: String = {
+    val format = if (modern) "yyyy-MM-dd'T'HH:mm:ssXXX" else "yyyy-MM-dd'T'HH:mm:ssZZ"
+    s"""{"type": "date", "format": "$format"}"""
+  }
+
+  /** One write of a [[tgt]] text into a target date.
+    *
+    * @param props
+    *   the target's properties beside `id`, `@narrow` standing for [[tgtNarrow]]
+    * @param cols
+    *   the INSERT's column list (none: the SELECT's)
+    * @param field
+    *   the target date path whose doc values are read (`nested`: under that nested path)
+    * @param instants
+    *   the doc values the written documents hold at `field`, all together
+    * @param text
+    *   `t1`'s stored text at `field`, when it is checked
+    * @param queryAnswers
+    *   the query answers the SELECT, so the write stores as many documents (else one per source
+    *   document)
+    */
+  private case class DateCell(
+    id: String,
+    select: String,
+    props: String,
+    cols: Option[String],
+    field: String,
+    nested: Option[String] = None,
+    instants: Seq[Long] = Seq(tgtInstant),
+    text: Option[String] = None,
+    queryAnswers: Boolean = true
+  )
+
+  private def dateCells: Seq[DateCell] = {
+    val kw = """"kw": @narrow"""
+    val window = s"SELECT id, kw, SUM(n) OVER (PARTITION BY kw) AS sn FROM $tgt"
+    Seq(
+      DateCell(
+        "kw",
+        s"SELECT id, kw FROM $tgt",
+        kw,
+        Some("id, kw"),
+        "kw",
+        text = Some("2025-01-06T10:15:30+02:00")
+      ),
+      DateCell("kw AS d", s"SELECT id, kw AS d FROM $tgt", """"d": @narrow""", Some("id, d"), "d"),
+      DateCell(
+        "obj",
+        s"SELECT id, obj FROM $tgt",
+        """"obj": {"properties": {"at": @narrow}}""",
+        Some("id, obj"),
+        "obj.at"
+      ),
+      DateCell(
+        "obj.at",
+        s"SELECT id, obj.at FROM $tgt",
+        """"obj": {"properties": {"at": @narrow}}""",
+        None,
+        "obj.at"
+      ),
+      DateCell("TRIM(kw) AS kw", s"SELECT id, TRIM(kw) AS kw FROM $tgt", kw, Some("id, kw"), "kw"),
+      DateCell(
+        "GROUP BY kw",
+        s"SELECT kw, COUNT(*) AS c FROM $tgt GROUP BY kw",
+        s"""$kw, "c": {"type": "long"}""",
+        Some("kw, c"),
+        "kw"
+      ),
+      DateCell(
+        "a window over kw",
+        window,
+        s"""$kw, "sn": {"type": "long"}""",
+        Some("id, kw, sn"),
+        "kw"
+      ),
+      DateCell(
+        "a window over kw with ORDER BY id LIMIT 5",
+        s"$window ORDER BY id LIMIT 5",
+        s"""$kw, "sn": {"type": "long"}""",
+        Some("id, kw, sn"),
+        "kw"
+      ),
+      DateCell(
+        "ORDER BY id LIMIT 5",
+        s"SELECT id, kw FROM $tgt ORDER BY id LIMIT 5",
+        kw,
+        Some("id, kw"),
+        "kw"
+      ),
+      // the query refuses `ka` (not declared a list): the write is checked by its doc values
+      DateCell(
+        "an array of texts",
+        s"SELECT id, ka FROM $tgt",
+        """"ka": @narrow""",
+        Some("id, ka"),
+        "ka",
+        instants = Seq(tgtInstant, tgtInstant2),
+        queryAnswers = false
+      ),
+      DateCell(
+        "a nested list",
+        s"SELECT id, items FROM $tgt",
+        """"items": {"type": "nested", "properties": {"at": @narrow}}""",
+        Some("id, items"),
+        "items.at",
+        nested = Some("items"),
+        instants = Seq(tgtInstant, tgtInstant2)
+      ),
+      DateCell(
+        "a keyword holding a date multi-field",
+        s"SELECT id, kw FROM $tgt",
+        """"kw": {"type": "keyword", "fields": {"d": @narrow}}""",
+        Some("id, kw"),
+        "kw.d"
+      )
+    )
+  }
+
+  /** The doc values the documents of `index` hold at `cell.field`, sorted: `epoch_millis` doc
+    * values, or, under a nested path, each expected instant one nested document holds.
+    */
+  private def dateValues(index: String, cell: DateCell): Seq[Long] =
+    Try {
+      client.refresh(index)
+      cell.nested match {
+        case Some(path) =>
+          cell.instants.filter { instant =>
+            val query =
+              s"""{"query": {"nested": {"path": "$path", "query": {"range": {"${cell.field}":
+                 | {"gte": "$instant", "lte": "$instant", "format": "epoch_millis"}}}}}}""".stripMargin
+            mapper.readTree(raw("POST", s"/$index/_count", query)).path("count").asLong() == 1L
+          }
+        case None =>
+          val hits = mapper
+            .readTree(
+              raw(
+                "POST",
+                s"/$index/_search",
+                s"""{"size": 10000, "query": {"match_all": {}},
+                   | "docvalue_fields": [{"field": "${cell.field}", "format": "epoch_millis"}]}""".stripMargin
+              )
+            )
+            .path("hits")
+            .path("hits")
+          (0 until hits.size()).flatMap { i =>
+            hits.get(i).path("fields").path(cell.field).elements().asScala.map { v =>
+              BigDecimal(v.asText()).toLong
+            }
+          }
+      }
+    }.getOrElse(Nil).sorted
+
+  dateCells.zipWithIndex.foreach { case (cell, i) =>
+    it should s"write a text into a date column as a date: ${cell.id}" in {
+      val target = s"${tgt}_$i"
+      drop(target)
+      create(
+        target,
+        s"""{"properties": {"id": {"type": "keyword"}, ${cell.props
+          .replace("@narrow", tgtNarrow)}}}"""
+      )
+      val expected: Long =
+        if (cell.queryAnswers)
+          expectedOf(cell.select, Map.empty)
+            .fold(e => fail(s"[${cell.select}] the query refuses: $e"), _.size.toLong)
+        else tgtDocs.size.toLong
+      val write = cell.cols.fold(s"INSERT INTO $target AS ${cell.select}")(c =>
+        s"INSERT INTO $target ($c) AS ${cell.select}"
+      )
+      val result = run(write)
+      val docs = stored(target)
+      withClue(s"[$write] result $result, stored ${docs.map(_.source)}: ") {
+        result match {
+          case Right(d: DmlResult) => (d.inserted, d.rejected) shouldBe ((expected, 0L))
+          case other               => fail(s"expected the write accepted, got $other")
+        }
+        docs should have size expected
+        // the query's instant, as Elasticsearch indexed it
+        dateValues(target, cell) shouldBe cell.instants.sorted
+        cell.text.foreach { text =>
+          docs
+            .map(_.source)
+            .find(_.path("id").asText() == "t1")
+            .map(_.path(cell.field).asText()) shouldBe Some(text)
+        }
+      }
+    }
+  }
+
+  it should "write an INSERT ... VALUES text into a date column as it is spelled (D5)" in {
+    val target = s"${tgt}_v"
+    drop(target)
+    create(target, """{"properties": {"id": {"type": "keyword"}, "kw": {"type": "date"}}}""")
+    val result = run(s"INSERT INTO $target (id, kw) VALUES ('v1', '$tgtText')")
+    val docs = stored(target)
+    withClue(s"result $result, stored ${docs.map(_.source)}: ") {
+      result match {
+        case Right(d: DmlResult) => (d.inserted, d.rejected) shouldBe ((1L, 0L))
+        case other               => fail(s"expected the write accepted, got $other")
+      }
+      docs.map(_.source.path("kw").asText()) shouldBe Seq(tgtText)
     }
   }
 
