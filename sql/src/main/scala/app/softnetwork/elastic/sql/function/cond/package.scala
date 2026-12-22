@@ -27,6 +27,7 @@ import app.softnetwork.elastic.sql.{
   LiteralParam,
   NumericValue,
   PainlessContext,
+  PainlessNullLogic,
   PainlessOperandForm,
   PainlessScript,
   StringValue,
@@ -47,6 +48,7 @@ import app.softnetwork.elastic.sql.`type`.{
   SQLTypes,
   SQLVarchar
 }
+import app.softnetwork.elastic.sql.operator.{IS_NOT_NULL, IS_NULL}
 import app.softnetwork.elastic.sql.operator.math.ArithmeticExpression
 import app.softnetwork.elastic.sql.parser.Validator
 import app.softnetwork.elastic.sql.schema.Column
@@ -308,7 +310,8 @@ package object cond {
     override def toPainlessCall(callArgs: List[String], context: Option[PainlessContext]): String =
       callArgs match {
         case List(arg) =>
-          s"${arg.trim} == null" // TODO check when identifier is nullable and has functions
+          // TODO check when identifier is nullable and has functions
+          PainlessNullLogic.nullTest(arg.trim, IS_NULL)
         case _ => throw new IllegalArgumentException("ISNULL requires exactly one argument")
       }
 
@@ -331,7 +334,8 @@ package object cond {
     override def toPainlessCall(callArgs: List[String], context: Option[PainlessContext]): String =
       callArgs match {
         case List(arg) =>
-          s"${arg.trim} != null" // TODO check when identifier is nullable and has functions
+          // TODO check when identifier is nullable and has functions
+          PainlessNullLogic.nullTest(arg.trim, IS_NOT_NULL)
         case _ => throw new IllegalArgumentException("ISNOTNULL requires exactly one argument")
       }
 
@@ -1577,7 +1581,10 @@ package object cond {
       candidateNullable: Boolean,
       compared: SQLType
     ): String = {
-      val guard = if (candidateNullable) s"$e != null && $c != null" else s"$e != null"
+      // SQL's `NULL = x` is UNKNOWN, never a match: every arm compares known operands only
+      // (`PainlessNullLogic.allKnown`, the one spelling of that guard -- story TF-1b).
+      val guard =
+        if (candidateNullable) PainlessNullLogic.allKnown(e, c) else PainlessNullLogic.allKnown(e)
       // 🔴 A TIME is decided by what the RECEIVER RENDERS, not by `out` (issue #373, found by
       // review). `out` -- then the least common supertype of the expression and the results, now
       // [[comparisonType]] -- reports TIMESTAMP for
@@ -1593,8 +1600,11 @@ package object cond {
             s"$guard && $e.compareTo($c) == 0 ? $v"
           case _: SQLTemporal =>
             s"$guard && $e.isEqual($c) ? $v"
-          // `==` is null-safe in Painless, so a numeric / boolean candidate needs no guard.
-          case _ => s"$e == $c ? $v"
+          // 🔴 Guarded like every other arm (story TF-1b). Painless's `==` does not throw on a
+          // `null`, but it answers `null == null` TRUE, where SQL's `NULL = NULL` is UNKNOWN: `CASE
+          // n WHEN m THEN 1 ELSE 0 END` matched a row missing both. A literal candidate is bound to
+          // a `def` before it reaches here, so its `!= null` is redundant bytes, never an answer.
+          case _ => s"$guard && $e == $c ? $v"
         }
     }
 
@@ -1804,16 +1814,18 @@ package object cond {
           val test = reading match {
             case _ if target.isDefined =>
               val value = implicitly(cond, bind(cond.painless(context)))
-              s"$value != null && $key == $value"
+              s"${PainlessNullLogic.allKnown(value)} && $key == $value"
             case Some(t: ComparisonRule.TemporalReading) => s"$key == ${t.epochMillis}L"
             case Some(scalar) =>
               s"$key == ${ComparisonRule.scalarPainless(scalar).getOrElse(cond.painless(context))}"
             case None =>
               val c = bind(cond.painless(context))
               val value = if (kind == WhenInstants) instant(cond, c) else c
-              s"$value != null && $key == $value"
+              s"${PainlessNullLogic.allKnown(value)} && $key == $value"
           }
-          s"$key != null && $test ? $r"
+          // a literal or a scalar reading is never guarded: `<long literal> != null` does not
+          // compile, and it cannot be NULL
+          s"${PainlessNullLogic.allKnown(key)} && $test ? $r"
         }
         .mkString(" : ")
     }
