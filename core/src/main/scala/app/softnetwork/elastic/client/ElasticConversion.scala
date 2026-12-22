@@ -1819,6 +1819,14 @@ trait ElasticConversion {
     }
   }
 
+  /** TF-1e (D1, AC5) -- a text as core reads a text as a date: its temporal value where it parses
+    * as one ([[tryParseAsDateTime]]), the text itself otherwise. THE function of both
+    * [[jsonNodeToAny]] 's text arm and the write's cast of a text into a column its target indexes
+    * as a date (`WriteDates.cast`), so the target receives 0.25.0's value.
+    */
+  private[client] def readTextAsTemporal(text: String): Any =
+    tryParseAsDateTime(text).getOrElse(text)
+
   private def parseDoubleOpt(s: String): Option[Double] = Try(s.toDouble).toOption
 
   /** Project a multi-key result field (set via `ClientAggregation.aggResultField`) out of an
@@ -2419,11 +2427,8 @@ trait ElasticConversion {
     if (node == null || node.isNull) null
     else if (node.isBoolean) node.booleanValue()
     else if (node.isNumber) node.numberValue()
-    else if (node.isTextual) {
-      val text = node.asText()
-      // Try to parse as date/time
-      tryParseAsDateTime(text).getOrElse(text)
-    } else if (node.isArray) {
+    else if (node.isTextual) readTextAsTemporal(node.asText())
+    else if (node.isArray) {
       node.elements().asScala.map(jsonNodeToAny(_, fieldAliases)).toList
     } else if (node.isObject) {
       jsonNodeToMap(node, fieldAliases)
