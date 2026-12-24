@@ -115,17 +115,20 @@ class SchemaBuildSameBytesSpec extends AnyFlatSpec with Matchers {
     "D/seqOfMaps"            -> "a8f8f86a48cb2a5c9ee49c424c21d2380d3df460569ff258479ef4e34dac3d30",
     "D/nested"               -> "72b61fee176dd85440470aa8790c718735737f699da7218a2856b164c3e9b2b9",
     "D/json2000"             -> "c6f72428d90c3f3331acc0501a0ee3bbfcd4f96dd8bfaef57972b92bdaa61b45",
-    "C/plain"                -> "940fb3c5a5a0772d10df74e3673c262a893b615641aff51d639fa1ec5efe073a",
-    "C/pk"                   -> "2583ced3fae960e2a8357e035f8c99997e4837f9617bed60b58b4e03e54cd59c",
-    "C/partition"            -> "1eb85f1ab1d7a1efd6c5dd9b11d1742cf54e960ed86ba9eb60037ed8d830f79c",
-    "C/mvs"                  -> "20164cfcbe9b23877962b5951f4aa8137d06812569797011cc3c8f904434c7ea",
-    "C/type"                 -> "9e4148d3fca348ed2b030582a98fafccf0569b3ba6842777fcba3ef0a314858c",
-    "C/userMeta"             -> "82da1dec21da96931e9e99ce8bbc22add450d8679476af3e764680dfd910d185",
-    "C/all"                  -> "af677b49810924381b1c7745fcc52fd8ff650c52bb93f846928f17846c7ff2a9",
-    "C/lineage"              -> "d629728a1f69e6a044153b8839505b35fe6477e624298a4b167298dbb1ee6874",
-    "C/repeated"             -> "de12be0e8a94cddbf30abc3a28e917cb6b660bb5e4d456e714fbeae8fb6db9cf",
-    "C/wide2000"             -> "8de57470d8f3b5a18cb24abe8c0082176dbb058ff14bb7e0c54ebd93ce7677e3",
-    "C/wide2000Meta"         -> "0647ad2c79eddc66d2872a2439c2594940924abb30e14657ab32169804b5d630"
+    // The seven `createTable` cells hold date SCRIPT columns: re-recorded when the ingest
+    // processor's date parse gained its NULL guard over its raw value read once (TF-1c), which
+    // `_meta.columns.*.script` carries.
+    "C/plain"        -> "4b7ed9e6024f8820527afb4313933d06a1e22afa1b55ade74f09f74c4daa071d",
+    "C/pk"           -> "1b0e7bc3b12074e64573d664635cfe9eb10509d6e2ef3c34aa64a772d1554ab9",
+    "C/partition"    -> "fcf07083efd15b2232a8d40f219fa0b14e57c9a615bff39e08f7c7ab4423370a",
+    "C/mvs"          -> "5ee5bff072705bcb02facaf6a79f89ca3558b253c4389dddf1728c906432b37e",
+    "C/type"         -> "0b5a8e1158cbc2800409a307fec82485b88ec4da6ca6fc59a34307181b1fc210",
+    "C/userMeta"     -> "d9cdaf0ca4776782f6c49d1c900e752a0722e6c608bd8f17e756c0fcdff3db6e",
+    "C/all"          -> "2af57a72949561aa3e4f34bad96b09177b2bcca5eaea60e3040148d014c607a9",
+    "C/lineage"      -> "d629728a1f69e6a044153b8839505b35fe6477e624298a4b167298dbb1ee6874",
+    "C/repeated"     -> "de12be0e8a94cddbf30abc3a28e917cb6b660bb5e4d456e714fbeae8fb6db9cf",
+    "C/wide2000"     -> "8de57470d8f3b5a18cb24abe8c0082176dbb058ff14bb7e0c54ebd93ce7677e3",
+    "C/wide2000Meta" -> "0647ad2c79eddc66d2872a2439c2594940924abb30e14657ab32169804b5d630"
   )
 
   // ---------------------------------------------------------------------------------------------

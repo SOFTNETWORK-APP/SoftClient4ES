@@ -22,7 +22,13 @@ import app.softnetwork.elastic.sql.function.TransformFunction
 import app.softnetwork.elastic.sql.parser.Parser
 import app.softnetwork.elastic.sql.schema.{Column, Table => SchemaTable}
 import app.softnetwork.elastic.sql.`type`.SQLTypes
-import app.softnetwork.elastic.sql.{GenericIdentifier, Identifier, LiteralParam, PainlessParam}
+import app.softnetwork.elastic.sql.{
+  GenericIdentifier,
+  Identifier,
+  LiteralParam,
+  PainlessParam,
+  ProcessorTemporalParam
+}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -225,7 +231,7 @@ class IdentifierEqualitySpec extends AnyFlatSpec with Matchers {
 
     val all: Seq[PainlessParam] = joinIds ++ quotedPair ++ Seq(
       literal,
-      LiteralParam(bare.param, None, Some("keyed")),
+      ProcessorTemporalParam("ctx.category", bare.param, "keyed"),
       LiteralParam("ctx.category"),
       PowParam(2),
       LiteralParam(PowParam(2).param)
@@ -281,7 +287,7 @@ class IdentifierEqualitySpec extends AnyFlatSpec with Matchers {
       }
       .toSet
     withClue("a new PainlessParam family must join the contract test above ") {
-      found shouldBe Set("LiteralParam", "Identifier", "PowParam")
+      found shouldBe Set("LiteralParam", "Identifier", "PowParam", "ProcessorTemporalParam")
     }
   }
 

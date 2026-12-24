@@ -255,8 +255,10 @@ class DateCastMidnightSpec extends AnyFlatSpec with Matchers {
       "SELECT CAST(CAST(ts AS DATE) AS BIGINT) FROM t",
       PainlessContextType.Processor
     )._1 shouldBe
-    "def param1 = (ctx.ts instanceof String ? ZonedDateTime.parse((ctx.ts).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : Instant.ofEpochMilli(ctx.ts).atZone(ZoneId.of('Z'))); " +
-    "(param1 != null ? (def)(param1.toInstant().toEpochMilli()) : null)"
+    // story TF-1c (C5, A-5): the parse is NULL for a NULL value, the raw value read once (D-TF-39)
+    "def param1 = ctx.ts; " +
+    "def param2 = (param1 == null ? null : (def)((param1 instanceof String ? ZonedDateTime.parse((param1).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : Instant.ofEpochMilli(param1).atZone(ZoneId.of('Z'))))); " +
+    "(param2 != null ? (def)(param2.toInstant().toEpochMilli()) : null)"
     rendered(
       "SELECT CAST(COALESCE(CAST(d AS DATE), CAST('2024-01-01' AS DATE)) AS BIGINT) FROM t",
       PainlessContextType.Transform

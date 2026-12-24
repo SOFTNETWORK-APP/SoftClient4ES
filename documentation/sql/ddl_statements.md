@@ -574,6 +574,58 @@ Re-run `CREATE TABLE` / `ALTER TABLE ... SET SCRIPT AS` and reindex for any tabl
 column uses one of these shapes; a stored computed column of a moved shape is also reported as
 changed by the next `ALTER TABLE`.
 
+**Dates in a computed column.** A computed column over a date stores what SQL answers for it,
+including when the date is `NULL` or missing from the document:
+
+```sql
+CREATE TABLE orders (
+  id INT,
+  shipped DATE,
+  shipped_year INT SCRIPT AS (COALESCE(YEAR(shipped), 0)),            -- 0 when shipped is NULL
+  is_late INT SCRIPT AS (CASE WHEN shipped > '2025-01-31' THEN 1 ELSE 0 END),
+  label VARCHAR SCRIPT AS (CONCAT('shipped ', CAST(shipped AS VARCHAR)))  -- 'shipped 2025-01-06'
+);
+```
+
+- A `NULL` or missing date is a `NULL` operand, as in a query: `COALESCE(YEAR(d), 0)`,
+  `CASE d WHEN … END`, `COALESCE(DATE_FORMAT(d, …), …)` and a date comparison inside a `CASE WHEN`
+  store the SQL answer for that document. Earlier versions stored **nothing** for it: the script
+  failed on the missing date, and the processor's `ignore_failure: true` dropped the value
+  silently.
+- A timestamp compared with a date text (`CASE WHEN ts > '2025-01-01' THEN 1 ELSE 0 END`) stores `1`
+  or `0`. Earlier versions stored nothing on **every** document that had a value.
+- A simple `CASE` over a function of a date (`CASE YEAR(d) WHEN 2025 THEN 1 ELSE 0 END`) stores `1`
+  or `0`. Earlier versions stored nothing on **every** document that had a value.
+- A date converted to text stores SQL's text, in UTC (`2025-01-06`, `2025-01-06 10:30:00`,
+  `10:30:00`), as described in [String Conversions](functions_type_conversion.md); earlier
+  versions stored the instant's ISO text (`2025-01-06T00:00Z`).
+- A `date` value the pipeline cannot read as a date stores nothing for the column, now also under
+  `CONCAT`, which used to concatenate the raw text.
+
+The same applies to a materialized view's computed columns and to the columns that
+`CREATE TABLE … AS SELECT` and `UPDATE … SET` compute with such an expression.
+
+**Text written into a date column.** A `DATE`, `TIME`, `TIMESTAMP` or `DATETIME` computed column
+whose expression produces a text stores the value that text spells, as SQL's assignment does:
+`c TIMESTAMP SCRIPT AS (CAST(ts AS VARCHAR))` stores the timestamp, and `SELECT c` answers
+`2025-01-06 10:30:00`. SQL's timestamp text `YYYY-MM-DD HH:MM:SS[.fraction]` is written to the
+document as the UTC instant `YYYY-MM-DDTHH:MM:SS[.fraction]Z`; a `DATE` column receives its day
+(`YYYY-MM-DD`), and a `TIME` column receives a time of day `HH:MM:SS` as `1970-01-01THH:MM:SSZ`.
+Any other text is written as it is, and the column's mapping accepts or refuses it, as before. The
+same holds for `UPDATE … SET` writing a text into such a column, with or without a `WHERE`. A
+column declared with its own date `format` (`OPTIONS (format = 'yyyy-MM-dd HH:mm:ss')`), or a
+non-date mapping such as `OPTIONS (type = 'keyword')`, receives the text as written, and its
+mapping reads, stores or refuses it, as before.
+
+**Picking up the change.** The next `ALTER TABLE` on a table whose computed column uses one of these
+shapes rewrites its pipeline once, in place, whatever the `ALTER` changes (even an `ADD COLUMN IF
+NOT EXISTS` of an existing column); the following one leaves it alone, and a table with no such
+column is not rewritten. Every `ALTER TABLE` derives each computed column's script again from the
+SQL expression the table stores, so a column also follows a change of its own `format` (`ALTER
+COLUMN … SET OPTIONS (format = …)`, `ALTER COLUMN … DROP OPTION format`). Documents indexed before
+keep the value they were stored with: reindex them. For a table written by `INSERT … SELECT` or
+`CREATE TABLE … AS SELECT`, run the write again; for a materialized view, `CREATE OR REPLACE` it.
+
 > An operand must name a column the table declares, and must have a type the function can take.
 > `CREATE TABLE t (c INTEGER SCRIPT AS (YEAR(nosuch)))` and
 > `CREATE TABLE t (k KEYWORD, c INTEGER SCRIPT AS (YEAR(k)))` are both rejected with a message
@@ -595,8 +647,9 @@ changed by the next `ALTER TABLE`.
 > invalid** — validation reports every offending column, so a table with two of them has to lose
 > (or fix) both before any other alteration is accepted.
 >
-> A stored expression this engine can no longer parse is reported at `WARN` and its references go
-> unchecked, so an unparseable one never makes a table un-alterable.
+> A stored expression this engine can no longer parse is reported at `WARN`, its references go
+> unchecked and its stored script is kept as it is, so an unparseable one never makes a table
+> un-alterable.
 
 **Date and time functions in a computed column.** In an ingest script the operand is the raw JSON
 value of the incoming document, not the temporal object a query sees, so `YEAR(created)`,

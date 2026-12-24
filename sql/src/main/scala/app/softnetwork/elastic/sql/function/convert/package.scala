@@ -144,10 +144,12 @@ package object convert {
           // "null" for its NULL rows. In a query it is converted as ONE value, bound once and
           // guarded, every branch alike; a conversion that leaves it alone keeps its bytes.
           val operand = SQLTypeUtils.asOneValue(base)
-          val converted =
-            SQLTypeUtils.coerce(operand, sourceType, targetType, nullable = true, context)
+          val converted = SQLTypeUtils
+            .coerceOperand(value, operand, sourceType, targetType, nullable = true, context)
           if (converted == operand) base else converted
-        } else SQLTypeUtils.coerce(base, sourceType, targetType, sourceNullable, context)
+        } else
+          // to a text type, the operand prints by the type it REPORTS (story TF-1c, DS-4)
+          SQLTypeUtils.coerceOperand(value, base, sourceType, targetType, sourceNullable, context)
       val bloc = ret.startsWith("{") && ret.endsWith("}")
       val retWithBrackets = if (bloc) ret else s"{ $ret }"
       if (!safe) ret

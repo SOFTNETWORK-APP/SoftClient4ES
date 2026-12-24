@@ -105,14 +105,17 @@ class DdlScriptSchemaSpec extends AnyFlatSpec with Matchers {
       "CREATE TABLE t (created DATE, y INTEGER SCRIPT AS (YEAR(created)))",
       "y"
     ) shouldBe
-    "def param1 = (ctx.created instanceof String ? " +
-    """(ctx.created.length() > 10 ? ZonedDateTime.parse((ctx.created).replace(" ", "T"), """ +
+    // story TF-1c (C5, A-5): NULL for a NULL value, the YEAR folded inside that test, the raw
+    // value read once (D-TF-39)
+    "def param1 = ctx.created; " +
+    "def param2 = (param1 == null ? null : (def)((param1 instanceof String ? " +
+    """(param1.length() > 10 ? ZonedDateTime.parse((param1).replace(" ", "T"), """ +
     "DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z'))" +
     ".truncatedTo(ChronoUnit.DAYS) : " +
-    """LocalDate.parse((ctx.created).replace("/", "-"), """ +
+    """LocalDate.parse((param1).replace("/", "-"), """ +
     """DateTimeFormatter.ofPattern("yyyy-MM-dd")).atStartOfDay(ZoneId.of('Z'))) """ +
-    ": Instant.ofEpochMilli(ctx.created).atZone(ZoneId.of('Z'))).get(ChronoField.YEAR); " +
-    "ctx.y = param1"
+    ": Instant.ofEpochMilli(param1).atZone(ZoneId.of('Z'))).get(ChronoField.YEAR))); " +
+    "ctx.y = param2"
   }
 
   it should "leave a NON-temporal column untouched" in {

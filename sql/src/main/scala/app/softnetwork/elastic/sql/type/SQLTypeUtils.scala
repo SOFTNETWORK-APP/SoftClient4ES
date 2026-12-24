@@ -19,6 +19,7 @@ package app.softnetwork.elastic.sql.`type`
 import app.softnetwork.elastic.sql.{
   painlessUtcLocalDate,
   painlessUtcLocalTime,
+  painlessUtcZonedDateTime,
   ComparisonRule,
   Identifier,
   LiteralParam,
@@ -34,7 +35,7 @@ import app.softnetwork.elastic.sql.function.cond.{
   NullIf,
   NumericReducer
 }
-import app.softnetwork.elastic.sql.function.time.DateDiff
+import app.softnetwork.elastic.sql.function.time.{DateDiff, IntervalFunction}
 
 object SQLTypeUtils {
 
@@ -775,12 +776,39 @@ object SQLTypeUtils {
     * conversion (an ingest processor, arms with no common type).
     *
     * `from` is by-name: it is read after `in` renders, where the form above reads its own.
+    *
+    * A CONVERSION: to a text type, a temporal operand prints the text of the type it REPORTS
+    * ([[coerceOperand]], story TF-1c DS-4). A side of a comparison takes [[coerceCompared]].
     */
   def coerce(
     in: PainlessScript,
     from: => SQLType,
     to: SQLType,
     context: Option[PainlessContext]
+  ): String = coerceIn(in, from, to, context, compared = false)
+
+  /** [[coerce]] for a side of a COMPARISON (a simple `CASE`'s operand and `WHEN` values): the
+    * TYPING form, `reported = from`, which reads no reported type (story TF-1c, A-6).
+    *
+    * 🔴 The text rule is a conversion rule. An ingest processor reads a date-literal conditional as
+    * text (A-96) beside a raw text, so printing one side of the comparison only turned `CASE
+    * COALESCE(ts, '2024-01-15') WHEN '2024-01-15'` from 1 to 0 over a NULL `ts` (MEASURED on
+    * Elasticsearch 8.18.3). The comparisons `Where` renders read none either (#292).
+    */
+  def coerceCompared(
+    in: PainlessScript,
+    from: => SQLType,
+    to: SQLType,
+    context: Option[PainlessContext]
+  ): String = coerceIn(in, from, to, context, compared = true)
+
+  /** The one body of [[coerce]] and [[coerceCompared]]: they differ at its last line only. */
+  private def coerceIn(
+    in: PainlessScript,
+    from: => SQLType,
+    to: SQLType,
+    context: Option[PainlessContext],
+    compared: Boolean
   ): String = {
     context match {
       case Some(ctx) =>
@@ -811,7 +839,8 @@ object SQLTypeUtils {
       case _ => // do nothing
     }
     val expr = in.painless(context)
-    coerce(expr, from, to, in.nullable, context)
+    if (compared) coerce(expr, from, to, in.nullable, context)
+    else coerceOperand(in, expr, from, to, in.nullable, context)
   }
 
   /** The type `coerce` converts FROM: what the operand's rendering IS, not what its column was.
@@ -972,6 +1001,30 @@ object SQLTypeUtils {
     */
   def processorType(expr: PainlessScript): SQLType =
     if (outsideQuery.value) expr.out else outsideQuery.withValue(true)(expr.out)
+
+  /** 🔴 Story TF-1c (D-TF-37): the type of the value an ingest script WRITES, as written -- its
+    * outer expression's type, so `CAST(ts AS VARCHAR)` writes a VARCHAR. The one reading of the
+    * assignment cast's condition ([[assignmentCast]]), and of nothing else (#292): its producers
+    * (`IngestScript.render`, an UPDATE's `textSetColumns`) read it here.
+    *
+    * Not [[processorType]] alone: a schema-resolved identifier's `out` is its COLUMN's runtime type
+    * whatever functions wrap it (#367), so `CAST(ts AS VARCHAR)` over a TIMESTAMP column answered
+    * TIMESTAMP there, and the text it writes (`2025-01-06 10:30:00`) went uncast into the `date`
+    * mapping, which refuses it. A non-aggregate identifier with functions answers its chain's type
+    * ([[Identifier.renderedType]]), read in the processor scope as [[processorType]] reads its own
+    * -- the reading [[renderedSourceType]] and `Identifier.reportedType`'s #382 fallback already
+    * make; anything else answers [[processorType]].
+    *
+    * [[processorType]] keeps its answer for its other readers (the type a processor declares for
+    * its column, A-3's whole-value test, a materialized view's field type): recorded on #367.
+    */
+  private[sql] def writtenType(script: PainlessScript): SQLType =
+    script match {
+      case identifier: Identifier if identifier.functions.nonEmpty && !identifier.isAggregation =>
+        if (outsideQuery.value) identifier.renderedType
+        else outsideQuery.withValue(true)(identifier.renderedType)
+      case _ => processorType(script)
+    }
 
   /** The type the ARMS of a conditional answer once each is converted to it ([[convertArm]]): the
     * node's reported type `reported`, DuckDB's common type of what the arms report -- DATE + DATE =
@@ -1279,7 +1332,40 @@ object SQLTypeUtils {
       }
     }
 
+  /** [[coerce]] with `reported = from`: the text of a temporal is read by the type the operand is
+    * converted from. A caller that holds the operand passes the type it REPORTS instead
+    * ([[coerceOperand]]).
+    */
   def coerce(
+    expr: String,
+    from: SQLType,
+    to: SQLType,
+    nullable: Boolean,
+    context: Option[PainlessContext]
+  ): String = coerce(expr, from, from, to, nullable, context)
+
+  /** `expr`, rendered from `from`, converted to `to`; `reported` is the type the operand REPORTS,
+    * which a conversion to text prints by ([[temporalText]], story TF-1c DS-3).
+    *
+    * 🔴 The text rule is asked FIRST, before the conversions below: an ingest processor reads a
+    * conditional over a date as text (`from` VARCHAR, A-96), and the identity arm would return its
+    * raw `ctx` value -- `2025-01-31T22:30:00+02:00` where SQL prints `2025-01-31`.
+    */
+  def coerce(
+    expr: String,
+    from: SQLType,
+    reported: SQLType,
+    to: SQLType,
+    nullable: Boolean,
+    context: Option[PainlessContext]
+  ): String = {
+    val text =
+      if (from == SQLTypes.Null || !to.isInstanceOf[SQLLiteral]) None
+      else temporalText(expr, from, reported, context)
+    text.getOrElse(conversion(expr, from, to, nullable, context))
+  }
+
+  private def conversion(
     expr: String,
     from: SQLType,
     to: SQLType,
@@ -1749,8 +1835,58 @@ object SQLTypeUtils {
     * Returns `None` — leaving the emission byte-identical — for any non-temporal declared type: a
     * `keyword` is a `String` in BOTH contexts, which is why `UPPER(a)` and `CAST(zip AS BIGINT)`
     * always worked and must not move.
+    *
+    * 🔴 A NULL or missing value is NULL (story TF-1c, C5): the parse is behind its own NULL test
+    * ([[processorNullGuard]]). It ran on the NULL -- `Instant.ofEpochMilli(null)` -- and threw, and
+    * a computed column's `ignore_failure: true` stored NOTHING where SQL answers a value: `CASE d
+    * WHEN d THEN 1 ELSE 0 END` and `COALESCE(DATE_FORMAT(d, '%Y'), 'none')` store 0 and `none` over
+    * a NULL `d` (DuckDB 1.5.5), and stored nothing (MEASURED on Elasticsearch 8.18.3).
     */
-  private[sql] def processorTemporal(expr: String, declared: SQLType): Option[String] = {
+  private[sql] def processorTemporal(expr: String, declared: SQLType): Option[String] =
+    processorTemporalAs(expr, declared, SQLTypes.Timestamp)
+
+  /** [[processorTemporal]], read as the class a comparison with a DATE or a TIME literal reads
+    * (story TF-1c, Q4): the parse's UTC day (`LocalDate`) or time of day (`LocalTime`), INSIDE its
+    * NULL test. Any other `to` is the parse itself.
+    *
+    * 🔴 Never the raw value narrowed: a query narrows its doc value (`.toLocalDate()`), and in an
+    * ingest processor that narrowing landed on `ctx.<c>` itself -- a `String` or a `Long` -- so
+    * `CASE WHEN d > '2025-01-10' THEN 1 ELSE 0 END` over a DATE column threw on every valued row
+    * and a computed column's `ignore_failure: true` stored NOTHING (MEASURED on Elasticsearch
+    * 8.18.3), where SQL answers 1 or 0.
+    */
+  private[sql] def processorTemporalAs(
+    expr: String,
+    declared: SQLType,
+    to: SQLType
+  ): Option[String] = {
+    val narrowing = to match {
+      case SQLTypes.Date => ".withZoneSameInstant(ZoneId.of('Z')).toLocalDate()"
+      case SQLTypes.Time => ".withZoneSameInstant(ZoneId.of('Z')).toLocalTime()"
+      case _             => ""
+    }
+    processorTemporalParse(expr, declared).map(p => processorNullGuard(expr, p + narrowing))
+  }
+
+  /** The one NULL spelling of an ingest operand `ref` (#292): NULL when it is, else `value`.
+    * [[processorTemporal]], [[processorInstant]] and the parsed base of a temporal column a chain
+    * folds onto (`ProcessorTemporalParam`) read it.
+    */
+  private[sql] def processorNullGuard(ref: String, value: String): String =
+    s"($ref == null ? null : $value)"
+
+  /** Does an ingest processor parse a column DECLARED `declared` into a temporal
+    * ([[processorTemporalParse]])? A DATE, a DATETIME, a TIMESTAMP or a TEMPORAL; never a TIME.
+    */
+  private[sql] def parsesInProcessor(declared: SQLType): Boolean =
+    declared == SQLTypes.Date || declared == SQLTypes.DateTime ||
+    declared == SQLTypes.Timestamp || declared == SQLTypes.Temporal
+
+  /** [[processorTemporal]] WITHOUT its NULL test: the parse of a value known not to be NULL. The
+    * parsed base of a temporal column (`ProcessorTemporalParam`) puts the methods a chain folds
+    * onto it inside that test itself.
+    */
+  private[sql] def processorTemporalParse(expr: String, declared: SQLType): Option[String] = {
     val epoch = s"Instant.ofEpochMilli($expr).atZone(ZoneId.of('Z'))"
     val parsed = declared match {
       // A DATE is written date-only, and `ZonedDateTime.parse` REFUSES a date with no time
@@ -1769,11 +1905,11 @@ object SQLTypeUtils {
           coerce(expr, SQLTypes.Varchar, SQLTypes.Date, nullable = false, None) +
           ".atStartOfDay(ZoneId.of('Z')))"
         )
-      case SQLTypes.DateTime | SQLTypes.Timestamp | SQLTypes.Temporal =>
-        Some(coerce(expr, SQLTypes.Varchar, SQLTypes.Timestamp, nullable = false, None))
       // 🔴 TIME is deliberately absent: Elasticsearch has no time-of-day type, so no column is
       // ever declared one from a real mapping, and inventing an emission for it would be a guess
       // of exactly the kind this method exists to remove.
+      case _ if parsesInProcessor(declared) =>
+        Some(coerce(expr, SQLTypes.Varchar, SQLTypes.Timestamp, nullable = false, None))
       case _ => None
     }
     parsed.map(p => s"($expr instanceof String ? $p : $epoch)")
@@ -1794,15 +1930,386 @@ object SQLTypeUtils {
     *
     * `ref` is read up to five times: it is a name.
     */
-  private[sql] def processorInstant(ref: String): String = {
-    val dateTime = coerce(ref, SQLTypes.Varchar, SQLTypes.Timestamp, nullable = false, None)
+  private[sql] def processorInstant(ref: String): String =
+    processorNullGuard(ref, processorInstantOf(ref))
+
+  /** [[processorInstant]] WITHOUT its NULL test, for a `ref` known not to be NULL: the ternary
+    * alone, a method may be appended to it once it is parenthesised.
+    */
+  private def processorInstantOf(ref: String): String = processorInstantParts.mkString(ref)
+
+  /** [[processorInstantOf]] 's text around its operand: the text is a constant but for `ref`, which
+    * a context-free conversion only places, so it is built ONCE and `ref` is put between its parts
+    * (story TF-1c, A-7): rebuilt per call -- two conversions and their interpolations -- it cost ≈
+    * 1.2 µs a render (MEASURED). Same bytes. `ref` is a name or `ctx.<field>`, never `hole`.
+    */
+  private lazy val processorInstantParts: scala.Array[String] = {
+    val hole = "\u0000"
+    val dateTime = coerce(hole, SQLTypes.Varchar, SQLTypes.Timestamp, nullable = false, None)
     val date =
-      coerce(ref, SQLTypes.Varchar, SQLTypes.Date, nullable = false, None) +
+      coerce(hole, SQLTypes.Varchar, SQLTypes.Date, nullable = false, None) +
       ".atStartOfDay(ZoneId.of('Z'))"
-    s"($ref == null ? null : $ref instanceof String ? ($ref.length() > 10 ? $dateTime : $date) : " +
-    s"$ref instanceof Number ? Instant.ofEpochMilli($ref).atZone(ZoneId.of('Z')) : " +
-    s"${DateDiff.utcInstant(ref)})"
+    (s"$hole instanceof String ? ($hole.length() > 10 ? $dateTime : $date) : " +
+    s"$hole instanceof Number ? Instant.ofEpochMilli($hole).atZone(ZoneId.of('Z')) : " +
+    DateDiff.utcInstant(hole)).split(hole, -1)
   }
+
+  /** 🔴 Story TF-1c (DS-2): a DATE, TIME, TIMESTAMP or DATETIME converted to TEXT prints DuckDB
+    * 1.5.5's text of the type the operand REPORTS (`reported`), its value read in UTC -- the text
+    * core's `TemporalText` gives a value of the same type (one answer across venues):
+    *   - DATE `2025-01-06`; TIME `10:30:00[.f]`; TIMESTAMP / DATETIME `2025-01-06 10:30:00[.f]`,
+    *     the fraction's trailing zeros trimmed (`ISO_LOCAL_TIME`).
+    *
+    * `String.valueOf` printed `java.time`'s own text instead -- `2025-01-06T00:00Z` for a DATE,
+    * `2025-01-06T10:30Z` for a TIMESTAMP, MEASURED on Elasticsearch 8.18.3 in a script field, a
+    * filter, a terms key and an ingest processor -- so `d::VARCHAR = '2025-01-06'` matched no row.
+    *
+    * In a QUERY (DS-5) the operand is read by its RUNTIME class, never by `from`: a chain renders a
+    * `LocalDate` while its column says TIMESTAMP, and a conversion keyed on that type fails the
+    * shard (#370). A `LocalDate` / `LocalDateTime` / `LocalTime` is read as it is, anything else is
+    * a zoned doc value -- a `JodaCompatibleZonedDateTime` on 6.8 / 7.x, which has `toInstant()` --
+    * read in UTC ([[painlessUtcZonedDateTime]]). An operand that renders a `LocalDate` and reports
+    * DATE (`from` DATE, [[coerceOperand]]) keeps `String.valueOf`, which is its SQL text already.
+    *
+    * In an ingest PROCESSOR (DS-6) the operand is the raw `ctx` value, or a temporal a function
+    * made of it: it is read as the instant it denotes ([[processorInstant]]), then narrowed. A TIME
+    * is a time-of-day text (`10:30:00`, its first `:` at index 2; a date-time has it at 13, an
+    * epoch none) or the UTC time of day of the instant it denotes.
+    *
+    * NULL is NULL, never the text "null": the operand is bound once and tested. A transform and a
+    * context-free rendering keep their bytes (`None`, DS-7), and so does any `reported` type that
+    * is no DATE, TIME, TIMESTAMP or DATETIME.
+    */
+  private[sql] def temporalText(
+    expr: String,
+    from: SQLType,
+    reported: SQLType,
+    context: Option[PainlessContext]
+  ): Option[String] =
+    context match {
+      case Some(ctx) if !ctx.isTransform && isTextTemporal(reported) =>
+        if (!ctx.isProcessor && reported == SQLTypes.Date && from == SQLTypes.Date) None
+        else {
+          val one = asOneValue(expr)
+          val x = ctx.addParam(LiteralParam(one)).getOrElse(one)
+          Some(
+            if (ctx.isProcessor) processorTemporalText(x, reported, ctx)
+            else queryTemporalText(x, reported)
+          )
+        }
+      case _ => None
+    }
+
+  /** Is `t` a type [[temporalText]] prints: DATE, TIME, TIMESTAMP or DATETIME? */
+  private def isTextTemporal(t: SQLType): Boolean =
+    t == SQLTypes.Date || t == SQLTypes.Time || t == SQLTypes.Timestamp || t == SQLTypes.DateTime
+
+  /** [[temporalText]] in a query: the bound value `x` by its runtime class (DS-5). */
+  private def queryTemporalText(x: String, reported: SQLType): String = {
+    val iso = "DateTimeFormatter.ISO_LOCAL_"
+    reported match {
+      case SQLTypes.Date =>
+        s"($x == null ? null : String.valueOf($x instanceof LocalDate ? $x : " +
+          s"$x instanceof LocalDateTime ? $x.toLocalDate() : $x$painlessUtcLocalDate))"
+      case SQLTypes.Time =>
+        s"($x == null ? null : ($x instanceof LocalTime ? $x : " +
+          s"$x instanceof LocalDateTime ? $x.toLocalTime() : " +
+          s"$x instanceof LocalDate ? $x.atStartOfDay().toLocalTime() : " +
+          s"$x$painlessUtcLocalTime).format(${iso}TIME))"
+      case _ =>
+        s"($x == null ? null : ($x instanceof LocalDateTime ? $x : " +
+          s"$x instanceof LocalDate ? $x.atStartOfDay() : " +
+          s"$x$painlessUtcZonedDateTime.toLocalDateTime()).format(${iso}DATE_TIME)" +
+          ".replace(\"T\", \" \"))"
+    }
+  }
+
+  /** [[temporalText]] in an ingest processor: the bound value `x` as the instant it denotes,
+    * [[processorInstant]], read in UTC (DS-6).
+    *
+    * A TIME is read inline, under the one NULL test of `x`: a time-of-day text is no instant, and a
+    * parameter holding [[processorInstant]] of it would parse it in the prologue, and throw. A
+    * `LocalTime` a function made is read as it is.
+    */
+  private def processorTemporalText(x: String, reported: SQLType, ctx: PainlessContext): String = {
+    val utc = ".withZoneSameInstant(ZoneId.of('Z'))"
+    reported match {
+      case SQLTypes.Time =>
+        processorNullGuard(
+          x,
+          s"($x instanceof LocalTime ? $x : $x instanceof String && $x.indexOf(':') == 2 ? " +
+          s"LocalTime.parse($x) : (${processorInstantOf(x)})$utc.toLocalTime())" +
+          ".format(DateTimeFormatter.ISO_LOCAL_TIME)"
+        )
+      case _ =>
+        val instant = processorInstant(x)
+        val v = ctx.addParam(LiteralParam(instant)).getOrElse(instant)
+        val text =
+          if (reported == SQLTypes.Date) s"String.valueOf($v$utc.toLocalDate())"
+          else
+            s"$v$utc.toLocalDateTime().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME)" +
+            ".replace(\"T\", \" \")"
+        processorNullGuard(v, text)
+    }
+  }
+
+  /** 🔴 Story TF-1c (A-9): the ASSIGNMENT CAST of an ingest script's value to the column it is
+    * written into -- SQL's `INSERT INTO t (c TIMESTAMP) SELECT <text>` stores the TIMESTAMP the
+    * text spells, and so does a computed column. The inverse of [[temporalText]] 's spellings.
+    *
+    * A script whose WRITTEN type ([[writtenType]], #292) is a text and whose column is DECLARED
+    * DATE, TIME, TIMESTAMP or DATETIME with no date `format` of its own -- a `date` field, whose
+    * default format is `strict_date_optional_time||epoch_millis` on every major -- writes SQL's own
+    * texts in the form that format reads:
+    *   - a TIMESTAMP text `2025-01-06 10:30:00[.f]` (its first `:` at 13, a space at 10) as the UTC
+    *     instant it spells, `2025-01-06T10:30:00[.f]Z`; into a DATE column, its day `2025-01-06`;
+    *   - into a TIME column, a TIME text `10:30:00[.f]` (its first `:` at 2) as
+    *     `1970-01-01T10:30:00[.f]Z`, the time of day a TIME column reads back.
+    *
+    * The text rule printed SQL's text where `String.valueOf` printed `java.time`'s
+    * (`2025-01-06T10:30Z`), which the mapping takes, so `c TIMESTAMP SCRIPT AS (CAST(ts AS
+    * VARCHAR))` would have been refused at index on every valued document (MEASURED on
+    * Elasticsearch 8.18.3) where it stored the right instant.
+    *
+    * Every other value is written as it is, and the mapping decides, as before: NULL (`null
+    * instanceof String` is false), a number, an ISO text, a `yyyy-MM-dd`, any other text. No parse,
+    * so nothing throws under the processor's `ignore_failure` (#382). Any other written or declared
+    * type emits nothing: its source keeps its bytes. The value is bound once (DS-8). `written` is
+    * read only for a column of one of those four types.
+    *
+    * 🔴 A column that keeps the text as written (`keepsWrittenText`, `Column.keepsWrittenText`)
+    * emits nothing either:
+    *   - one with its OWN date `format` (A-10): its format, not `strict_date_optional_time`, reads
+    *     the text, and the cast's spelling is one it may refuse. `c TIMESTAMP SCRIPT AS (k) OPTIONS
+    *     (format = 'yyyy-MM-dd HH:mm:ss')` took `2025-01-06 10:30:00` as written, and refused the
+    *     whole document once it was cast to `2025-01-06T10:30:00Z` (MEASURED on Elasticsearch
+    *     8.18.3, the same for DATETIME, DATE and a TIME declared `format = 'HH:mm:ss'`);
+    *   - one not mapped as a date (A-11): `c TIMESTAMP SCRIPT AS (k) OPTIONS (type = 'keyword')`
+    *     stores the text itself, and the cast changed the stored keyword from `2025-01-06 10:30:00`
+    *     to `2025-01-06T10:30:00Z` (MEASURED on Elasticsearch 8.18.3). Such a column receives the
+    *     text as written, as before.
+    */
+  private[sql] def assignmentCast(
+    expr: String,
+    written: => SQLType,
+    declared: SQLType,
+    keepsWrittenText: Boolean,
+    context: PainlessContext
+  ): String =
+    if (keepsWrittenText || !isTextTemporal(declared) || !written.isInstanceOf[SQLLiteral]) expr
+    else {
+      val one = asOneValue(expr)
+      val x = context.addParam(LiteralParam(one)).getOrElse(one)
+      // one scan (its first `:`), then the character at 10: with a second `indexOf` scan the cast
+      // cost +155 ns per document over its VARCHAR twin, +40 ns this way (MEASURED on Elasticsearch
+      // 8.18.3; story TF-1c's ceiling for it is +60 ns)
+      val timestampText =
+        s"""$x instanceof String && $x.indexOf(":") == 13 && $x.charAt(10) == (char) """ + "\" \""
+      val instant = x + ".substring(0, 10) + \"T\" + " + x + ".substring(11) + \"Z\""
+      declared match {
+        case SQLTypes.Date => s"($timestampText ? $x.substring(0, 10) : $x)"
+        case SQLTypes.Time =>
+          s"""($x instanceof String && $x.indexOf(":") == 2 ? "1970-01-01T" + $x + "Z" : """ +
+            s"$timestampText ? $instant : $x)"
+        case _ => s"($timestampText ? $instant : $x)"
+      }
+    }
+
+  /** 🔴 The type an operand converted to text REPORTS (story TF-1c, DS-4), the one helper every
+    * caller of the text rule reads: the outermost temporal PRODUCER of its chain
+    * ([[Identifier.temporalProducerType]]), else its `reportedType`.
+    *
+    * Not `reportedType` alone: a conversion sets its operand's `out` to its target
+    * (`value.cast(targetType)`), so the operand of `d::DATE::VARCHAR` reported VARCHAR; a
+    * producer's own output type is not moved by it. Read only where the chain renders a temporal or
+    * a value of unknown type ([[chainRendered]]): the producer scan skips a producer of no
+    * temporal, so `YEAR(CAST(d AS DATE))` -- a number -- would have read as a DATE. Under intervals
+    * the type is carried through their typing rule ([[throughIntervals]]), and an `ARRAY<X>` column
+    * is its element X ([[operandType]], SCHEMA-6 D7), as a query reads it.
+    *
+    * Read in the QUERY's scope (the `PerScope` query slot), whatever is rendering: by A-TF3 a
+    * processor prints what a query prints, and only reads the value differently. In a processor's
+    * own scope `DATE_TRUNC` over a DATE reports DATE and `LAST_DAY` its receiver's TIMESTAMP. The
+    * type a processor WRITES stays [[processorType]] 's. A pure type read: nothing renders.
+    */
+  private[sql] def reportedOperandType(in: PainlessScript): SQLType =
+    inQueryScope(operandTypes(in).reported)
+
+  /** `body` in the QUERY's scope: the scope flags are set aside only where one is set. */
+  private def inQueryScope[T](body: => T): T =
+    if (outsideQuery.value || computedColumnValidation.value)
+      outsideQuery.withValue(false)(computedColumnValidation.withValue(false)(body))
+    else body
+
+  /** The type an operand reports ([[reportedOperandType]]), and what its chain renders
+    * ([[chainRendered]]), read in the scope this runs in. What the chain renders is read only where
+    * an answer needs it, and at most once: it decides the reported type only under a temporal
+    * producer, and the text of a DATE ([[rendersLocalDate]]) only for a DATE.
+    */
+  private final class OperandTypes(in: PainlessScript) {
+    private[this] lazy val chain: Option[SQLType] = in match {
+      case i: Identifier if !i.isAggregation && i.functions.nonEmpty =>
+        Some(chainRendered(i.functions))
+      case _ => None
+    }
+
+    // an `ARRAY<X>` column is read ONE element at a time in a query (SCHEMA-6 D7): it prints as its
+    // X twin does
+    lazy val reported: SQLType = operandType(in match {
+      case i: Identifier if !i.isAggregation && i.functions.nonEmpty =>
+        throughIntervals(i).getOrElse(i.temporalProducerType match {
+          case Some(produced) if chain.exists(r => r.isTemporal || r.isUnknown) => produced
+          case _                                                                => i.reportedType
+        })
+      case other => other.reportedType
+    })
+
+    /** [[rendersLocalDate]], from the same read: a bare column renders its doc value. */
+    def rendersLocalDate: Boolean = chain.contains(SQLTypes.Date)
+  }
+
+  private def operandTypes(in: PainlessScript): OperandTypes = new OperandTypes(in)
+
+  /** The type a chain whose OUTERMOST functions are intervals (`d + INTERVAL 1 DAY`, `DATE_ADD(ts,
+    * INTERVAL 1 HOUR)`) reports: the type under them -- the column's own, or the output of the
+    * producer right under them -- carried through each interval's typing rule
+    * (`TimeInterval.checkType`, the rule `IntervalFunction.reportedOverDate` reads): a DATE plus
+    * whole days is a DATE, plus hours a TIMESTAMP, any other temporal keeps its type. `None` when
+    * the outermost function is no interval, when what is under the intervals is neither, or when
+    * the rule does not type it (a column of unknown type).
+    *
+    * 🔴 Not the interval's own type: an interval adjusts its receiver (#368), so it reports through
+    * its `out`, which a conversion over it sets to its TARGET (`value.cast`): the operand of
+    * `CAST(ts + INTERVAL 1 DAY AS VARCHAR)` reported VARCHAR, and its text was `java.time`'s.
+    */
+  private def throughIntervals(i: Identifier): Option[SQLType] = {
+    val (intervals, under) = i.functions.span {
+      case _: IntervalFunction[_] => true
+      case _                      => false
+    }
+    val base: Option[SQLType] =
+      if (intervals.isEmpty) None
+      else
+        under match {
+          case Nil => Some(i.reportedLeafType)
+          case (f: TransformFunction[_, _]) :: _
+              if f.producesOutputJavaType && f.outputType.isInstanceOf[SQLTemporal] =>
+            Some(f.outputType)
+          case _ => None
+        }
+    // a type the rule does not know (no schema: `Any`) answers nothing here, and the operand reports
+    // as it did before
+    intervals.reverse.foldLeft(base.map(operandType)) {
+      case (Some(t), interval: IntervalFunction[_]) => interval.interval.checkType(t).toOption
+      case (t, _)                                   => t
+    }
+  }
+
+  /** Does `in` render a `java.time.LocalDate` in a query ([[chainRendered]], the derivation
+    * `Conversion.rendersDate` reads)? Its SQL text is `String.valueOf` of it (DS-5).
+    */
+  private def rendersLocalDate(in: PainlessScript): Boolean = in match {
+    case i: Identifier if !i.isAggregation => chainRendered(i.functions) == SQLTypes.Date
+    case _                                 => false
+  }
+
+  /** [[coerce]] of the operand `in`, rendered `expr` from `from`: a conversion to text reads the
+    * type `in` reports ([[reportedOperandType]]) -- the ONE derivation every caller holding the
+    * operand goes through (story TF-1c, DS-4).
+    *
+    * In a query, `from` tells the text rule what the operand renders: DATE when its chain renders a
+    * `LocalDate` ([[rendersLocalDate]]), which prints as it is; otherwise not DATE, so the value is
+    * read by its runtime class. Neither choice moves a non-temporal conversion: to a text type,
+    * `from` only names the operand. In an ingest processor an operand the processor reads as an
+    * ARRAY or a STRUCT ([[processorType]]) is no temporal (A-3).
+    */
+  def coerceOperand(
+    in: PainlessScript,
+    expr: String,
+    from: SQLType,
+    to: SQLType,
+    nullable: Boolean,
+    context: Option[PainlessContext]
+  ): String =
+    context match {
+      case Some(ctx) if !ctx.isTransform && from != SQLTypes.Null && to.isInstanceOf[SQLLiteral] =>
+        if (ctx.isProcessor) coerce(expr, from, processorReported(in, from), to, nullable, context)
+        else {
+          // In a query's own scope -- no flag set -- one read answers both questions; under a flag
+          // the reported type is read in the query's scope and the rendered class in this one.
+          val queryScope = !outsideQuery.value && !computedColumnValidation.value
+          val types = if (queryScope) Some(operandTypes(in)) else None
+          val reported = types.fold(reportedOperandType(in))(_.reported)
+          // `from` only names a DATE's operand: what it renders (DS-5) decides its text, and the
+          // text of any other temporal is read by the value's runtime class
+          val source =
+            if (reported != SQLTypes.Date) from
+            else if (types.fold(rendersLocalDate(in))(_.rendersLocalDate)) SQLTypes.Date
+            else if (from == SQLTypes.Date) SQLTypes.Temporal
+            else from
+          coerce(expr, source, reported, to, nullable, context)
+        }
+      case _ => coerce(expr, from, to, nullable, context)
+    }
+
+  /** The type an ingest processor prints `in`'s text by ([[coerceOperand]]): the type it REPORTS
+    * ([[reportedOperandType]]), or `from` for an operand the processor reads as an ARRAY or a
+    * STRUCT (A-3).
+    */
+  private def processorReported(in: PainlessScript, from: SQLType): SQLType =
+    if (wholeValueComposite(in)) from else reportedOperandType(in)
+
+  /** 🔴 Story TF-1c (D-TF-38): the SQL text of the operand `in` (rendered `expr`, from `from`) a
+    * string function converts to the text type `to` in an ingest PROCESSOR, bound ONCE to a name --
+    * the ONE seam of its two consumers: a string function's receiver (`overReceiver`) and its text
+    * argument (`FunctionN`). `None` where the text rule prints nothing (a query, a transform, no
+    * temporal): the caller keeps its bytes.
+    *
+    * The text of a NULL is NULL ([[temporalText]]), and Painless types `x == null ? null : X` as
+    * `Object` when `X` is static: a DATE's `String.valueOf(…)` with `.indexOf(…)` or
+    * `.toUpperCase()` appended did not compile, so the CREATE of `POSITION('-', CASE WHEN n > 0
+    * THEN d ELSE '2024-01-15' END, 1)` was refused, where 0.25.0 stored a value (RENDER; the rule
+    * is MEASURED on Elasticsearch 8.18.3). Read through a name -- a `def` -- the call compiles, and
+    * its caller lands it inside the name's NULL test: `(txt1 == null ? null :
+    * (def)(txt1.indexOf(…)))`.
+    *
+    * A name this function bound is returned as it is: its text is never parsed and printed again.
+    * Converted twice -- the argument first, then the receiver -- the text was printed, parsed back
+    * into the instant it spells, and printed again, on every document.
+    */
+  private[sql] def processorText(
+    in: PainlessScript,
+    expr: String,
+    from: SQLType,
+    to: SQLType,
+    context: Option[PainlessContext]
+  ): Option[String] =
+    context match {
+      case Some(ctx) if ctx.isProcessor && to.isInstanceOf[SQLLiteral] =>
+        val r = expr.trim
+        if (boundText(r)) Some(r)
+        else if (from == SQLTypes.Null) None
+        else
+          temporalText(expr, from, processorReported(in, from), context).map(
+            ctx.bindLocal(_, boundTextPrefix)
+          )
+      case _ => None
+    }
+
+  /** The prefix of the locals [[processorText]] binds; no other binding uses it. */
+  private final val boundTextPrefix = "txt"
+
+  /** Is `name` a text [[processorText]] bound? */
+  private[sql] def boundText(name: String): Boolean =
+    name.length > boundTextPrefix.length && name.startsWith(boundTextPrefix) &&
+    name.substring(boundTextPrefix.length).forall(_.isDigit)
+
+  /** Is `in`, as an ingest processor reads it, an ARRAY or a STRUCT (A-3)? */
+  private def wholeValueComposite(in: PainlessScript): Boolean =
+    processorType(in) match {
+      case _: SQLArray | _: SQLStruct => true
+      case _                          => false
+    }
 
   private val painlessPrimitives: Set[String] =
     Set("byte", "short", "int", "long", "float", "double", "boolean", "char")

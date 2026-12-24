@@ -31,7 +31,8 @@ import app.softnetwork.elastic.sql.query.{
   SingleSearch,
   Table,
   Unknown,
-  Update
+  Update,
+  Where
 }
 import app.softnetwork.elastic.sql.schema.{
   mergedSchema,
@@ -1246,6 +1247,27 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       case _ => Right(single)
     }
 
+  /** The search an UPDATE's WHERE is resolved through ([[resolveDmlWithSchema]]). */
+  private def updateSearch(update: Update, where: Option[Where]): SingleSearch =
+    SingleSearch(
+      from = From(tables = Seq(Table(update.table))),
+      where = where,
+      updateByQuery = true
+    )
+
+  /** The schema whose declared types an UPDATE's SET pipeline reads (story TF-1c, D-TF-35;
+    * `Update.customPipelineFor`): the one its WHERE was resolved against, so no read is added.
+    * Without a WHERE it is read through that same resolution -- the schema cache and its TTL --
+    * ONLY when a SET column writes a text (`Update.textSetColumns`), the one case a declared type
+    * changes what is written; every other statement reads none. A schema that cannot be read leaves
+    * the pipeline as it was: the statement is never refused for it.
+    */
+  private def setSchema(update: Update, whereSchema: Option[Schema]): Option[Schema] =
+    if (update.where.isDefined) whereSchema
+    else if (update.textSetColumns.isEmpty) None
+    else
+      resolveDmlWithSchema(updateSearch(update, None), "updateByQuery").toOption.flatMap(_.schema)
+
   private def validateDeleteIndex(index: String): Either[ElasticError, Unit] =
     validateIndexName(index)
       .toLeft(())
@@ -1402,42 +1424,39 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     refresh: Boolean
   ): Either[ElasticError, Long] = {
     for {
-      // 3. Extract SQL pipeline (optional)
-      sqlPipeline <- Right(parsed match {
-        case Left(u: Update) if u.values.nonEmpty => Some(u.customPipeline)
-        case _                                    => None
-      })
-
-      // 4. Build the JSON query to execute
-      jsonQuery <- (parsed match {
+      // 3. Build the JSON query to execute, with the schema its WHERE was resolved against
+      query <- (parsed match {
         case Left(u: Update) =>
           u.where match {
             case None =>
               logger.info(
                 s"SQL update query has no WHERE clause, updating all documents from index '$index'"
               )
-              Right("""{"query": {"match_all": {}}}""")
+              Right(("""{"query": {"match_all": {}}}""", None))
 
             case Some(where) =>
               implicit val timestamp: Long = System.currentTimeMillis()
               // #276 -- the same temporal-literal resolution the equivalent SELECT gets
-              resolveDmlWithSchema(
-                SingleSearch(
-                  from = From(tables = Seq(Table(u.table))),
-                  where = Some(where),
-                  updateByQuery = true
-                ),
-                "updateByQuery"
-              ).map { resolved =>
+              resolveDmlWithSchema(updateSearch(u, Some(where)), "updateByQuery").map { resolved =>
                 val search: String = resolved
-                logger.info(s"✅ Converted SQL update query to search for updateByQuery: $search")
-                search
+                logger.info(
+                  s"✅ Converted SQL update query to search for updateByQuery: $search"
+                )
+                (search, resolved.schema)
               }
           }
 
         case Right(jsonOrConverted) =>
-          Right(jsonOrConverted)
-      }): Either[ElasticError, String]
+          Right((jsonOrConverted, None))
+      }): Either[ElasticError, (String, Option[Schema])]
+      (jsonQuery, whereSchema) = query
+
+      // 4. Extract SQL pipeline (optional)
+      sqlPipeline <- Right(parsed match {
+        case Left(u: Update) if u.values.nonEmpty =>
+          Some(setSchema(u, whereSchema).fold(u.customPipeline)(u.customPipelineFor))
+        case _ => None
+      })
 
       // 5. Load user pipeline if provided
       userPipeline <- pipelineId match {

@@ -113,13 +113,26 @@ SELECT CAST(true AS VARCHAR) AS str;
 SELECT CAST(CURRENT_DATE AS VARCHAR) AS date_str;
 -- Result: '2025-10-27'
 
--- Timestamp to VARCHAR: the instant's ISO text, in UTC
-SELECT CAST(CURRENT_TIMESTAMP AS VARCHAR) AS ts_str;
--- Result: '2025-10-27T16:10:21.541Z'
-
--- A DATE or TIMESTAMP column cast to VARCHAR prints its stored instant the same way
--- (d holding 2024-01-03): '2024-01-03T00:00Z'; DATE_FORMAT(d, '%Y-%m-%d') gives '2024-01-03'
+-- A DATE, TIMESTAMP, DATETIME or TIME column cast to VARCHAR prints SQL's text, in UTC
+-- (d holding 2025-01-06, ts holding 2025-01-06T10:30:00Z, t holding 10:30:00)
+SELECT CAST(d AS VARCHAR), CAST(ts AS VARCHAR), CAST(t AS VARCHAR) FROM events;
+-- Result: '2025-01-06', '2025-01-06 10:30:00', '10:30:00'
 ```
+
+A date, timestamp or time converted to text prints the text SQL prints for its type, in UTC:
+`YYYY-MM-DD` for a `DATE`, `YYYY-MM-DD HH:MM:SS` (with its fraction, if any: `10:30:00.12`) for a
+`TIMESTAMP` or `DATETIME`, `HH:MM:SS` for a `TIME`. The rule is the same wherever the text is
+produced: `CAST` / `::VARCHAR`, `CONCAT`, the string functions (`UPPER`, `LENGTH`, `REPLACE`,
+`SUBSTRING`, …), in a `SELECT`, a `WHERE`, a `GROUP BY` key and a computed column
+(`SCRIPT AS`). A `DATE` column holding an instant prints its UTC day (`2025-01-31T20:30:00Z` gives
+`'2025-01-31'`).
+
+Earlier versions printed the stored instant's ISO text (`'2025-01-06T00:00Z'`,
+`'2025-01-06T10:30Z'`). A filter that compares a converted date with that text, such as
+`WHERE CAST(d AS VARCHAR) = '2025-01-06T00:00Z'`, no longer matches; compare with SQL's text
+(`= '2025-01-06'`) or with the date itself (`WHERE d = '2025-01-06'`). A year outside 0001–9999 and
+a fraction finer than the microsecond (a `date_nanos` value) print as Java prints them
+(`+10000-01-01`, `10:30:00.123456789`), which differs from DuckDB.
 
 **Date and Time Conversions:**
 ```sql
@@ -686,10 +699,11 @@ WHERE denominator != 0;
 | DOUBLE     | INT       | `CAST(123.99 AS INT)`         | Truncates decimal               |
 | DOUBLE     | VARCHAR   | `CAST(123.45 AS VARCHAR)`     | Always succeeds                 |
 | BIGINT     | TIMESTAMP | `CAST(epoch_ms AS TIMESTAMP)` | Epoch milliseconds, UTC         |
-| DATE       | VARCHAR   | `CAST(date_col AS VARCHAR)`   | The stored instant's ISO text (`2024-01-03T00:00Z`); a `DATE` value such as `CURRENT_DATE` gives `YYYY-MM-DD` |
+| DATE       | VARCHAR   | `CAST(date_col AS VARCHAR)`   | `YYYY-MM-DD`, the UTC day (`2024-01-03`) |
 | DATE       | TIMESTAMP | `CAST(date_col AS TIMESTAMP)` | Time set to 00:00:00            |
 | TIMESTAMP  | DATE      | `CAST(ts_col AS DATE)`        | Drops time component            |
-| TIMESTAMP  | VARCHAR   | `CAST(ts_col AS VARCHAR)`     | The instant's ISO text, in UTC (`2024-02-10T23:30Z`) |
+| TIMESTAMP  | VARCHAR   | `CAST(ts_col AS VARCHAR)`     | `YYYY-MM-DD HH:MM:SS[.fraction]`, in UTC (`2024-02-10 23:30:00`) |
+| TIME       | VARCHAR   | `CAST(time_col AS VARCHAR)`   | `HH:MM:SS[.fraction]` (`10:30:00`) |
 | BOOLEAN    | INT       | `CAST(true AS INT)`           | true=1, false=0                 |
 | BOOLEAN    | VARCHAR   | `CAST(true AS VARCHAR)`       | 'true' or 'false'               |
 

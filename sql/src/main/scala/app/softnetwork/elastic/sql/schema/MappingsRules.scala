@@ -51,11 +51,24 @@ object MappingsRules {
   private val declarationKey =
     """_meta\.columns\.[^.]+(\.multi_fields\.[^.]+)*\.(data_type|field_order)""".r
 
+  /** Story TF-1c (D-TF-40) -- the Painless a computed column's `_meta` records beside its SQL text
+    * (`_meta.columns.<c>[.multi_fields.<f>]*.script.painless`): a copy of the script the ingest
+    * pipeline executes, whose own change is the pipeline's diff. Written in place with the mapping,
+    * nothing indexed changes -- what an ALTER writes when it re-derives a stored script from its
+    * SQL (`Table.merge`), which the next documents are computed by; the documents already indexed
+    * keep their values, as a pipeline change leaves them. The SQL text (`.script.sql`, a new
+    * expression) and every other `_meta` key keep their safety.
+    */
+  private val storedPainlessKey =
+    """_meta\.columns\.[^.]+(\.multi_fields\.[^.]+)*\.script\.painless""".r
+
   def isSafe(key: String): Boolean = {
 
     if (safeOptions.contains(key)) return true
 
     if (declarationKey.pattern.matcher(key).matches()) return true
+
+    if (storedPainlessKey.pattern.matcher(key).matches()) return true
 
     if (unsafeOptions.contains(key)) return false
 

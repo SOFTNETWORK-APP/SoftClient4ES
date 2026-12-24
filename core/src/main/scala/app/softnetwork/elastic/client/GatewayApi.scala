@@ -1701,7 +1701,11 @@ class TableExecutor(
           logger.info(
             s"🔧 Applying $indexName new pipeline settings [${alterTableSettings.map(_.sql).mkString(", ")}]."
           )
-          val schema = updatingSchema.merge(alterTableSettings)
+          // the settings alone (story TF-1c, A-13): `updatingSchema` is the table this ALTER
+          // merged, its computed columns already re-derived, and only `indexSettings` is read
+          // here -- a second `merge` would parse and render every one of them again. The restore
+          // of a failed migration runs this same step.
+          val schema = updatingSchema.mergeSettings(alterTableSettings)
           api
             .updateSettings(
               indexName,

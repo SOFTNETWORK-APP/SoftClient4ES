@@ -477,29 +477,50 @@ package object sql {
 
   }
 
-  /** @param key
-    *   the identity this parameter is deduplicated on, when it differs from the literal.
-    *
-    * 🔴 Issue #373. An identifier registers as a `LiteralParam` in a PROCESSOR or TRANSFORM context
-    * (its operand is `ctx.<field>` / `doc['<alias>'].value`, not a doc-value read), so
-    * `Identifier.contextKey` -- #370's fix -- never applied there and two different chains over one
-    * column collapsed onto a single parameter again: `SCRIPT AS (CASE WHEN YEAR(d) > MONTH(d) …)`
-    * emitted `….get(ChronoField.YEAR).get(ChronoField.MONTH_OF_YEAR)` on ONE `ctx.d`.
-    *
-    * ⚠️ Used at ONE site -- the processor's parsed temporal base. Keying the identifier
-    * registrations themselves was measured to fix nothing and to cost a DEAD duplicate declaration,
-    * so it is deliberately not done; see the call site.
-    */
+  /** A parameter whose declaration is `literal`, deduplicated on it. */
   case class LiteralParam(
     literal: String,
-    maybeCheckNotNull: Option[String] = None,
-    key: Option[String] = None
+    maybeCheckNotNull: Option[String] = None
   ) extends PainlessParam {
     override def param: String = literal
-    override def contextKey: String = key.getOrElse(literal)
     override def sql: String = ""
     override def nullable: Boolean = maybeCheckNotNull.nonEmpty
     override def checkNotNull: String = maybeCheckNotNull.getOrElse("")
+  }
+
+  /** The PARSED base of a temporal column in an ingest processor (`Identifier.painless`): `ref` is
+    * the name the raw value the processor reads (`ctx.<field>`) is bound to, read once (story
+    * TF-1c, D-TF-39), `parse` the temporal it denotes (`SQLTypeUtils.processorTemporalParse`), and
+    * `key` the identity it is deduplicated on.
+    *
+    * 🔴 Its declaration is NULL for a NULL or missing value, and every method a function folds onto
+    * it -- `YEAR`'s `.get(ChronoField.YEAR)`, `DATE_TRUNC`'s, an interval's `.plus(…)` -- lands
+    * INSIDE that test: `(ref == null ? null : (def)(<parse><methods>))`, the NULL spelling
+    * `SQLTypeUtils.processorNullGuard` gives every ingest temporal (#292). The parse ran on the
+    * NULL and threw, and a computed column's `ignore_failure: true` stored NOTHING where SQL
+    * answers a value: `COALESCE(YEAR(d), 0)` stored no 0 over a NULL `d` (story TF-1c, C5, MEASURED
+    * on Elasticsearch 8.18.3). The test is the parameter's own, so the methods appended to it need
+    * no guard of their own at any appender, whatever the column's nullability (Elasticsearch
+    * enforces no NOT NULL on a document being indexed): `(def)` is load-bearing, Painless types `c
+    * ? null : X` as `Object`, which has no `get`.
+    *
+    * 🔴 Keyed on the CHAIN (`key`, issue #373): the parse is the same for every chain over one
+    * column, so `YEAR(d)` and `MONTH(d)` collapsed onto one parameter and both folds landed on it
+    * (`….get(ChronoField.YEAR).get(ChronoField.MONTH_OF_YEAR)`). Keying the identifier
+    * registrations themselves was measured to fix nothing and to cost a DEAD duplicate declaration.
+    */
+  case class ProcessorTemporalParam(ref: String, parse: String, key: String) extends PainlessParam {
+    override def param: String = parse
+    override def contextKey: String = key
+    override def sql: String = ""
+
+    /** NULL whenever `ref` is, so `PainlessContext.addParam` registers it and declares its
+      * [[checkNotNull]].
+      */
+    override def nullable: Boolean = true
+
+    override def checkNotNull: String =
+      SQLTypeUtils.processorNullGuard(ref, s"(def)($parse${painlessMethods.mkString("")})")
   }
 
   sealed trait PainlessContextType
@@ -899,8 +920,13 @@ package object sql {
             )
           )
         case param: PainlessParam =>
-          // By `contextKey`, not `equals`: see `PainlessParam.contextKey` (issue #370).
-          Try(_values(_keys.indexWhere(_.contextKey == param.contextKey))).toOption
+          // By `contextKey`, not `equals`: see `PainlessParam.contextKey` (issue #370). A miss is
+          // tested, not thrown: `_values(-1)` threw on every NEW parameter -- every `addParam` asks
+          // here first -- and filled a stack trace each time, ≈ 3 µs a registration and the larger
+          // part of a script's render (story TF-1c, A-7, MEASURED). Same answers.
+          Try(_keys.indexWhere(_.contextKey == param.contextKey)).toOption.collect {
+            case index if index >= 0 => _values(index)
+          }
         case f: FunctionWithIdentifier => get(f.identifier)
         case _                         => None
       }
@@ -2616,9 +2642,12 @@ package object sql {
         *
         * Only when a temporal is actually required: a `keyword` is a `String` in both contexts, so
         * `UPPER(a)` and `CAST(zip AS BIGINT)` stay byte-identical.
+        *
+        * The parsed base is a parameter of its own, registered by `processorTemporalBase`: this is
+        * its name.
         */
       val processorBase: Option[String] =
-        context.filter(_.isProcessor).flatMap { _ =>
+        context.filter(_.isProcessor).flatMap { ctx =>
           orderedFunctions.headOption
             .collect {
               // ... and only when the operand is CHAINED. A function that takes this identifier as
@@ -2638,19 +2667,12 @@ package object sql {
                     f.in == SQLTypes.Timestamp) =>
                 f
             }
-            .flatMap(_ => SQLTypeUtils.processorTemporal(processParamName, declaredType))
+            .flatMap(_ => processorTemporalBase(ctx))
         }
       val base =
         context match {
           case Some(ctx) =>
             processorBase
-              // 🔴 Keyed on the CHAIN, like every other registration (issue #373). The parsed
-              // processor base is the SAME literal for every chain over one column, so `YEAR(d)`
-              // and `MONTH(d)` collapsed onto one parameter and both folds landed on it:
-              // `….get(ChronoField.YEAR).get(ChronoField.MONTH_OF_YEAR)`, an `int.get(…)` that
-              // throws -- and in an ingest pipeline `ignore_failure: true` swallows it and the
-              // computed column is simply ABSENT.
-              .flatMap(e => ctx.addParam(LiteralParam(e, None, Some(contextKeyOf(e)))))
               .orElse(ctx.addParam(this))
               .getOrElse("")
           case _ =>
@@ -2670,6 +2692,36 @@ package object sql {
       }
       expr
     }
+
+    /** The parsed base of this column in an ingest processor, registered in `ctx` as a
+      * [[ProcessorTemporalParam]], and its name. `None` when the processor does not parse the
+      * column (`SQLTypeUtils.processorTemporalParse`).
+      *
+      * 🔴 The raw value is read ONCE (story TF-1c, D-TF-39). It is this column's own processor
+      * parameter, the one a bare read of the column declares (`PainlessContext.addParam`): `def
+      * param1 = ctx.d;`, and the NULL test and the parse read that name. Spelled on the raw field,
+      * they read `ctx.d` four times per document (`== null`, `instanceof String`, `.length()`, the
+      * parse), each a `def` map lookup: a DATE column converted to text cost 1.07-1.15x its
+      * control, where the same work over a bound name cost 1.03-1.06x (MEASURED on Elasticsearch
+      * 8.18.3, three runs). This is the one place a processor parses a RAW field: every other
+      * processor parse (`SQLTypeUtils.processorTemporal`, `processorInstant`) reads a name already,
+      * this same parameter among them (#292).
+      *
+      * 🔴 Keyed on the CHAIN, like every other registration (issue #373). The parsed processor base
+      * is the SAME literal for every chain over one column, so `YEAR(d)` and `MONTH(d)` collapsed
+      * onto one parameter and both folds landed on it: `….get(ChronoField.YEAR).get(ChronoField
+      * .MONTH_OF_YEAR)`, an `int.get(…)` that throws -- and in an ingest pipeline `ignore_failure:
+      * true` swallows it and the computed column is simply ABSENT. Its declaration answers NULL for
+      * a NULL value, the methods folded onto it inside that test (story TF-1c, C5).
+      */
+    private[this] def processorTemporalBase(ctx: PainlessContext): Option[String] =
+      if (!SQLTypeUtils.parsesInProcessor(declaredType)) None
+      else {
+        val ref = ctx.addParam(this).getOrElse(processParamName)
+        SQLTypeUtils
+          .processorTemporalParse(ref, declaredType)
+          .flatMap(parse => ctx.addParam(ProcessorTemporalParam(ref, parse, contextKeyOf(parse))))
+      }
 
     override def param: String = paramName
 

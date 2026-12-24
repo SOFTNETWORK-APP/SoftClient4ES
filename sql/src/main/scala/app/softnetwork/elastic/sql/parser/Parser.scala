@@ -484,18 +484,18 @@ object Parser
     ) ~ defaultVal ~ notNull ~ comment ~ (options | success(
       ListMap.empty[String, Value[_]]
     )) ^^ { case name ~ dt ~ cols ~ sc ~ dv ~ nn ~ ct ~ opts =>
-      Column(
-        name,
-        dt,
-        sc.map { case (script, stored) =>
-          ScriptProcessor.fromScript(name, script, Some(dt), materialized = stored)
-        },
-        cols,
-        dv,
-        nn,
-        ct,
-        opts
-      )
+      val column = Column(name, dt, None, cols, dv, nn, ct, opts)
+      column.copy(script = sc.map { case (script, stored) =>
+        // whether a text is stored as written (its own date `format`, a mapping that is not a
+        // date), read by its one predicate (story TF-1c, A-10 / A-11)
+        ScriptProcessor.fromScript(
+          name,
+          script,
+          Some(dt),
+          materialized = stored,
+          keepsWrittenText = column.keepsWrittenText
+        )
+      })
     }
 
   lazy val columns: PackratParser[List[Column]] =

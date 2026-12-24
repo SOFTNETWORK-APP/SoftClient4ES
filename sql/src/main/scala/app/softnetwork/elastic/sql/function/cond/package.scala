@@ -650,6 +650,13 @@ package object cond {
 
     override def args: List[PainlessScript] = List(expr1, expr2)
 
+    /** `NULLIF` COMPARES its two arguments: each is converted to the type they are compared in by
+      * the typing form, which reads no reported type (story TF-1c, A-6). Printing the text of one
+      * side turned `NULLIF(COALESCE(ts, '2024-01-15'), '2024-01-15')` over a NULL `ts` from NULL to
+      * a stored value in an ingest processor (MEASURED on Elasticsearch 8.18.3).
+      */
+    override protected def comparesArguments: Boolean = true
+
     override def identifier: Identifier = Identifier()
 
     override def inputType: SQLAny = SQLTypes.Any
@@ -1466,6 +1473,13 @@ package object cond {
 
     /** An operand or a value as the generic `WHEN` comparison renders it, converted to `compared`:
       * one read in place of its literal (A-98 α) is that literal's quoted text.
+      *
+      * 🔴 A side of a COMPARISON (story TF-1c): converted FROM what it RENDERS ([[javaTypeOf]], the
+      * type [[whenComparison]] already routes on), in the typing form that reads no reported type
+      * (`SQLTypeUtils.coerceCompared`, A-6). From the column's `baseType`, `CASE YEAR(d) WHEN 2025`
+      * converted YEAR's int as a TIMESTAMP -- `param1.toInstant()` on an int: an ingest processor
+      * stored nothing on every valued document (MEASURED on Elasticsearch 8.18.3), and a query
+      * rendered the same conversion.
       */
     private[this] def whenSide(
       side: PainlessScript,
@@ -1476,7 +1490,7 @@ package object cond {
       ComparisonRule.quotedText(side).filter(_ => side ne own) match {
         case Some(text) =>
           SQLTypeUtils.coerce(text, SQLTypes.Varchar, compared, nullable = false, context)
-        case None => SQLTypeUtils.coerce(own, own.baseType, compared, context)
+        case None => SQLTypeUtils.coerceCompared(own, javaTypeOf(own), compared, context)
       }
 
     override def validate(): Either[String, Unit] = {
@@ -1831,9 +1845,9 @@ package object cond {
     }
 
     /** The results and the `ELSE` are converted to the type the CASE answers, once, from what each
-      * renders ([[armOf]]). The operand, the `WHEN` values and the conditions are converted FROM
-      * their `baseType` (the `SQLTypeUtils.coerce` overload that names it), to the type they are
-      * compared in ([[comparisonType]]) or to BOOLEAN: those comparisons keep 0.23.0's conversion.
+      * renders ([[armOf]]). The operand and the `WHEN` values are converted FROM what they render
+      * ([[whenSide]]) to the type they are compared in ([[comparisonType]]), and the conditions
+      * FROM their `baseType` to BOOLEAN; a comparison reads no reported type (story TF-1c, A-6).
       */
     override def painless(context: Option[PainlessContext] = None): String =
       SQLTypeUtils.renderingIn(context)(casePainless(context))
