@@ -893,7 +893,7 @@ trait TemporalTextExecutionSpec extends GatewayIntegrationTestKit {
     */
   private val formatShapes: Seq[(String, String, Map[String, String], Any => String)] = {
     val ts = "2025-01-06 10:30:00"
-    Seq(
+    val shapes: Seq[(String, String, Map[String, String], Any => String)] = Seq(
       // a column with its own format takes the text as written, as 0.25.0 wrote it
       (
         "fmt.ts.k",
@@ -967,6 +967,9 @@ trait TemporalTextExecutionSpec extends GatewayIntegrationTestKit {
         timestampText
       )
     )
+    // `date_nanos` exists from Elasticsearch 7.0: 6.8 refuses the mapping, for 0.25.0 too
+    if (ElasticsearchVersion.isEs7OrHigher(elasticVersion)) shapes
+    else shapes.filterNot(_._1 == "map.nanos.ts.k")
   }
 
   /** What `c` holds in the `_source` of each document, where the shape pins it: the value 0.25.0
