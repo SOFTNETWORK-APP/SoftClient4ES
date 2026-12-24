@@ -374,6 +374,26 @@ class PredicateTransformSurvivalSpec extends AnyFlatSpec with Matchers {
       methods.toSeq
     }
 
+    /** The class a use of `name` starting at `start` is NARROWED to by the test right before it,
+      * `name instanceof T ? name…`: story TF-1c's text rule reads a value by its runtime class
+      * (DS-5), so in that branch the receiver is `T`, whatever the declaration reads.
+      */
+    val narrowings: Seq[(String, Class[_])] = Seq(
+      "LocalDate"     -> localDate,
+      "LocalTime"     -> localTime,
+      "LocalDateTime" -> classOf[java.time.LocalDateTime],
+      "ZonedDateTime" -> zoned
+    )
+    def narrowedAt(text: String, name: String, start: Int): Option[Class[_]] =
+      narrowings.collectFirst {
+        case (simple, cls)
+            if text.startsWith(
+              s"$name instanceof $simple ? ",
+              start - s"$name instanceof $simple ? ".length
+            ) =>
+          cls
+      }
+
     var checked = 0
     var untyped = 0
     var outOfScope = 0
@@ -400,9 +420,13 @@ class PredicateTransformSurvivalSpec extends AnyFlatSpec with Matchers {
               case None       => untyped += 1
               case Some(root) =>
                 // every place this name is USED, in the rest of the script
-                val uses = s"""\\b$name(?=\\.)""".r.findAllMatchIn(r.predicate).map(_.end).toSeq
-                uses.foreach { at =>
-                  var receiver: Option[Class[_]] = Some(root)
+                val uses = s"""\\b$name(?=\\.)""".r
+                  .findAllMatchIn(r.predicate)
+                  .map(m => (m.start, m.end))
+                  .toSeq
+                uses.foreach { case (start, at) =>
+                  var receiver: Option[Class[_]] =
+                    Some(narrowedAt(r.predicate, name, start).getOrElse(root))
                   chainAt(r.predicate, at).foreach { method =>
                     receiver.foreach { current =>
                       // 🔴 ALL overloads, not the first: `getMethods` also returns the BRIDGE methods

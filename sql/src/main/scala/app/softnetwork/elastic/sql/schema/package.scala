@@ -38,6 +38,7 @@ import org.slf4j.{Logger, LoggerFactory}
 import scala.collection.immutable.ListMap
 import scala.jdk.CollectionConverters._
 import scala.language.implicitConversions
+import scala.util.control.NonFatal
 
 package object schema {
   val mapper: ObjectMapper = JacksonConfig.objectMapper
@@ -636,8 +637,16 @@ package object schema {
       * the Elasticsearch-load path and the lead's OQ-4 ruling for an operand the schema cannot
       * resolve: it stays SILENT and emits the identity, exactly as before. A DDL statement that
       * works today keeps working; it just stops storing the wrong value.
+      *
+      * @param keepsWrittenText
+      *   whether a text written into the column is stored as it is written
+      *   (`Column.keepsWrittenText`, story TF-1c A-10 / A-11), which the assignment cast reads
       */
-    def resolvedAgainst(schema: Schema, columnPath: String): ScriptProcessor =
+    def resolvedAgainst(
+      schema: Schema,
+      columnPath: String,
+      keepsWrittenText: Boolean
+    ): ScriptProcessor =
       expr match {
         case Some(e) =>
           ScriptProcessor
@@ -646,13 +655,111 @@ package object schema {
               script = resolveAgainstSchema(e, schema),
               dataType = Some(dataType),
               pipelineType = pipelineType,
-              materialized = materialized
+              materialized = materialized,
+              keepsWrittenText = keepsWrittenText
             )
             .copy(description = description, ignoreFailure = ignoreFailure)
         case None => this
       }
 
-    /** The expression to walk FOR VALIDATION, and for nothing else.
+    /** Story TF-1c (D-TF-40) -- this processor, read back from Elasticsearch ([[expr]] `None`),
+      * RE-DERIVED from its stored SQL ([[parseStoredScript]], the `_meta.script.sql` text parsed by
+      * the production the DDL grammar uses, as [[validationExpr]] parses it) against `schema`, as
+      * [[resolvedAgainst]] derives a DDL one. Called by `Table.merge` alone, for every ALTER: a
+      * table created by an earlier version holds that version's Painless in its pipeline AND in
+      * `_meta.columns.<c>.script.painless`, and a column whose `format` or mapping an ALTER changes
+      * needs its script derived again. Never on a query path (`Table.update`, which `Index.schema`
+      * runs on every schema load, does not call it).
+      *
+      * Only the Painless moves: the stored SQL text, the description, `ignore_failure`, the
+      * pipeline type and the `STORED` flag are kept, so no processor is added, dropped or un-gated.
+      * The result keeps `expr = None` -- the loaded shape -- so nothing after the merge renders it
+      * again.
+      *
+      * 🔴 FAIL OPEN, on the parse and on the render: a stored text this grammar no longer accepts
+      * ([[parseStoredScript]] warns) or whose render throws keeps the stored bytes, with a WARN, so
+      * no ALTER that an earlier version accepted is refused for a column it does not touch (#385's
+      * trap: a rule reaching a legacy column must not make every ALTER of its table fail).
+      *
+      * `this` for a processor that holds an expression: `Table.update` derives it. `this` for a
+      * `STORED` one ([[materialized]]): its script records how the value WAS derived, upstream, and
+      * is never executed here (`Column.processors` skips it) -- the carve-out every rule over a
+      * computed column's operands makes (`validateScriptReferences`), since its operands need not
+      * exist in this table.
+      */
+    private[elastic] def rederived(
+      schema: Schema,
+      columnPath: String,
+      keepsWrittenText: Boolean
+    ): ScriptProcessor =
+      rederivedWith(e => copy(expr = Some(e)).resolvedAgainst(schema, columnPath, keepsWrittenText))
+
+    /** [[rederived]] with its render given: the fail-open, apart from the render it guards.
+      *
+      * The stored text is parsed HERE, into a tree this ALTER owns ([[parseStoredScript]], the
+      * production [[validationExpr]] parses with), never through the memo of the processor read
+      * back: that processor may be a cached table's, which concurrent statements share, and a
+      * render writes into the tree it renders (`PainlessParam.addPainlessMethod`). The processor
+      * built carries the parse ([[rederivedFrom]]), so the ALTER's validation walks it instead of
+      * parsing the same text again.
+      */
+    private[elastic] def rederivedWith(render: PainlessScript => ScriptProcessor): ScriptProcessor =
+      if (expr.isDefined || materialized) this
+      else
+        parseStoredScript() match {
+          case None => this
+          case Some(e) =>
+            try {
+              val rederived = render(e).copy(script = script, expr = None)
+              rederived.rederivedFrom = Some(e)
+              rederived
+            } catch {
+              case NonFatal(t) =>
+                logger.warn(
+                  s"The stored expression of computed column '$column' cannot be re-derived " +
+                  s"[$script]: ${t.getMessage}; its stored script is kept."
+                )
+                this
+            }
+        }
+
+    /** Story TF-1c (D-TF-40, AC 8) -- the parse of the stored SQL that [[rederivedWith]] rendered
+      * this processor from, carried by every copy [[retargeted]] makes of it ([[Column.update]]),
+      * so the same ALTER's validation (`validateScriptReferences`, through [[validationExpr]])
+      * walks it instead of parsing the same text again: ONE parse per computed column per ALTER, as
+      * before the re-derivation, which adds its render alone (AC 8's per-column budget). It is a
+      * parse of [[script]] by the production [[validationExpr]] parses with, so a rule walking it
+      * answers what it answers over a fresh parse (pinned).
+      *
+      * Set once, before the processor leaves [[rederivedWith]] or [[retargeted]]; not part of the
+      * processor's equality. Any other `copy` drops it, which costs a parse and changes no answer.
+      */
+    @volatile private var rederivedFrom: Option[PainlessScript] = None
+
+    /** This processor writing `column` with `source` ([[Column.update]] moves a column's path), the
+      * parse it was re-derived from kept ([[rederivedFrom]]).
+      */
+    private[schema] def retargeted(column: String, source: String): ScriptProcessor = {
+      val moved = copy(column = column, source = source)
+      moved.rederivedFrom = rederivedFrom
+      moved
+    }
+
+    /** The stored SQL text ([[script]], `_meta.script.sql`) parsed by the `scriptValue` production
+      * the DDL grammar uses; `None`, with a WARN, for a text that grammar does not accept. The ONE
+      * parse of a stored script: [[validationExpr]] 's and [[rederivedWith]] 's.
+      */
+    private def parseStoredScript(): Option[PainlessScript] = {
+      val reparsed = Parser.parseScriptExpression(script)
+      if (reparsed.isEmpty)
+        logger.warn(
+          s"The stored expression of computed column '$column' cannot be parsed [$script]; " +
+          "its column references are not checked and its script is not re-derived."
+        )
+      reparsed
+    }
+
+    /** The expression to walk FOR VALIDATION, and to re-derive a stored script from at an ALTER.
       *
       * 🔴 [[expr]] is `None` for every processor read back out of Elasticsearch, so a rule that
       * walks `expr` alone is blind on exactly the path production takes: `ALTER TABLE t DROP COLUMN
@@ -661,30 +768,26 @@ package object schema {
       * carries it -- so the reference set is recoverable by re-parsing it through the SAME
       * `scriptValue` production the DDL grammar uses.
       *
-      * 🔴 This NEVER feeds emission. `expr` deliberately stays `None`, so
+      * 🔴 Its parse ([[parseStoredScript]]) feeds emission at ONE place, by the lead's decision
+      * (story TF-1c, D-TF-40, reversing #385's "validation only" for it): `Table.merge`, through
+      * [[rederived]], which parses into a tree of its own and hands it on, so every ALTER
+      * re-derives a loaded computed column from its stored SQL. `expr` itself stays `None`, so
       * [[ScriptProcessor.resolvedAgainst]] keeps its documented behaviour ("returns `this`
       * unchanged whenever there is no expression to re-derive from") and no stored Painless moves
-      * under a table that is merely being altered. Populating `expr` at load time would re-derive
-      * `source` for every loaded processor -- a far wider change than the rule this serves.
+      * under a table that is merely LOADED (`Table.update`, every query's schema load).
       *
       * 🔴 A text this grammar does NOT accept is SKIPPED, with a WARN, not rejected. A legacy or
       * hand-written `_meta.script.sql` must not block every future ALTER on that table; the cost of
-      * the fail-open is that such a column's references go unchecked, which is exactly today's
-      * behaviour for it. A reviewer will challenge this: it is deliberate.
+      * the fail-open is that such a column's references go unchecked and its script is kept as
+      * stored, which is exactly today's behaviour for it. A reviewer will challenge this: it is
+      * deliberate.
       *
-      * `lazy`, because both consumers (the projection drop and `validateScriptReferences`) can ask
-      * the same processor and the parse is not free.
+      * `lazy`, because its consumers (the projection drop, `validateScriptReferences`) can ask the
+      * same processor and the parse is not free; a processor an ALTER re-derived reuses the parse
+      * it was rendered from ([[rederivedFrom]]).
       */
     private[elastic] lazy val validationExpr: Option[PainlessScript] =
-      expr.orElse {
-        val reparsed = Parser.parseScriptExpression(script)
-        if (reparsed.isEmpty)
-          logger.warn(
-            s"The stored expression of computed column '$column' cannot be parsed [$script]; " +
-            "its column references are not checked."
-          )
-        reparsed
-      }
+      expr.orElse(rederivedFrom).orElse(parseStoredScript())
 
     override def baseType: SQLType = dataType
 
@@ -1337,21 +1440,77 @@ package object schema {
       */
     def assemble(prologue: String, expression: String, column: String): String =
       ScriptTarget.assemble(prologue, expression, column)
+
+    /** The EXPRESSION an ingest script writes into a column declared `declared`: `script` rendered
+      * in the processor scope of `ctx`, then cast to the column's type as SQL's assignment does
+      * (story TF-1c, A-9, `SQLTypeUtils.assignmentCast`). Render the prologue (`ctx.toString`)
+      * AFTER it: the cast binds its value as a parameter of `ctx`.
+      *
+      * 🔴 The ONE seam every producer of an ingest script goes through (#292): a computed column's
+      * processor (`ScriptProcessor.fromScript`), an UPDATE's SET, a materialized view's computed
+      * field. A text written into a DATE / TIME / TIMESTAMP / DATETIME column was written as SQL
+      * spells it (`2025-01-06 10:30:00`), which the `date` mapping refuses.
+      *
+      * @param ctx
+      *   a `PainlessContext(Processor)`, empty or holding what the caller already declared
+      * @param keepsWrittenText
+      *   whether a text written into the column is stored as it is written
+      *   (`Column.keepsWrittenText`, story TF-1c A-10 / A-11: its own date `format`, or a mapping
+      *   that is not a date): then nothing is cast
+      */
+    def render(
+      script: PainlessScript,
+      declared: SQLType,
+      ctx: PainlessContext,
+      keepsWrittenText: Boolean = false
+    ): String =
+      renderAs(script, Some(declared), keepsWrittenText, ctx)._1
+
+    /** [[render]] and the column's type: `declared`, else the type `script` writes
+      * ([[SQLTypeUtils.processorType]], read AFTER the render as the processor always read it), and
+      * then nothing is cast. The cast reads what the script writes AS WRITTEN
+      * ([[SQLTypeUtils.writtenType]], D-TF-37): `CAST(ts AS VARCHAR)` writes a VARCHAR.
+      */
+    private[schema] def renderAs(
+      script: PainlessScript,
+      declared: Option[SQLType],
+      keepsWrittenText: Boolean,
+      ctx: PainlessContext
+    ): (String, SQLType) = {
+      val rendered = SQLTypeUtils.renderingIn(Some(ctx))(script.painless(Some(ctx)))
+      val column = declared.getOrElse(SQLTypeUtils.processorType(script))
+      val cast = SQLTypeUtils.assignmentCast(
+        rendered,
+        SQLTypeUtils.writtenType(script),
+        column,
+        keepsWrittenText,
+        ctx
+      )
+      (cast, column)
+    }
   }
 
   object ScriptProcessor {
+
+    /** @param keepsWrittenText
+      *   whether a text written into the column is stored as it is written
+      *   (`Column.keepsWrittenText`, story TF-1c A-10 / A-11): every producer that knows the column
+      *   passes it beside `dataType`
+      */
     def fromScript(
       column: String,
       script: PainlessScript,
       dataType: Option[SQLType] = None,
       pipelineType: IngestPipelineType = IngestPipelineType.Default,
-      materialized: Boolean = false
+      materialized: Boolean = false,
+      keepsWrittenText: Boolean = false
     ): ScriptProcessor = {
       val ctx = PainlessContext(PainlessContextType.Processor)
       // 🔴 The body is rendered FIRST and bound: rendering is what REGISTERS the parameters and the
       // hoisted locals, so `ctx` is only complete afterwards. An inline `s"$ctx${script.painless…}"`
-      // would print an EMPTY prologue (the same trap `PainlessResidualsSpec.fieldOf` records).
-      val expression = SQLTypeUtils.renderingIn(Some(ctx))(script.painless(Some(ctx)))
+      // would print an EMPTY prologue (the same trap `PainlessResidualsSpec.fieldOf` records). The
+      // value is cast to the declared column type there (TF-1c, A-9), which binds one more.
+      val (expression, columnType) = IngestScript.renderAs(script, dataType, keepsWrittenText, ctx)
       val prologue = ctx.toString
       // 🔴 The old assembly had a `case Array(single) if single.trim.startsWith("return ")` arm
       // that stripped a leading `return `. It is gone because it was DEAD, and #293's lesson is
@@ -1368,8 +1527,9 @@ package object schema {
         pipelineType = pipelineType,
         script = script.sql,
         column = column,
-        // the type THIS script writes, read in its scope like its render (#292)
-        dataType = dataType.getOrElse(SQLTypeUtils.processorType(script)),
+        // the declared type, else the type THIS script writes, read in its scope like its render
+        // (#292)
+        dataType = columnType,
         source = source,
         materialized = materialized,
         expr = Some(script)
@@ -2166,10 +2326,11 @@ package object schema {
 
     def update(struct: Option[Column] = None): Column = {
       val updated = this.copy(struct = struct)
-      // update script accordingly with new path
+      // update script accordingly with new path (`retargeted`: a re-derived script keeps the
+      // parse it was rendered from, which the ALTER's validation walks, story TF-1c, D-TF-40)
       val updated_script =
         script.map { sc =>
-          sc.copy(
+          sc.retargeted(
             column = updated.path,
             source =
               sc.source.replace(ScriptTarget.reference(name), ScriptTarget.reference(updated.path))
@@ -2191,9 +2352,50 @@ package object schema {
       */
     def resolveScript(schema: Schema): Column =
       copy(
-        script = script.map(_.resolvedAgainst(schema, path)),
+        script = script.map(_.resolvedAgainst(schema, path, keepsWrittenText)),
         multiFields = multiFields.map(_.resolveScript(schema))
       )
+
+    /** Story TF-1c (D-TF-40) -- this column with its computed script, and its sub-fields',
+      * re-derived from the stored SQL when it was read back from Elasticsearch
+      * ([[ScriptProcessor.rederived]]), against `schema`. For `Table.merge` alone. Runs, like
+      * [[resolveScript]], on a column whose `path` is settled.
+      */
+    private[schema] def rederiveStoredScripts(schema: Schema): Column =
+      copy(
+        script = script.map(_.rederived(schema, path, keepsWrittenText)),
+        multiFields = multiFields.map(_.rederiveStoredScripts(schema))
+      )
+
+    /** Whether this column, or a sub-field, holds a computed script read back from Elasticsearch
+      * (no parsed expression) that it executes (not `STORED`): what `Table.merge` re-derives
+      * (D-TF-40, [[ScriptProcessor.rederived]]).
+      */
+    private[schema] def holdsStoredScript: Boolean =
+      script.exists(s => s.expr.isEmpty && !s.materialized) ||
+      multiFields.exists(_.holdsStoredScript)
+
+    /** Story TF-1c (A-10, A-11) -- whether a text written into this column is stored AS IT IS
+      * WRITTEN. THE predicate (#292) of the assignment cast's condition
+      * (`SQLTypeUtils.assignmentCast`): a text written into a DATE / TIME / TIMESTAMP / DATETIME
+      * column is cast to the instant it spells only when this is false. Every producer of the
+      * column's ingest script reads it here: the DDL column, its re-derivation against the table
+      * (`CREATE`, `ALTER`, a copied column), an `UPDATE`'s `SET`.
+      *
+      * True when the column
+      *   - carries its OWN date `format`: the `format` option [[node]] writes into its mapping as
+      *     it is (a column read back from Elasticsearch holds the option exactly when its mapping
+      *     holds the attribute, `IndexField`); its format, not `strict_date_optional_time`, reads
+      *     the text, and the cast's spelling is one it may refuse (A-10). Not the field `meta`'s
+      *     `sql_format` (`FieldMeta`): it is written for a column with no format too
+      *     (Elasticsearch's default) and left out past its value limit;
+      *   - is not mapped as a date ([[mappingType]], the one Elasticsearch type of the column, is
+      *     neither `date` nor `date_nanos`): `c TIMESTAMP ... OPTIONS (type = 'keyword')` stores
+      *     the text itself, and a cast would change the stored value (A-11). `date_nanos` reads the
+      *     cast's spelling as `date` does.
+      */
+    def keepsWrittenText: Boolean =
+      options.contains("format") || (mappingType != "date" && mappingType != "date_nanos")
 
     def sql: String = {
       val opts = if (options.nonEmpty) {
@@ -3012,7 +3214,29 @@ package object schema {
         .map(_.processor(this))
         .toSeq ++ implicitly[Seq[IngestProcessor]](primaryKey)
 
-    def merge(statements: Seq[AlterTableStatement]): Table = {
+    def merge(statements: Seq[AlterTableStatement]): Table =
+      applied(statements).rederivingStoredScripts.update()
+
+    /** Story TF-1c (A-13) -- index `settings` applied to this table as [[merge]] applies them (the
+      * same fold, [[applied]]), then `update()`, and NOTHING re-derived: the settings step of a
+      * migrating ALTER (`GatewayApi.migrateToNewSchema`, and the restore of a failed one), which
+      * runs over the table that ALTER's own [[merge]] already re-derived and reads the result's
+      * `indexSettings` alone. A setting changes nothing a computed column's script reads, so
+      * [[rederivingStoredScripts]] there would only parse and render every computed column a second
+      * time, for bytes nobody reads (measured: +167 µs per computed column per ALTER).
+      *
+      * Typed to settings, so a statement that changes a column cannot skip the re-derivation: it
+      * goes through [[merge]]. Not a flag on the re-derived processors either: the client caches
+      * the table an ALTER merged, and a flag carried by it would make the next ALTER keep a stale
+      * script.
+      */
+    private[elastic] def mergeSettings(settings: Seq[AlterTableSetting]): Table =
+      applied(settings).update()
+
+    /** `statements` applied to this table one after the other: the fold [[merge]] and
+      * [[mergeSettings]] share. Nothing settled or re-derived yet.
+      */
+    private def applied(statements: Seq[AlterTableStatement]): Table = {
       if (!isRegular)
         // BIDC-10a Part D - the deliberate exception recorded in TableType's scaladoc: this is the
         // engine refusing an operation on its own construct, so it names the STORED type. Every
@@ -3327,9 +3551,37 @@ package object schema {
             case _ => table
           }
         }
-        .update()
-
     }
+
+    /** Story TF-1c (D-TF-40) -- every computed column read back from Elasticsearch (but a `STORED`
+      * one), RE-DERIVED from its stored SQL against this table, as the column's script would be
+      * derived if it were declared now ([[Column.rederiveStoredScripts]]). The ALTER seam:
+      * [[merge]] calls it once every statement is applied, so the column's altered `format`,
+      * mapping or path is the one it reads, and then `update()` writes `_meta` from the re-derived
+      * bytes. The ALTER writes them in place: the pipeline, and `_meta`'s copy of the Painless, a
+      * key `MappingsRules` holds safe -- no reindex.
+      *
+      * Why every column at every ALTER: a table created by an earlier version holds that version's
+      * Painless both in its pipeline and in `_meta.columns.<c>.script.painless`, and a processor
+      * read back carries no expression, so before this no ALTER ever re-derived it -- the next
+      * `ALTER TABLE` did not repair it, and `ALTER COLUMN c SET OPTIONS (format = ...)` kept a
+      * script written for the column without its format. A table this version wrote is a fixed
+      * point: its re-derived bytes are its stored bytes, so the ALTER changes nothing for it.
+      *
+      * NOT in [[update]]: `Index.schema` runs it on every schema load of a query, and `Table.diff`
+      * runs it on the table it compares against, whose stored `_meta` it would hide.
+      *
+      * Cost: one render per computed column read back, per ALTER, and its parse, which the ALTER's
+      * validation then walks instead of parsing the text itself (`ScriptProcessor.rederivedFrom`);
+      * nothing for a table without one.
+      */
+    private def rederivingStoredScripts: Table =
+      if (!columns.exists(_.holdsStoredScript)) this
+      else {
+        // the paths settled as `update()` settles them (a renamed STRUCT moves its sub-fields)
+        val settled = copy(columns = columns.map(_.update()))
+        settled.copy(columns = settled.columns.map(_.rederiveStoredScripts(settled)))
+      }
 
     def mergeWithSearch(search: SingleSearch): Table = {
       val fields = search.update(Some(this)).select.fields

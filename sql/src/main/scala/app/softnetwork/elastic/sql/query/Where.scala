@@ -1303,6 +1303,14 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
     id.functions.isEmpty &&
     (id.chainType == SQLTypes.Any || id.chainType.isInstanceOf[SQLTemporal])
 
+  /** Does an ingest processor read the LEFT operand as the parse of a bare temporal column
+    * ([[leftOperand]]'s `processorTemporal`, story TF-1c Q4)? Then the operand is no longer the
+    * parameter, and the parameter shortcut of `comparisonPainless` must not compare the latter.
+    */
+  private def processorParsesBareColumn(ctx: PainlessContext): Boolean =
+    ctx.isProcessor && leftLiteralReading.isEmpty && identifier.originalType == SQLTypes.Any &&
+    parsesAsBareColumn(identifier) && SQLTypeUtils.parsesInProcessor(identifier.declaredType)
+
   /** The RIGHT operand's ingest-script parse — the symmetric half of [[parsesAsBareColumn]] (issue
     * #384, item 3).
     *
@@ -1394,7 +1402,9 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
             // and it is the last reason a `DATE_PARSE` predicate could not work. The doc-value is a
             // temporal only when the COLUMN is, which `baseType` is the thing that knows. The
             // condition is `narrowsToValueType`'s, which the types of this comparison read (#292).
-            if (narrowsToValueType)
+            // ...but never the RAW `ctx` value an ingest processor parses (story TF-1c, Q4): its
+            // parse is narrowed instead, inside its NULL test (`coerced` below)
+            if (narrowsToValueType && !processorParsesBareColumn(ctx))
               valueType match {
                 case SQLTypes.Date =>
                   identifier.addPainlessMethod(".toLocalDate()")
@@ -1457,8 +1467,15 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
         case Some(ctx)
             if identifier.originalType == SQLTypes.Any && ctx.isProcessor &&
               parsesAsBareColumn(identifier) =>
+          // beside a DATE or a TIME literal the parse is read as that literal's class, as a query
+          // narrows its doc value above (story TF-1c, Q4)
           SQLTypeUtils
-            .processorTemporal(chain, identifier.declaredType)
+            .processorTemporalAs(
+              chain,
+              identifier.declaredType,
+              if (narrowsToValueType && processorParsesBareColumn(ctx)) valueType
+              else SQLTypes.Timestamp
+            )
             .getOrElse(
               convertedLeft(chain, operandType, targetedType, identifier.nullable, context)
             )
@@ -2071,9 +2088,16 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
           // byte-identical while sending everything else to the general path below, which binds the
           // operand to a local (`bindLocal`) and guards it -- the machinery `UPPER(status)` and
           // `ABS(amount)` already used, and the reason those were never affected.
+          //
+          // 🔴 ...and never in an ingest processor over a bare temporal column (story TF-1c, Q4): the
+          // parameter there is the RAW `ctx` value, while the operand is its parse (`leftOperand`),
+          // so `CASE WHEN ts > '2025-01-10' THEN 1 ELSE 0 END` compared the raw value, threw, and a
+          // computed column's `ignore_failure: true` stored NOTHING on every valued row (MEASURED on
+          // Elasticsearch 8.18.3), where SQL answers 1 or 0.
           case Some(p)
               if !rightNullable && p == chainRendering &&
-                (implicitComparisonTarget.isEmpty || innerLeft == chainRendering) =>
+                (implicitComparisonTarget.isEmpty || innerLeft == chainRendering) &&
+                !processorParsesBareColumn(ctx) =>
             if (identifier.nullable)
               return PainlessNullLogic.unknownIsFalse(
                 PainlessNullLogic.anyNull(p),

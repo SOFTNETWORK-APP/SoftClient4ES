@@ -445,32 +445,40 @@ class ConditionalArmClassSpec extends AnyFlatSpec with Matchers {
   }
 
   "an ingest processor" should "render a conditional as it did" in {
-    scriptOf(
-      "SELECT CASE WHEN n > 0 THEN CAST(d AS DATE) ELSE d2 END FROM t",
-      PainlessContextType.Processor
-    ) shouldBe
-    "def param1 = ctx.n; " +
-    "def param2 = (ctx.d instanceof String ? (ctx.d.length() > 10 ? ZonedDateTime.parse((ctx.d).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS) : LocalDate.parse((ctx.d).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(ctx.d).atZone(ZoneId.of('Z'))); " +
-    "def param3 = param1 == null ? false : (param1 > 0); " +
-    "def param4 = ctx.d2; " +
-    "def param5 = (param4 instanceof String ? (param4.length() > 10 ? ZonedDateTime.parse((param4).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS) : LocalDate.parse((param4).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param4).atZone(ZoneId.of('Z'))); " +
-    "param3 ? (param2 instanceof String ? (param2.length() > 10 ? ZonedDateTime.parse((param2).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS) : LocalDate.parse((param2).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param2).atZone(ZoneId.of('Z'))) : param5"
-    scriptOf(
-      "SELECT DATE_TRUNC(COALESCE(CAST(d AS DATE), CAST(ts AS DATE)), MONTH) FROM t",
-      PainlessContextType.Processor
-    ) shouldBe
-    "def param1 = ctx.d; " +
-    "def param2 = ctx.ts; " +
-    "def param3 = (ctx.d instanceof String ? (ctx.d.length() > 10 ? ZonedDateTime.parse((ctx.d).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS) : LocalDate.parse((ctx.d).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(ctx.d).atZone(ZoneId.of('Z'))); " +
-    "def param4 = (param3 instanceof String ? (param3.length() > 10 ? ZonedDateTime.parse((param3).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS) : LocalDate.parse((param3).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param3).atZone(ZoneId.of('Z'))); " +
-    "def param5 = (ctx.ts instanceof String ? ZonedDateTime.parse((ctx.ts).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : Instant.ofEpochMilli(ctx.ts).atZone(ZoneId.of('Z'))); " +
-    "def param6 = (param5 instanceof String ? ZonedDateTime.parse((param5).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : Instant.ofEpochMilli(param5).atZone(ZoneId.of('Z'))); " +
-    "def param7 = (param4 != null ? param4 : param6); " +
-    "(param7 == null) ? null : (def)(param7.withDayOfMonth(1).truncatedTo(ChronoUnit.DAYS))"
-    scriptOf("SELECT LAST_DAY(ts) FROM t", PainlessContextType.Processor) shouldBe
-    "def param1 = ctx.ts; " +
-    "def param2 = (param1 instanceof String ? ZonedDateTime.parse((param1).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : Instant.ofEpochMilli(param1).atZone(ZoneId.of('Z'))); " +
-    "(param1 == null) ? null : param2.with(TemporalAdjusters.lastDayOfMonth())"
+    // story TF-1c (C5): every parse is behind its own NULL test -- a chain's parameter (A-5) and an
+    // arm's. The three are read together, so one run shows every moved line.
+    Seq(
+      scriptOf(
+        "SELECT CASE WHEN n > 0 THEN CAST(d AS DATE) ELSE d2 END FROM t",
+        PainlessContextType.Processor
+      ),
+      scriptOf(
+        "SELECT DATE_TRUNC(COALESCE(CAST(d AS DATE), CAST(ts AS DATE)), MONTH) FROM t",
+        PainlessContextType.Processor
+      ),
+      scriptOf("SELECT LAST_DAY(ts) FROM t", PainlessContextType.Processor)
+    ) shouldBe Seq(
+      // story TF-1c (D-TF-39): the chain's parse reads the raw value through its parameter, bound
+      // once -- declared before it where no bare read had declared it already
+      "def param1 = ctx.n; " +
+      "def param2 = ctx.d; " +
+      "def param3 = (param2 == null ? null : (def)((param2 instanceof String ? (param2.length() > 10 ? ZonedDateTime.parse((param2).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS) : LocalDate.parse((param2).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param2).atZone(ZoneId.of('Z'))))); " +
+      "def param4 = param1 == null ? false : (param1 > 0); " +
+      "def param5 = ctx.d2; " +
+      "def param6 = (param5 == null ? null : (param5 instanceof String ? (param5.length() > 10 ? ZonedDateTime.parse((param5).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS) : LocalDate.parse((param5).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param5).atZone(ZoneId.of('Z')))); " +
+      "param4 ? (param3 == null ? null : (param3 instanceof String ? (param3.length() > 10 ? ZonedDateTime.parse((param3).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS) : LocalDate.parse((param3).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param3).atZone(ZoneId.of('Z')))) : param6",
+      "def param1 = ctx.d; " +
+      "def param2 = ctx.ts; " +
+      "def param3 = (param1 == null ? null : (def)((param1 instanceof String ? (param1.length() > 10 ? ZonedDateTime.parse((param1).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS) : LocalDate.parse((param1).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param1).atZone(ZoneId.of('Z'))))); " +
+      "def param4 = (param3 == null ? null : (param3 instanceof String ? (param3.length() > 10 ? ZonedDateTime.parse((param3).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS) : LocalDate.parse((param3).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param3).atZone(ZoneId.of('Z')))); " +
+      "def param5 = (param2 == null ? null : (def)((param2 instanceof String ? ZonedDateTime.parse((param2).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : Instant.ofEpochMilli(param2).atZone(ZoneId.of('Z'))))); " +
+      "def param6 = (param5 == null ? null : (param5 instanceof String ? ZonedDateTime.parse((param5).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : Instant.ofEpochMilli(param5).atZone(ZoneId.of('Z')))); " +
+      "def param7 = (param4 != null ? param4 : param6); " +
+      "(param7 == null) ? null : (def)(param7.withDayOfMonth(1).truncatedTo(ChronoUnit.DAYS))",
+      "def param1 = ctx.ts; " +
+      "def param2 = (param1 == null ? null : (param1 instanceof String ? ZonedDateTime.parse((param1).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : Instant.ofEpochMilli(param1).atZone(ZoneId.of('Z')))); " +
+      "(param1 == null) ? null : param2.with(TemporalAdjusters.lastDayOfMonth())"
+    )
   }
 
   /** One TIMESTAMP-vs-DATE-conditional shape: the Painless every operator shares, its NULL guard,

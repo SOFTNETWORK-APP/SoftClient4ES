@@ -357,6 +357,46 @@ package object function {
     ): Option[String] =
       None
 
+    /** Does this function COMPARE its arguments (`NULLIF`)? Then each is converted to the type the
+      * two are compared in by the TYPING form, which reads no reported type: a side of a comparison
+      * is no conversion to text (story TF-1c, A-6).
+      */
+    protected def comparesArguments: Boolean = false
+
+    /** Does this function call a METHOD on its TEXT arguments, or pass them to one -- a string
+      * function? Then, in an ingest processor, the SQL text of such an argument is bound ONCE to a
+      * name (`SQLTypeUtils.processorText`), which the call reads, inside its NULL test where
+      * [[guardsTextArguments]] (story TF-1c, D-TF-38).
+      */
+    protected def bindsTextArguments: Boolean = false
+
+    /** Does this function answer NULL for a NULL text argument [[bindsTextArguments]] bound? Not
+      * `CONCAT`, which skips it.
+      */
+    protected def guardsTextArguments: Boolean = bindsTextArguments
+
+    /** The argument `a` at `index`, rendered and converted to `argTypes(index)`: the ONE rendering
+      * of an argument with no parameter of its own, in the prologue and in the call alike (#292). A
+      * conversion to text prints a temporal by the type it REPORTS (story TF-1c, DS-4), bound once
+      * where [[bindsTextArguments]] (D-TF-38).
+      */
+    private[this] def argumentPainless(
+      a: PainlessScript,
+      index: Int,
+      context: Option[PainlessContext]
+    ): String = {
+      val expr = a.painless(context)
+      if (comparesArguments)
+        SQLTypeUtils.coerce(expr, a.baseType, argTypes(index), nullable = false, context)
+      else
+        (if (bindsTextArguments)
+           SQLTypeUtils.processorText(a, expr, a.baseType, argTypes(index), context)
+         else None).getOrElse(
+          SQLTypeUtils
+            .coerceOperand(a, expr, a.baseType, argTypes(index), nullable = false, context)
+        )
+    }
+
     override def painless(context: Option[PainlessContext]): String =
       SQLTypeUtils.renderingIn(context)(functionPainless(context))
 
@@ -373,10 +413,7 @@ package object function {
           .map { case (a, i) =>
             context
               .flatMap(ctx => ctx.get(a).map(_ => ""))
-              .getOrElse(
-                s"def arg$i = ${SQLTypeUtils
-                  .coerce(a.painless(context), a.baseType, argTypes(i), nullable = false, context)};"
-              )
+              .getOrElse(s"def arg$i = ${argumentPainless(a, i, context)};")
           }
           .mkString(" ")
           .trim
@@ -448,10 +485,7 @@ package object function {
           }).getOrElse {
             if (a.nullable) s"arg$i"
             else
-              ownArgumentPainless(i, context).getOrElse(
-                SQLTypeUtils
-                  .coerce(a.painless(context), a.baseType, argTypes(i), nullable = false, context)
-              )
+              ownArgumentPainless(i, context).getOrElse(argumentPainless(a, i, context))
           }
         }
 
@@ -510,7 +544,17 @@ package object function {
         } else
           ""
 
-      val painlessCall = toPainlessCall(callArgs, context)
+      // a text argument bound once (`argumentPainless`, D-TF-38) is NULL where its operand is: the
+      // call lands inside its NULL test, `(txt1 == null ? null : (def)(txt1.indexOf(…) + 1))`
+      val boundTexts =
+        if (guardsTextArguments) callArgs.map(_.trim).filter(SQLTypeUtils.boundText).distinct
+        else Nil
+
+      val painlessCall = {
+        val call = toPainlessCall(callArgs, context)
+        if (boundTexts.isEmpty) call
+        else s"(${boundTexts.map(t => s"$t == null").mkString(" || ")} ? null : (def)($call))"
+      }
 
       if (checkIfNullable) {
         if (assignments.nonEmpty)

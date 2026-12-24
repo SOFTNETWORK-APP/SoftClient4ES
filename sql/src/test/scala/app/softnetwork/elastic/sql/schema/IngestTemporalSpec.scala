@@ -165,12 +165,13 @@ class IngestTemporalSpec extends AnyFlatSpec with Matchers with TableDrivenPrope
       "age"
     ) shouldBe
     "def param1 = ctx.birthdate; " +
-    "def param2 = (param1 instanceof String ? " +
+    // story TF-1c (C5): the parse is behind its own NULL test
+    "def param2 = (param1 == null ? null : (param1 instanceof String ? " +
     """(param1.length() > 10 ? ZonedDateTime.parse((param1).replace(" ", "T"), """ +
     "DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z'))" +
     ".truncatedTo(ChronoUnit.DAYS) : " +
     """LocalDate.parse((param1).replace("/", "-"), DateTimeFormatter.ofPattern("yyyy-MM-dd"))""" +
-    ".atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param1).atZone(ZoneId.of('Z'))); " +
+    ".atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param1).atZone(ZoneId.of('Z')))); " +
     "def param3 = ZonedDateTime.ofInstant(Instant.ofEpochMilli(System.currentTimeMillis()), " +
     "ZoneId.of('Z')); " +
     "def param4 = LocalDate.from(param3).atStartOfDay(ZoneId.of('Z')); " +

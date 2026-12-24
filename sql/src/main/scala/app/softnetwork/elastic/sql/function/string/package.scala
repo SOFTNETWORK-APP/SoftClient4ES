@@ -173,21 +173,51 @@ package object string {
           val nonText =
             Receivers.nonText(SQLTypeUtils.operandType(receiver.reportedType), conditional)
           val one = SQLTypeUtils.asOneValue(rendered)
-          def text(r: String): String = if (nonText) s"String.valueOf($r)" else r
+          // its text is `String.valueOf`, the converting arm FROM a type the receiver does not name
+          // (`SQLTypes.Any`): a temporal one prints by the type it REPORTS (story TF-1c, DS-4)
+          def text(r: String): String =
+            if (nonText)
+              SQLTypeUtils
+                .coerceOperand(
+                  receiver,
+                  r,
+                  SQLTypes.Any,
+                  SQLTypes.Varchar,
+                  nullable = false,
+                  context
+                )
+            else r
           if (!nonText && (!conditional || one == rendered)) call(rendered)
           else
-            context match {
-              case Some(ctx) if conditional && SQLTypeUtils.mayRenderNull(receiver, context) =>
-                val value = ctx.bindLocal(rendered, "lv")
-                s"($value == null ? null : (def)(${call(text(value))}))"
-              // a call over a non-text receiver is typed `def`, as main's doc-value receiver typed
-              // it: `LENGTH(n)`'s `int` beside its NULL guard's `null` does not compile in Painless
-              // ("Cannot cast from [int] to [java.lang.Object]", MEASURED on Elasticsearch 8.18.3)
-              case _ if nonText => s"((def)(${call(text(one))}))"
-              case _            => call(one)
+            (if (nonText)
+               SQLTypeUtils.processorText(receiver, one, SQLTypes.Any, SQLTypes.Varchar, context)
+             else None) match {
+              // in an ingest processor, a temporal receiver's SQL text bound ONCE to a name, and the
+              // call inside its NULL test (story TF-1c, D-TF-38): appended to the text's own NULL
+              // test, a method did not compile. Bound already -- the argument conversion bound it --
+              // it is read as it is, under `FunctionN`'s test
+              case Some(name) if name == one => call(name)
+              case Some(name)                => s"($name == null ? null : (def)(${call(name)}))"
+              case None =>
+                context match {
+                  case Some(ctx) if conditional && SQLTypeUtils.mayRenderNull(receiver, context) =>
+                    val value = ctx.bindLocal(rendered, "lv")
+                    s"($value == null ? null : (def)(${call(text(value))}))"
+                  // a call over a non-text receiver is typed `def`, as main's doc-value receiver
+                  // typed it: `LENGTH(n)`'s `int` beside its NULL guard's `null` does not compile in
+                  // Painless ("Cannot cast from [int] to [java.lang.Object]", MEASURED on
+                  // Elasticsearch 8.18.3)
+                  case _ if nonText => s"((def)(${call(text(one))}))"
+                  case _            => call(one)
+                }
             }
         case None => call(rendered)
       }
+
+    /** A string function calls a method on its text arguments, and every one but `CONCAT` answers
+      * NULL for a NULL one (story TF-1c, D-TF-38).
+      */
+    override protected def bindsTextArguments: Boolean = true
   }
 
   private[string] object Receivers {
@@ -309,6 +339,11 @@ package object string {
       */
     override def checkIfNullable: Boolean = false
 
+    /** A NULL argument is skipped here, so a text argument bound once (D-TF-38) takes no NULL test
+      * of `FunctionN`'s.
+      */
+    override protected def guardsTextArguments: Boolean = false
+
     override def toPainlessCall(
       callArgs: List[String],
       context: Option[PainlessContext]
@@ -318,8 +353,20 @@ package object string {
       else {
         val parts = callArgs.zipWithIndex.map { case (arg, idx) =>
           val value = values(idx)
+          // a temporal argument prints by the type it REPORTS (story TF-1c, DS-4); a text the
+          // argument conversion bound already (D-TF-38) is read as it is, never printed again
           def text(of: String): String =
-            SQLTypeUtils.coerce(of, value.baseType, SQLTypes.Varchar, nullable = false, context)
+            if (SQLTypeUtils.boundText(of.trim)) of
+            else
+              SQLTypeUtils
+                .coerceOperand(
+                  value,
+                  of,
+                  value.baseType,
+                  SQLTypes.Varchar,
+                  nullable = false,
+                  context
+                )
           if (ArithmeticExpression.nullLiteral(value) || arg.trim == "null") "\"\""
           // a literal is never NULL
           else if (ConcatNulls.literal(value)) text(arg)

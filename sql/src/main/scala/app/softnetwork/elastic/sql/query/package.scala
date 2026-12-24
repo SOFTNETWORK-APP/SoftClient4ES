@@ -16,7 +16,14 @@
 
 package app.softnetwork.elastic.sql
 
-import app.softnetwork.elastic.sql.`type`.{SQLArray, SQLReal, SQLType, SQLTypeUtils, SQLTypes}
+import app.softnetwork.elastic.sql.`type`.{
+  SQLArray,
+  SQLLiteral,
+  SQLReal,
+  SQLType,
+  SQLTypeUtils,
+  SQLTypes
+}
 import app.softnetwork.elastic.sql.operator.{
   AND,
   DIFF,
@@ -5336,22 +5343,62 @@ package object query {
     // document (BIDC-2 review, S2-2).
     override def validate(): Either[String, Unit] = where.map(_.validate()).getOrElse(Right(()))
 
-    lazy val customPipeline: IngestPipeline = IngestPipeline(
-      s"update-$table-${Instant.now.toEpochMilli}",
-      IngestPipelineType.Custom,
-      values.map { case (k, v) =>
-        v match {
-          case value: Value[_] =>
-            SetProcessor(
-              pipelineType = IngestPipelineType.Custom,
-              column = k,
-              value = value
-            )
-          case script =>
-            ScriptProcessor.fromScript(k, script, pipelineType = IngestPipelineType.Custom)
-        }
-      }.toSeq
-    )
+    /** The pipeline of the SET clause, each script processor writing the type its script writes. */
+    lazy val customPipeline: IngestPipeline = pipelineWith(Map.empty)
+
+    /** The SET columns whose script writes a TEXT, read where the assignment cast reads it
+      * (`SQLTypeUtils.writtenType`, after the render, #292; D-TF-37): the only ones whose DECLARED
+      * type an UPDATE's pipeline reads (story TF-1c, D-TF-35). Empty for a SET of literals and of
+      * non-text scripts.
+      */
+    lazy val textSetColumns: Set[String] =
+      customPipeline.processors.collect {
+        case p: ScriptProcessor
+            if p.expr.exists(e => SQLTypeUtils.writtenType(e).isInstanceOf[SQLLiteral]) =>
+          p.column
+      }.toSet
+
+    /** [[customPipeline]] with the declared types `schema` gives the SET columns that write a text
+      * ([[textSetColumns]]): each is cast to its column's type, as SQL's UPDATE assigns it (story
+      * TF-1c, D-TF-35; `IngestScript.render`, the one seam), so a TIMESTAMP text written into a
+      * TIMESTAMP column is stored as the instant it spells rather than refused by its `date`
+      * mapping. [[customPipeline]] itself when no such column is in `schema`.
+      */
+    def customPipelineFor(schema: Schema): IngestPipeline = {
+      val declared =
+        textSetColumns.iterator.flatMap(k => schema.find(k).map(c => k -> c)).toMap
+      if (declared.isEmpty) customPipeline else pipelineWith(declared)
+    }
+
+    /** @param declared
+      *   the SET columns `schema` declares: their type, and whether a text written into them is
+      *   stored as it is written (`Column.keepsWrittenText`, A-10 / A-11: its own date `format`, a
+      *   mapping that is not a date)
+      */
+    private[this] def pipelineWith(declared: Map[String, Column]): IngestPipeline =
+      IngestPipeline(
+        s"update-$table-${Instant.now.toEpochMilli}",
+        IngestPipelineType.Custom,
+        values.map { case (k, v) =>
+          v match {
+            case value: Value[_] =>
+              SetProcessor(
+                pipelineType = IngestPipelineType.Custom,
+                column = k,
+                value = value
+              )
+            case script =>
+              val column = declared.get(k)
+              ScriptProcessor.fromScript(
+                k,
+                script,
+                column.map(_.dataType),
+                pipelineType = IngestPipelineType.Custom,
+                keepsWrittenText = column.exists(_.keepsWrittenText)
+              )
+          }
+        }.toSeq
+      )
 
   }
 

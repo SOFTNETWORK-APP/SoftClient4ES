@@ -310,21 +310,25 @@ class PainlessResidualsSpec extends AnyFlatSpec with Matchers with TableDrivenPr
     )
     withClue(emitted) {
       emitted should not include ".get(ChronoField.YEAR).get(ChronoField.MONTH_OF_YEAR)"
-      emitted should include(".get(ChronoField.YEAR); ")
-      emitted should include(".get(ChronoField.MONTH_OF_YEAR); ")
+      // each fold closes its parameter's own NULL test (story TF-1c, A-5)
+      emitted should include(".get(ChronoField.YEAR))); ")
+      emitted should include(".get(ChronoField.MONTH_OF_YEAR))); ")
     }
   }
 
   it should "keep ONE parameter where the chain is the same" in {
-    // The single-chain processor emission must not move: one column, one chain, one parameter.
+    // The single-chain processor emission must not move: one column, one chain, one parameter --
+    // NULL for a NULL value, the fold inside that test (story TF-1c, C5 / A-5), the raw value
+    // read once (D-TF-39).
     processorOf("CREATE TABLE t (d DATE, c INTEGER SCRIPT AS (YEAR(d)))") shouldBe
-    "def param1 = (ctx.d instanceof String ? " +
-    "(ctx.d.length() > 10 ? ZonedDateTime.parse((ctx.d).replace(\" \", \"T\"), " +
+    "def param1 = ctx.d; " +
+    "def param2 = (param1 == null ? null : (def)((param1 instanceof String ? " +
+    "(param1.length() > 10 ? ZonedDateTime.parse((param1).replace(\" \", \"T\"), " +
     "DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z'))" +
     ".truncatedTo(ChronoUnit.DAYS) : " +
-    "LocalDate.parse((ctx.d).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\"))" +
-    ".atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(ctx.d).atZone(ZoneId.of('Z')))" +
-    ".get(ChronoField.YEAR); ctx.c = param1"
+    "LocalDate.parse((param1).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\"))" +
+    ".atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param1).atZone(ZoneId.of('Z')))" +
+    ".get(ChronoField.YEAR))); ctx.c = param2"
   }
 
   // -- item 9: a guarded operand is bound once, not rendered twice -------------------------------
@@ -690,12 +694,14 @@ class PainlessResidualsSpec extends AnyFlatSpec with Matchers with TableDrivenPr
 
   /** The guard must not disable the parse where it IS needed: a bare date column in a processor is
     * still `ctx.d`, and without the parse every date function in an ingest script breaks again
-    * (21.8 Part C, PR #315).
+    * (21.8 Part C, PR #315). The parse reads it through the parameter that aliases it, bound once
+    * (story TF-1c, D-TF-39).
     */
   it should "still parse the raw source field it was written for" in {
     val emitted = processorOf("CREATE TABLE t (d DATE, c INTEGER SCRIPT AS (YEAR(d)))")
     withClue(emitted) {
-      emitted should include("ctx.d instanceof String")
+      emitted should include("def param1 = ctx.d; ")
+      emitted should include("(param1 instanceof String")
       emitted should include(".get(ChronoField.YEAR)")
     }
   }

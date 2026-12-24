@@ -255,11 +255,22 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
       overCase should include(": \"2024-01-15\"; def param5 = LocalDate.parse((param4)")
       callsOnStringLiteral(overCase) shouldBe false
     }
-    // a TIMESTAMP reading renders the literal as written, and is tested as text: main's bytes
+    // a TIMESTAMP reading renders the literal as written, and is tested as text: main's bytes;
+    // story TF-1c (A-9): the text it writes into the TIMESTAMP column is then cast to it, as SQL's
+    // assignment does -- the fallback is stored as `2024-01-15T10:30:00Z`, which the `date` mapping
+    // takes, where main wrote `2024-01-15 10:30:00`, which it refuses
     processor("TIMESTAMP", "COALESCE(ts, '2024-01-15 10:30:00')") shouldBe
-    "def param1 = ctx.ts; ctx.c = (param1 != null ? param1 : \"2024-01-15 10:30:00\")"
+    "def param1 = ctx.ts; def param2 = (param1 != null ? param1 : \"2024-01-15 10:30:00\"); " +
+    "ctx.c = (param2 instanceof String && param2.indexOf(\":\") == 13 && " +
+    "param2.charAt(10) == (char) \" \" ? param2.substring(0, 10) + \"T\" + param2.substring(11) + " +
+    "\"Z\" : param2)"
+    // the literal first: the same text, the same cast (main wrote `2024-01-15 10:30:00`, refused)
     processor("TIMESTAMP", "COALESCE('2024-01-15 10:30:00', ts)") shouldBe
-    "def param1 = ctx.ts; ctx.c = (\"2024-01-15 10:30:00\" != null ? \"2024-01-15 10:30:00\" : param1)"
+    "def param1 = ctx.ts; " +
+    "def param2 = (\"2024-01-15 10:30:00\" != null ? \"2024-01-15 10:30:00\" : param1); " +
+    "ctx.c = (param2 instanceof String && param2.indexOf(\":\") == 13 && " +
+    "param2.charAt(10) == (char) \" \" ? param2.substring(0, 10) + \"T\" + param2.substring(11) + " +
+    "\"Z\" : param2)"
     processor("DATE", "DATE_ADD(COALESCE(ts, '2024-01-15'), INTERVAL 1 DAY)") should include(
       "(param1 != null ? param1 : \"2024-01-15\")"
     )
@@ -301,10 +312,14 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
     "def param1 = ctx.d; def param2 = (param1 != null ? param1 : \"2024-01-15\"); " +
     "def param3 = \"2024-01-15\"; " +
     "ctx.c = param2 != null && param3 != null && param2.compareTo(param3) == 0 ? 1 : 0"
+    // story TF-1c (A-9): the text written into the DATE column is cast to it (a `yyyy-MM-dd`
+    // passes unchanged), the comparison keeps 0.24.0's bytes
     processor("DATE", "NULLIF(COALESCE(d, '2024-01-15'), '2024-01-15')") shouldBe
     "def param1 = ctx.d; def nif1 = (param1 != null ? param1 : \"2024-01-15\"); " +
     "def param2 = nif1 == null || " +
-    "(\"2024-01-15\" != null && nif1.compareTo(\"2024-01-15\") == 0) ? null : nif1; ctx.c = param2"
+    "(\"2024-01-15\" != null && nif1.compareTo(\"2024-01-15\") == 0) ? null : nif1; " +
+    "ctx.c = (param2 instanceof String && param2.indexOf(\":\") == 13 && " +
+    "param2.charAt(10) == (char) \" \" ? param2.substring(0, 10) : param2)"
     // every operator over every such conditional, in a pipeline and in a transform: no java.time
     // value is built from a compared literal, none is compared with the text
     val operands = Seq(
@@ -435,25 +450,32 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
         validated.isText shouldBe true
       }
     }
+    // story TF-1c (A-9): the text a DATE column is written is cast to it (a `yyyy-MM-dd` passes
+    // unchanged); nothing else moves
+    def intoDate(x: String): String =
+      s"""($x instanceof String && $x.indexOf(":") == 13 && $x.charAt(10) == (char) " " ? """ +
+      s"$x.substring(0, 10) : $x)"
     // accepted, CREATE and ALTER, with main's bytes (0.24.0 compares the two texts)
     val accepted = Seq(
       "DATE" -> "NULLIF(COALESCE(d, '2024-01-15'), k)" ->
       ("def param1 = ctx.k; def param2 = ctx.d; def nif1 = (param2 != null ? param2 : " +
       "\"2024-01-15\"); def param3 = nif1 == null || (param1 != null && nif1.compareTo(param1) == 0)" +
-      " ? null : nif1; ctx.c = param3"),
+      s" ? null : nif1; ctx.c = ${intoDate("param3")}"),
       "KEYWORD" -> "NULLIF(k, COALESCE(d, '2024-01-15'))" ->
       ("def param1 = ctx.k; def param2 = ctx.d; def nif1 = (param2 != null ? param2 : " +
       "\"2024-01-15\"); def param3 = param1 == null || (nif1 != null && param1.compareTo(nif1) == 0)" +
       " ? null : param1; ctx.c = param3"),
+      // story TF-1c (DS-1): the DATE arm's parse is behind its NULL test, nothing else moves
       "DATE" -> "NULLIF(CASE WHEN n > 0 THEN d ELSE '2024-01-15' END, k)" ->
       ("def param1 = ctx.k; def param2 = ctx.n; def param3 = ctx.d; def param4 = param2 == null ? " +
-      "false : (param2 > 0); def nif1 = param4 ? (param3 instanceof String ? (param3.length() > 10 " +
+      "false : (param2 > 0); def nif1 = param4 ? (param3 == null ? null : (param3 instanceof String " +
+      "? (param3.length() > 10 " +
       "? ZonedDateTime.parse((param3).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME" +
       ".withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS)" +
       " : LocalDate.parse((param3).replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(" +
       "\"yyyy-MM-dd\")).atStartOfDay(ZoneId.of('Z'))) : Instant.ofEpochMilli(param3).atZone(" +
-      "ZoneId.of('Z'))) : \"2024-01-15\"; def param5 = nif1 == null || (param1 != null && " +
-      "nif1.compareTo(param1) == 0) ? null : nif1; ctx.c = param5")
+      "ZoneId.of('Z')))) : \"2024-01-15\"; def param5 = nif1 == null || (param1 != null && " +
+      s"nif1.compareTo(param1) == 0) ? null : nif1; ctx.c = ${intoDate("param5")}")
     )
     accepted.foreach { case ((decl, expr), bytes) =>
       withClue(s"$expr: ") {
