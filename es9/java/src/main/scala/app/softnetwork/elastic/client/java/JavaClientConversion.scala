@@ -19,14 +19,19 @@ package app.softnetwork.elastic.client.java
 import app.softnetwork.elastic.sql.serialization.JacksonConfig
 import co.elastic.clients.elasticsearch.core.{MsearchResponse, SearchResponse}
 import co.elastic.clients.elasticsearch.core.search.Hit
-import co.elastic.clients.json.JsonpSerializable
-import co.elastic.clients.json.jackson.{JacksonJsonpGenerator, JacksonJsonpMapper}
+import co.elastic.clients.json.{JsonBuffer, JsonData, JsonpSerializable}
+import co.elastic.clients.json.jackson.{
+  JacksonJsonpGenerator,
+  JacksonJsonpMapper,
+  JacksonJsonpParser
+}
 import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.node.ObjectNode
+import com.fasterxml.jackson.databind.node.{NullNode, ObjectNode}
 import com.fasterxml.jackson.databind.util.TokenBuffer
 
 import java.io.{IOException, StringWriter}
 import scala.util.Try
+import scala.util.control.NonFatal
 
 trait JavaClientConversion { _: JavaClientCompanion =>
   private[this] val jsonpMapper = new JacksonJsonpMapper(JacksonConfig.objectMapper)
@@ -44,8 +49,10 @@ trait JavaClientConversion { _: JavaClientCompanion =>
         logger.error(s"Failed to convert response to JSON: ${ex.getMessage}", ex)
         throw new IOException("Failed to serialize Elasticsearch response", ex)
     } finally {
-      Try(generator.close()).failed.foreach { ex =>
-        logger.warn(s"Failed to close JSON generator: ${ex.getMessage}")
+      try generator.close()
+      catch {
+        case NonFatal(ex) =>
+          logger.warn(s"Failed to close JSON generator: ${ex.getMessage}")
       }
     }
   }
@@ -70,8 +77,10 @@ trait JavaClientConversion { _: JavaClientCompanion =>
         val tree: JsonNode = JacksonConfig.objectMapper.readTree(parser)
         tree
       } finally {
-        Try(parser.close()).failed.foreach { ex =>
-          logger.warn(s"Failed to close token-buffer parser: ${ex.getMessage}")
+        try parser.close()
+        catch {
+          case NonFatal(ex) =>
+            logger.warn(s"Failed to close token-buffer parser: ${ex.getMessage}")
         }
       }
     } catch {
@@ -79,8 +88,10 @@ trait JavaClientConversion { _: JavaClientCompanion =>
         logger.error(s"Failed to convert response to a Jackson tree: ${ex.getMessage}", ex)
         throw new IOException("Failed to convert Elasticsearch response to a Jackson tree", ex)
     } finally {
-      Try(generator.close()).failed.foreach { ex =>
-        logger.warn(s"Failed to close JSON generator: ${ex.getMessage}")
+      try generator.close()
+      catch {
+        case NonFatal(ex) =>
+          logger.warn(s"Failed to close JSON generator: ${ex.getMessage}")
       }
     }
   }
@@ -90,15 +101,18 @@ trait JavaClientConversion { _: JavaClientCompanion =>
     *
     * This is the single-parse hits path (softclient4es-arrow#160): each `_source` node is
     * re-parented into the envelope untouched — no serialization, no re-parse. The row parser reads
-    * exactly `_id`, `_index`, `_source`, `_ignored`, `inner_hits` and `fields` per hit, so hits
-    * carrying `inner_hits` or `fields` (UNNEST legs, script fields) fall back to a whole-hit
-    * [[convertToTree]] to keep full shape fidelity — still token-level, never a string.
+    * exactly `_id`, `_index`, `_source`, `_ignored`, `inner_hits` and `fields` per hit, and the
+    * envelope carries nothing else. A hit carrying `fields` (doc values, script fields, the
+    * `fields` API) takes the same path (TF-1d): its `_source` is re-parented, and each `fields`
+    * value is read once from the tokens the transport buffered (see [[fieldValueTree]]). A hit
+    * carrying `inner_hits` (UNNEST legs) falls back to a whole-hit [[convertToTree]] to keep full
+    * shape fidelity — still token-level, never a string.
     */
   protected def hitsToResponseNode(hits: _root_.java.util.List[Hit[ObjectNode]]): ObjectNode = {
     val root = JacksonConfig.objectMapper.createObjectNode()
     val hitsArray = root.putObject("hits").putArray("hits")
     hits.forEach { hit =>
-      if (hit.innerHits().isEmpty && hit.fields().isEmpty) {
+      if (hit.innerHits().isEmpty) {
         val hitNode = hitsArray.addObject()
         Option(hit.id()).foreach(id => hitNode.put("_id", id))
         // SCHEMA-6 (D6) -- the index the hit came from: a several-valued cell names it, and the
@@ -115,12 +129,58 @@ trait JavaClientConversion { _: JavaClientCompanion =>
             ()
           }
         }
+        // TF-1d (D5) -- the values in the order the hit holds them, the order a whole-hit
+        // conversion writes them; a hit without `fields` carries no `fields` key
+        val fields = hit.fields()
+        if (fields != null && !fields.isEmpty) {
+          val fieldsNode = hitNode.putObject("fields")
+          val entries = fields.entrySet().iterator()
+          while (entries.hasNext) {
+            val entry = entries.next()
+            fieldsNode.set[JsonNode](entry.getKey, fieldValueTree(entry.getValue))
+          }
+        }
       } else {
         hitsArray.add(convertToTree(hit))
       }
     }
     root
   }
+
+  /** TF-1d (D3) -- a `fields` value as a tree, read once.
+    *
+    * The transport buffers each `fields` value as Jackson tokens (a [[JsonBuffer]] whose parser is
+    * a [[JacksonJsonpParser]]): the tree is read from those tokens by the mapper [[convertToTree]]
+    * reads with, so the node classes are the ones a whole-hit conversion answers, and nothing is
+    * copied. An integer beyond the long range (an `unsigned_long` doc value of 2^63 or more), which
+    * the buffer holds as its text, is read as a big integer; serializing the buffer back, as a
+    * whole-hit [[convertToTree]] does, casts that text to a number and throws. Any other value
+    * (built in code, or buffered by another mapper) is converted by [[convertToTree]], as before.
+    */
+  private[this] def fieldValueTree(value: JsonData): JsonNode =
+    value match {
+      case buffer: JsonBuffer =>
+        buffer.asParser() match {
+          case parser: JacksonJsonpParser =>
+            val tokens = parser.jacksonParser()
+            try {
+              val tree: JsonNode = JacksonConfig.objectMapper.readTree(tokens)
+              if (tree == null) NullNode.getInstance() else tree
+            } finally {
+              // a plain catch, not `Try(...).failed`: on a successful close that one builds an
+              // exception, stack trace included, for every value read
+              try tokens.close()
+              catch {
+                case NonFatal(ex) =>
+                  logger.warn(s"Failed to close fields-value parser: ${ex.getMessage}")
+              }
+            }
+          case other =>
+            Try(other.close())
+            convertToTree(value)
+        }
+      case _ => convertToTree(value)
+    }
 
   /** Response tree of a one-shot search (#228), single-parse.
     *
