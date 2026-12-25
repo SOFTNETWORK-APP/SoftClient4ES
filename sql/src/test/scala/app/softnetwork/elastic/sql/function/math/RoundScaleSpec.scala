@@ -135,14 +135,10 @@ class RoundScaleSpec extends AnyFlatSpec with Matchers {
       "(param1 == null) ? null : (param3 == null ? null : " +
       "Long.valueOf((long) (Math.signum(param3) * Math.round(Math.abs(param3) * param1) / param1)))"
     )
-    // an ingest processor and a transform bind it too
-    Seq(PainlessContextType.Processor, PainlessContextType.Transform).foreach { context =>
-      withClue(context)(
-        scriptOf("SELECT ROUND(ABS(x), 1) FROM t", context) should include(
-          "(param3 == null ? null : " +
-          "Double.valueOf(Math.signum(param3) * Math.round(Math.abs(param3) * param1) / param1))"
-        )
-      )
-    }
+    // an ingest processor binds it too
+    scriptOf("SELECT ROUND(ABS(x), 1) FROM t", PainlessContextType.Processor) should include(
+      "(param3 == null ? null : " +
+      "Double.valueOf(Math.signum(param3) * Math.round(Math.abs(param3) * param1) / param1))"
+    )
   }
 }

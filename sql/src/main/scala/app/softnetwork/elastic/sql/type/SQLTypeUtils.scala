@@ -116,11 +116,11 @@ object SQLTypeUtils {
     * CTAS, a set-operation position, the top hits FIRST / LAST / ARRAY_AGG return).
     *
     * 🔴 Never while a script that reads the WHOLE value is rendered or validated
-    * ([[readsWholeValues]]): an ingest processor or a transform reads `ctx.<c>`, the list itself,
-    * not one element, so there an `ARRAY<X>` column is its declared type and the script keeps
-    * 0.24.0's bytes and verdict. Read as the element there, `CAST(arrk AS INT)` parsed the list as
-    * one number and a CASE arm cast it to `long`: the processor failed on `["7"]` and `[5]`, and
-    * `ignore_failure` stored NULL.
+    * ([[readsWholeValues]]): an ingest processor reads `ctx.<c>`, the list itself, not one element,
+    * so there an `ARRAY<X>` column is its declared type and the script keeps 0.24.0's bytes and
+    * verdict. Read as the element there, `CAST(arrk AS INT)` parsed the list as one number and a
+    * CASE arm cast it to `long`: the processor failed on `["7"]` and `[5]`, and `ignore_failure`
+    * stored NULL.
     */
   def operandType(t: SQLType): SQLType = t match {
     case Array(element) if isScalarElement(element) && !readsWholeValues => element
@@ -174,9 +174,8 @@ object SQLTypeUtils {
     * Everything else is returned unchanged: a KEYWORD is a `String` at runtime too, an INT is an
     * int. An `ARRAY<X>` of a scalar X is ONE element at runtime (SCHEMA-6 D7): `doc['f'].value`
     * reads one value of the field, an X -- a `ZonedDateTime` for an `ARRAY<DATE>` -- so it is X's
-    * runtime type ([[operandType]]); a list of objects keeps its type. An ingest processor or a
-    * transform reads `ctx.<c>`, the whole list, and keeps the declared `ARRAY<X>` there
-    * ([[readsWholeValues]]).
+    * runtime type ([[operandType]]); a list of objects keeps its type. An ingest processor reads
+    * `ctx.<c>`, the whole list, and keeps the declared `ARRAY<X>` there ([[readsWholeValues]]).
     *
     * `date_nanos` needs no arm: `SQLTypes.apply` maps it to `Timestamp` (SCHEMA-7 D1, ending
     * BIDC-4's exclusion), and `doc['f'].value` over it is a `ZonedDateTime` too, its nanoseconds
@@ -459,10 +458,10 @@ object SQLTypeUtils {
     * type INT and KEYWORD`) that 0.24.0 answered as text, never failing.
     *
     * `None` everywhere else, so the arms keep their types: outside a query ([[readsWholeValues]]: a
-    * processor, a transform, a computed column's validation), arms that do not mix, arms that still
-    * mix at 0.24.0's types (`COALESCE(COALESCE(n, '3'), d)` keeps its refusal and its message), and
-    * arms none of which is read-moved. Read only where the arms mix, so a node that does not mix
-    * scans nothing.
+    * processor, a computed column's validation), arms that do not mix, arms that still mix at
+    * 0.24.0's types (`COALESCE(COALESCE(n, '3'), d)` keeps its refusal and its message), and arms
+    * none of which is read-moved. Read only where the arms mix, so a node that does not mix scans
+    * nothing.
     */
   private def readMovedArmsAsText(
     arms: List[PainlessScript],
@@ -550,8 +549,8 @@ object SQLTypeUtils {
     * TINYINT, `2.0` beside a DOUBLE -- never the text, which the arm used to answer (`COALESCE`) or
     * which Painless refused to compare with a number (`GREATEST`). A date or a timestamp is the
     * value it denotes (`ComparisonRule.temporalPainless`) in a query; outside one (an ingest
-    * processor, whose `ctx` holds JSON values, or a transform) it is its ISO text, which an
-    * Elasticsearch `date` field and the date parsers of 0.24.0's consumers read (A-92).
+    * processor, whose `ctx` holds JSON values) it is its ISO text, which an Elasticsearch `date`
+    * field and the date parsers of 0.24.0's consumers read (A-92).
     */
   def readPainless(
     reading: ComparisonRule.Reading,
@@ -573,7 +572,7 @@ object SQLTypeUtils {
           case (_: SQLReal, None)        => s"((float) $painless)"
           case _                         => painless
         }
-      // outside a query (a processor, a transform: [[rendersOutsideQuery]]; the node keeps its
+      // outside a query (a processor: [[rendersOutsideQuery]]; the node keeps its
       // text type there and while its computed column is validated, A-92 / A-96) the ISO text,
       // which the parsers there read
       case t: ComparisonRule.TemporalReading =>
@@ -663,10 +662,10 @@ object SQLTypeUtils {
 
   /** 🔴 The TEXT type a `COALESCE` or a `CASE` holding a literal read as a DATE or a TIMESTAMP
     * (`AnswersArms.readsAsTextOutsideQuery`) is DECLARED with outside a query -- in an ingest
-    * processor or a transform, where its value is text (`ctx` holds JSON, and the literal renders
-    * its ISO text, A-92): the type 0.24.0 reported for it, each such literal keeping the type it
-    * reports itself, and a conditional of this kind nested as an arm (or as a `NULLIF`'s value)
-    * keeping its own. `None` in a query, and for every other operand.
+    * processor, where its value is text (`ctx` holds JSON, and the literal renders its ISO text,
+    * A-92): the type 0.24.0 reported for it, each such literal keeping the type it reports itself,
+    * and a conditional of this kind nested as an arm (or as a `NULLIF`'s value) keeping its own.
+    * `None` in a query, and for every other operand.
     *
     * Asked where a script reads whole values ([[readsWholeValues]]), so the validation of a
     * computed column types the node as the processor it installs does (A-96, #292): with the node
@@ -867,19 +866,20 @@ object SQLTypeUtils {
       case _ => in.baseType
     }
 
-  /** Is `context` a QUERY script, the one context the arm conversion ([[convertArm]]) applies in?
+  /** Is `context` a QUERY script, the one context the arm conversion ([[convertArm]]) applies in? A
+    * view's source query is one (story TF-3): it filters the source index's documents as the
+    * statement's query does.
     *
     * 🔴 An INGEST processor's source is persisted (SCRIPT AS columns, CTAS pipelines, materialized
     * view computed fields) and diffed by `ALTER`, so its bytes do not move: rendering it
     * differently re-creates a processor nobody changed. Its operand is the raw `ctx.<field>`, which
-    * a processor reads by its runtime class already. A TRANSFORM script computes per group, where a
-    * value is the number its metric is. Neither renders a `doc[...]` value's class, so neither is
-    * converted.
+    * a processor reads by its runtime class already: it renders no `doc[...]` value's class, so it
+    * is not converted. A per-group calculation has no context, and is not converted either.
     */
   def convertsArms(context: Option[PainlessContext]): Boolean =
-    context.exists(c => !c.isProcessor && !c.isTransform)
+    context.exists(c => !c.isProcessor)
 
-  /** Is a script OTHER than a query rendering on this thread -- an ingest processor or a transform
+  /** Is a script OTHER than a query rendering on this thread -- an ingest processor
     * ([[convertsArms]])? Set for the duration of that rendering by [[renderingIn]].
     *
     * 🔴 A type is a context-free answer, and a conditional's type is what its arms are converted
@@ -896,19 +896,19 @@ object SQLTypeUtils {
 
   def rendersOutsideQuery: Boolean = outsideQuery.value
 
-  /** Renders `body` in the scope of `context`: a processor or a transform script sets
-    * [[rendersOutsideQuery]] for its whole rendering. The entry points of a rendering call it
-    * (`Identifier.painless`, `FunctionN.painless`, `Case.painless`, `ScriptProcessor.fromScript`).
+  /** Renders `body` in the scope of `context`: a processor script sets [[rendersOutsideQuery]] for
+    * its whole rendering. The entry points of a rendering call it (`Identifier.painless`,
+    * `FunctionN.painless`, `Case.painless`, `ScriptProcessor.fromScript`).
     */
   def renderingIn[T](context: Option[PainlessContext])(body: => T): T =
-    if (!outsideQuery.value && context.exists(c => c.isProcessor || c.isTransform))
+    if (!outsideQuery.value && context.exists(_.isProcessor))
       outsideQuery.withValue(true)(body)
     else body
 
   /** A value a node computes ONCE PER SCOPE, in one of three slots picked by ONE partition of the
     * scopes:
-    *   - a script rendered outside a query ([[rendersOutsideQuery]], an ingest processor or a
-    *     transform), whether or not a computed column is being validated;
+    *   - a script rendered outside a query ([[rendersOutsideQuery]], an ingest processor), whether
+    *     or not a computed column is being validated;
     *   - else the validation of a computed column ([[validatingComputedColumns]]), which reads
     *     whole values ([[readsWholeValues]]: D7's element view is off there);
     *   - else a query.
@@ -965,8 +965,8 @@ object SQLTypeUtils {
   private[this] val computedColumnValidation = new scala.util.DynamicVariable[Boolean](false)
 
   /** Does the script being rendered or validated on this thread read a document's WHOLE value
-    * (`ctx.<c>`), and not one element of it (`doc['f'].value`)? An ingest processor or a transform
-    * while it renders ([[rendersOutsideQuery]]), and a computed column while it is validated
+    * (`ctx.<c>`), and not one element of it (`doc['f'].value`)? An ingest processor while it
+    * renders ([[rendersOutsideQuery]]), and a computed column while it is validated
     * ([[validatingComputedColumns]]): its verdict is about the processor it installs.
     *
     * 🔴 SCHEMA-6 (lead R-66): ONE scope for D7's element view ([[operandType]]), which is off in
@@ -988,16 +988,15 @@ object SQLTypeUtils {
     if (computedColumnValidation.value) body
     else computedColumnValidation.withValue(true)(body)
 
-  /** The type an INGEST PROCESSOR (or a transform) writes for `expr`: its `out`, read in the scope
-    * that script renders in ([[renderingIn]]), the type it rendered before a conditional answered
-    * its reported type in a query.
+  /** The type an INGEST PROCESSOR writes for `expr`: its `out`, read in the scope that script
+    * renders in ([[renderingIn]]), the type it rendered before a conditional answered its reported
+    * type in a query.
     *
-    * 🔴 Every reader of a type that serves a processor or a transform reads it HERE (#292): read
-    * after the render had closed, the type was the QUERY's, while the processor wrote the legacy
-    * bytes -- `COALESCE(CAST(n AS DOUBLE), 2)` declared DOUBLE over a script writing a BIGINT, and
-    * the description of an UPDATE's pipeline (`c NUMERIC SCRIPT AS (LEAST(NULL, n))`) moved to `c
-    * ANY SCRIPT AS …`. `ScriptProcessor.fromScript` and a materialized view's scripted fields read
-    * it.
+    * 🔴 Every reader of a type that serves a processor reads it HERE (#292): read after the render
+    * had closed, the type was the QUERY's, while the processor wrote the legacy bytes --
+    * `COALESCE(CAST(n AS DOUBLE), 2)` declared DOUBLE over a script writing a BIGINT, and the
+    * description of an UPDATE's pipeline (`c NUMERIC SCRIPT AS (LEAST(NULL, n))`) moved to `c ANY
+    * SCRIPT AS …`. `ScriptProcessor.fromScript` and a materialized view's scripted fields read it.
     */
   def processorType(expr: PainlessScript): SQLType =
     if (outsideQuery.value) expr.out else outsideQuery.withValue(true)(expr.out)
@@ -1202,8 +1201,7 @@ object SQLTypeUtils {
     * once and converts it inside its guard.
     *
     * The ONE answer every converting consumer reads -- a comparison's operand, an arm, a NULLIF's
-    * answer, a reducer's argument, `LAST_DAY`'s receiver. An ingest processor and a transform keep
-    * their bytes.
+    * answer, a reducer's argument, `LAST_DAY`'s receiver. An ingest processor keeps its bytes.
     */
   def mayRenderNull(operand: PainlessScript, context: Option[PainlessContext]): Boolean =
     operand.nullable || (convertsArms(context) && (operand match {
@@ -1976,9 +1974,9 @@ object SQLTypeUtils {
     * is a time-of-day text (`10:30:00`, its first `:` at index 2; a date-time has it at 13, an
     * epoch none) or the UTC time of day of the instant it denotes.
     *
-    * NULL is NULL, never the text "null": the operand is bound once and tested. A transform and a
-    * context-free rendering keep their bytes (`None`, DS-7), and so does any `reported` type that
-    * is no DATE, TIME, TIMESTAMP or DATETIME.
+    * NULL is NULL, never the text "null": the operand is bound once and tested. A context-free
+    * rendering keeps its bytes (`None`, DS-7), and so does any `reported` type that is no DATE,
+    * TIME, TIMESTAMP or DATETIME.
     */
   private[sql] def temporalText(
     expr: String,
@@ -1987,7 +1985,7 @@ object SQLTypeUtils {
     context: Option[PainlessContext]
   ): Option[String] =
     context match {
-      case Some(ctx) if !ctx.isTransform && isTextTemporal(reported) =>
+      case Some(ctx) if isTextTemporal(reported) =>
         if (!ctx.isProcessor && reported == SQLTypes.Date && from == SQLTypes.Date) None
         else {
           val one = asOneValue(expr)
@@ -2232,7 +2230,7 @@ object SQLTypeUtils {
     context: Option[PainlessContext]
   ): String =
     context match {
-      case Some(ctx) if !ctx.isTransform && from != SQLTypes.Null && to.isInstanceOf[SQLLiteral] =>
+      case Some(ctx) if from != SQLTypes.Null && to.isInstanceOf[SQLLiteral] =>
         if (ctx.isProcessor) coerce(expr, from, processorReported(in, from), to, nullable, context)
         else {
           // In a query's own scope -- no flag set -- one read answers both questions; under a flag
@@ -2262,8 +2260,8 @@ object SQLTypeUtils {
   /** 🔴 Story TF-1c (D-TF-38): the SQL text of the operand `in` (rendered `expr`, from `from`) a
     * string function converts to the text type `to` in an ingest PROCESSOR, bound ONCE to a name --
     * the ONE seam of its two consumers: a string function's receiver (`overReceiver`) and its text
-    * argument (`FunctionN`). `None` where the text rule prints nothing (a query, a transform, no
-    * temporal): the caller keeps its bytes.
+    * argument (`FunctionN`). `None` where the text rule prints nothing (a query, no temporal): the
+    * caller keeps its bytes.
     *
     * The text of a NULL is NULL ([[temporalText]]), and Painless types `x == null ? null : X` as
     * `Object` when `X` is static: a DATE's `String.valueOf(…)` with `.indexOf(…)` or

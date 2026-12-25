@@ -213,12 +213,12 @@ package object cond {
       }
 
     /** 🔴 Is the arm at `index` a literal read as a DATE or a TIMESTAMP where a script reads whole
-      * values (`SQLTypeUtils.readsWholeValues`): a processor, a transform, and the validation of
-      * the computed column that installs such a processor? Such an arm renders TEXT in the
-      * processor (its ISO date, or the literal as written, [[readArmPainless]]: `ctx` holds JSON),
-      * so it keeps its own type, text, wherever a type of the node decides between a text and a
-      * temporal value (A-92, #292): the legacy type ([[legacyArmTypes]]: `baseType`, `out`) and the
-      * type a comparison reads the node with (`SQLTypeUtils.textTypeOutsideQuery`).
+      * values (`SQLTypeUtils.readsWholeValues`): a processor, and the validation of the computed
+      * column that installs such a processor? Such an arm renders TEXT in the processor (its ISO
+      * date, or the literal as written, [[readArmPainless]]: `ctx` holds JSON), so it keeps its own
+      * type, text, wherever a type of the node decides between a text and a temporal value (A-92,
+      * #292): the legacy type ([[legacyArmTypes]]: `baseType`, `out`) and the type a comparison
+      * reads the node with (`SQLTypeUtils.textTypeOutsideQuery`).
       *
       * The validation reads it too (A-96): a verdict judges the processor it installs. Typed DATE
       * there, `NULLIF(COALESCE(d, '2024-01-15'), k)` was refused on CREATE and on every later ALTER
@@ -2322,7 +2322,7 @@ package object cond {
 
     /** Are the arguments whole numbers -- [[numericType]] is one -- each rendered as a name, a
       * literal or one parenthesised group, compared per document? Then the winner is chosen by
-      * [[winner]]. Per group -- no context, or a view's per-group calculation -- every metric is
+      * [[winner]]. Per group -- no context, a view's per-group calculation too -- every metric is
       * the double Elasticsearch computed, and the reducer keeps `Math.max` / `Math.min`; so does an
       * argument rendered as a bare conditional (a function's NULL guard), which a comparison would
       * read wrongly, and a bare `NULL`, which has no type and no comparison.
@@ -2332,7 +2332,7 @@ package object cond {
       arguments: List[PainlessScript],
       context: Option[PainlessContext]
     ): Boolean =
-      context.exists(!_.isTransform) && numericType.exists(NumericReducer.wholeNumber) &&
+      context.isDefined && numericType.exists(NumericReducer.wholeNumber) &&
       !arguments.exists(ArithmeticExpression.bareNull) &&
       callArgs.forall(a => NumericReducer.oneValue(a.trim))
 
@@ -2345,7 +2345,7 @@ package object cond {
       * `GREATEST(GREATEST(n, 0), x)` the `Integer` 0. MEASURED on Elasticsearch 8.18.3 and 6.8.23.
       * `Math.max` hid it while it answered a double, except in the NULL-skipping branches.
       *
-      * Per group -- no context, or a view's per-group calculation -- every metric is the double
+      * Per group -- no context, a view's per-group calculation too -- every metric is the double
       * Elasticsearch computed, and the rendering is the one it always was. With a number literal
       * among the arguments the value is never NULL and is converted as it stands; otherwise it is
       * read once, under a name, behind a NULL guard whose NULL branch is that name -- a `def`, as
@@ -2373,7 +2373,7 @@ package object cond {
       context: Option[PainlessContext]
     ): Option[(PainlessContext, SQLNumeric)] =
       for {
-        ctx <- context.filterNot(_.isTransform)
+        ctx <- context
         t   <- numericType
       } yield (ctx, t)
 
@@ -2463,7 +2463,7 @@ package object cond {
       *
       * Per document each argument is converted once, under a name, behind its own NULL guard (a
       * NULL is skipped by the fold, never converted), and the winner is handed back as the UTC
-      * `ZonedDateTime` it denotes. Per group -- no context, or a view's per-group calculation -- a
+      * `ZonedDateTime` it denotes. Per group -- no context, a view's per-group calculation too -- a
       * metric IS the epoch milliseconds Elasticsearch computed for its date, and may be NULL in a
       * group filter: it is read through the same conversion (a DATE metric is its UTC day's start,
       * as date arithmetic reads it per group: a `date` field accepts a date-time, and its MAX keeps
@@ -2476,7 +2476,7 @@ package object cond {
     ): String = {
       if (callArgs.isEmpty)
         throw new IllegalArgumentException(s"$operator requires at least one argument")
-      val perDocument = context.filterNot(_.isTransform)
+      val perDocument = context
       val millis = callArgs
         .zip(values)
         .zipWithIndex

@@ -690,26 +690,4 @@ class ConditionalArmClassSpec extends AnyFlatSpec with Matchers {
     "def param2 = LocalDate.parse((\"2024-01-31\").replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")); " +
     "param1 == null ? false : (param1.isAfter(param2.atStartOfDay(ZoneId.of('Z'))))"
   }
-
-  "a comparison in a transform" should "read the types its operands render there" in {
-    // a transform renders a conditional's arms as their doc values, so neither side is converted
-    whereOf("SELECT name FROM t WHERE COALESCE(d2, d) > ts", PainlessContextType.Transform) shouldBe
-    "def param1 = (doc['d2'].size() == 0 ? null : doc['d2'].value); " +
-    "def param2 = (doc['d'].size() == 0 ? null : doc['d'].value); " +
-    "def param3 = (doc['ts'].size() == 0 ? null : doc['ts'].value); " +
-    "def left1 = (param1 != null ? param1 : param2); " +
-    "(left1 == null || param3 == null ? false : ((left1.isAfter(param3))))"
-    whereOf(
-      "SELECT name FROM t WHERE ts > CASE WHEN n > 0 THEN d ELSE d2 END",
-      PainlessContextType.Transform
-    ) shouldBe
-    "def param1 = (doc['ts'].size() == 0 ? null : doc['ts'].value); " +
-    "def param2 = (doc['n'].size() == 0 ? null : doc['n'].value); " +
-    "def param3 = (doc['d'].size() == 0 ? null : doc['d'].value); " +
-    "def param4 = param2 == null ? false : (param2 > 0); " +
-    "def param5 = (doc['d2'].size() == 0 ? null : doc['d2'].value); " +
-    "def left1 = param1; " +
-    "def right2 = param4 ? param3 : param5; " +
-    "(left1 == null || right2 == null ? false : ((left1.isAfter(right2))))"
-  }
 }

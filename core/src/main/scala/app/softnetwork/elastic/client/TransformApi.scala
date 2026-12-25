@@ -22,16 +22,44 @@ import app.softnetwork.elastic.client.result.{
   ElasticResult,
   ElasticSuccess
 }
+import app.softnetwork.elastic.sql.query.Criteria
 import app.softnetwork.elastic.sql.transform.{
   TransformConfig,
   TransformCreationStatus,
   TransformStats
 }
+import com.fasterxml.jackson.databind.JsonNode
+
+import scala.util.{Failure, Success, Try}
 
 trait TransformApi extends ElasticClientHelpers { _: VersionApi =>
 
+  /** The source query a transform filtering its source index by `criteria` is created with: the
+    * bytes [[createTransform]] deploys for `TransformConfig.source.query` (story TF-3, DS-2).
+    *
+    * `criteria` renders as the statement's own query renders it -- the `query` node the same SELECT
+    * runs as a search -- for this client's Elasticsearch major. A clock (`CURRENT_DATE`, `NOW()`)
+    * read by a script binds the instant of this call, as [[createTransform]] binds the instant the
+    * transform is created at: a transform compares with its creation time, not with the time of
+    * each checkpoint (DS-4). Core does not refuse it; a caller that must not deploy a frozen clock
+    * reads the rendered script (`params.__now__`) and refuses it itself.
+    *
+    * Pure: no request is sent to Elasticsearch.
+    *
+    * @param criteria
+    *   the source query's condition, resolved (`SingleSearch.update` / `updateAll`)
+    * @return
+    *   the source query; a failure with status 400 carrying the rendering's message when `criteria`
+    *   does not render, 501 on a client without transforms (Elasticsearch 6)
+    */
+  def transformSourceQuery(criteria: Criteria): ElasticResult[JsonNode] =
+    executeTransformSourceQuery(criteria, System.currentTimeMillis())
+
   /** Create a transform with the given configuration. If start is true, the transform will be
     * started immediately after creation.
+    *
+    * Its source query is rendered by the function [[transformSourceQuery]] answers with, a clock
+    * bound to the instant of creation.
     * @param config
     *   The configuration of the transform to create.
     * @param start
@@ -204,6 +232,44 @@ trait TransformApi extends ElasticClientHelpers { _: VersionApi =>
     config: TransformConfig,
     start: Boolean
   ): ElasticResult[Boolean]
+
+  /** [[transformSourceQuery]] with its clock bound to `timestamp`. A client that creates transforms
+    * answers it with the function its [[executeCreateTransform]] renders the source query with
+    * ([[renderTransformSourceQuery]]); one without (Elasticsearch 6) answers 501.
+    */
+  private[client] def executeTransformSourceQuery(
+    criteria: Criteria,
+    timestamp: Long
+  ): ElasticResult[JsonNode] =
+    ElasticFailure(
+      ElasticError(
+        message = "Transform source query not implemented for this client",
+        operation = Some("transformSourceQuery"),
+        statusCode = Some(501)
+      )
+    )
+
+  /** `render` of `criteria`: its node, or a failure with status 400 carrying the rendering's
+    * message (a condition that does not render is the caller's, as a search refuses it).
+    */
+  protected def renderTransformSourceQuery(
+    criteria: Criteria
+  )(render: Criteria => JsonNode): ElasticResult[JsonNode] =
+    Try(render(criteria)) match {
+      case Success(node) => ElasticSuccess(node)
+      case Failure(e) =>
+        val message = Option(e.getMessage).getOrElse(e.getClass.getName)
+        val condition = Try(criteria.sql).getOrElse("")
+        logger.error(s"❌ Transform source query [$condition] does not render: $message")
+        ElasticFailure(
+          ElasticError(
+            message = message,
+            cause = Some(e),
+            statusCode = Some(400),
+            operation = Some("transformSourceQuery")
+          )
+        )
+    }
 
   private[client] def executeDeleteTransform(
     transformId: String,

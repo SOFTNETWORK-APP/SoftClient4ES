@@ -2043,6 +2043,9 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
 
   // ==================== Transform (delegate) ====================
 
+  override def transformSourceQuery(criteria: query.Criteria): ElasticResult[JsonNode] =
+    delegate.transformSourceQuery(criteria)
+
   override def createTransform(
     config: TransformConfig,
     start: Boolean
@@ -2075,6 +2078,12 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
     start: Boolean
   ): ElasticResult[Boolean] =
     delegate.executeCreateTransform(config, start)
+
+  override private[client] def executeTransformSourceQuery(
+    criteria: query.Criteria,
+    timestamp: Long
+  ): ElasticResult[JsonNode] =
+    delegate.executeTransformSourceQuery(criteria, timestamp)
 
   override private[client] def executeDeleteTransform(
     transformId: String,

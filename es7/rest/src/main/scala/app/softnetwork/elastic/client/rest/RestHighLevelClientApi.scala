@@ -2836,45 +2836,33 @@ trait RestHighLevelClientEnrichPolicyApi extends EnrichPolicyApi with RestHighLe
 trait RestHighLevelClientTransformApi extends TransformApi with RestHighLevelClientHelpers {
   _: RestHighLevelClientVersionApi with RestHighLevelClientCompanion =>
 
+  /** The source query of a transform, its clock bound to `timestamp`: the bridge's
+    * `transformSourceNode` for this client's major (the search trait's `painlessTarget`). The ONE
+    * function [[executeCreateTransform]] deploys and [[executeTransformSourceQuery]] answers with
+    * (story TF-3, DS-3).
+    */
+  private[this] def sourceQueryOf(timestamp: Long): Criteria => JsonNode = {
+    val target = PainlessTarget(RestHighLevelClientSearchBodySerializer.ElasticsearchMajor)
+    criteria => transformSourceNode(criteria)(timestamp, target)
+  }
+
+  override private[client] def executeTransformSourceQuery(
+    criteria: Criteria,
+    timestamp: Long
+  ): result.ElasticResult[JsonNode] =
+    renderTransformSourceQuery(criteria)(sourceQueryOf(timestamp))
+
   override private[client] def executeCreateTransform(
     config: TransformConfig,
     start: Boolean
   ): result.ElasticResult[Boolean] = {
-    /*executeRestAction(
-      operation = "createTransform",
-      retryable = false
-    )(request = {
-      implicit val timestamp: Long = System.currentTimeMillis()
-      implicit val context: PainlessContextType = PainlessContextType.Transform
-      val json: String = config.node
-      logger.info(s"Creating transform: ${config.id} with definition:\n$json")
-      val req = new Request(
-        "PUT",
-        s"/_transform/${config.id}"
-      )
-      req.setJsonEntity(json)
-      req
-    })(
-      executor = req => apply().getLowLevelClient.performRequest(req)
-    )(
-      transformer = resp =>
-        resp.getStatusLine.getStatusCode match {
-          case 200 | 201 =>
-            true
-
-          case code =>
-            logger.error(s"❌ Unexpected response code for [${config.id}]: $code")
-            false
-        }
-    )*/
     executeRestAction(
       operation = "createTransform",
       retryable = false
     )(
       request = {
-        implicit val timestamp: Long = System.currentTimeMillis()
-        implicit val context: PainlessContextType = PainlessContextType.Transform
-        val conf = convertToElasticTransformConfig(config)
+        val conf =
+          convertToElasticTransformConfig(config)(sourceQueryOf(System.currentTimeMillis()))
         val req = new PutTransformRequest(conf)
         req.setDeferValidation(false)
         logger.info(s"Creating Transform ${config.id} :\n${Strings.toString(conf, true, true)}")

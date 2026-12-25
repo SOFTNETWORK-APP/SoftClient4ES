@@ -1353,11 +1353,8 @@ class TemporalTextRenderSpec extends AnyFlatSpec with Matchers {
     "((param1 == null ? \"\" : String.valueOf(param1)) + \"x\")"
   }
 
-  it should "not touch a transform nor a context-free rendering (DS-7)" in {
+  it should "not touch a context-free rendering (DS-7)" in {
     everyCase(for { c <- temporals; f <- forms(c) } yield f._2)(expr => s"[$expr]") { expr =>
-      Try(field(expr, PainlessContextType.Transform)).foreach { src =>
-        textMarkers.foreach(m => lacks(src, m))
-      }
       Try(outField(expr).painless(None)).foreach { src =>
         textMarkers.foreach(m => lacks(src, m))
       }

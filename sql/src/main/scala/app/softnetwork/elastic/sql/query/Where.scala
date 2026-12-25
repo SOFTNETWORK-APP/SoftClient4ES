@@ -2034,10 +2034,10 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
       *
       * Only where the comparison is between INSTANTS (`comparisonTargetType` TIMESTAMP): an operand
       * narrowed to a `LocalDate` or a `LocalTime` has no zone, and normalising one is what broke
-      * five comparisons in the first attempt at this. Only a QUERY script: an ingest processor
-      * parses its operands into `ZonedDateTime`s itself, and a view's transform reads its own
-      * index. The operand is a name or a call chain here, so the conversion is appended to it; it
-      * is never NULL there -- every route below tests it against NULL first.
+      * five comparisons in the first attempt at this. Only a QUERY script (a view's source query is
+      * one): an ingest processor parses its operands into `ZonedDateTime`s itself. The operand is a
+      * name or a call chain here, so the conversion is appended to it; it is never NULL there
+      * -- every route below tests it against NULL first.
       *
       * Only for Elasticsearch 6.8 ([[PainlessTarget.jodaCompatibleDates]], the major the client
       * module gives the bridge): 7 and up hand a genuine `ZonedDateTime`, and there the conversion
@@ -2045,7 +2045,7 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
       * those majors stay what they were.
       */
     val utcComparison: Boolean =
-      context.exists(c => !c.isProcessor && !c.isTransform && c.target.jodaCompatibleDates) &&
+      context.exists(c => !c.isProcessor && c.target.jodaCompatibleDates) &&
       valueType.isInstanceOf[SQLTemporal] && !isAggregation &&
       comparisonTargetType == SQLTypes.Timestamp
     def instantOperand(rendered: SQLType, readsDocument: Boolean): Boolean =
@@ -3650,8 +3650,9 @@ private[sql] object ImplicitNested {
   final case class OnPath(path: String) extends Reading
   final case class Unwrappable(reason: String) extends Reading
 
+  /** The schema of `column`'s table: the lookup identifier resolution reads (story TF-3, DS-6). */
   private def schemaOf(column: Identifier, request: SingleSearch): Option[Schema] =
-    column.table.flatMap(request.schemas.get).orElse(request.schema)
+    request.columnSchema(column.table)
 
   /** The proper prefixes of `name` the schema maps as `nested`, outermost first. */
   private def nestedPrefixes(name: String, schema: Option[Schema]): List[String] = {

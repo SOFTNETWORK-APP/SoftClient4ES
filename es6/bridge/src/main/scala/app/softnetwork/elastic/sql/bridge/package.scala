@@ -63,11 +63,11 @@ package object bridge {
     if (!script.script.contains("params.__now__")) {
       return script
     }
+    // A transform's source query is a query too (story TF-3, DS-4): it binds the timestamp its
+    // caller passes, the instant the transform is created at
     contextType match {
       case PainlessContextType.Query => script.param("__now__", timestamp)
-      case PainlessContextType.Transform =>
-        script.param("__now__", sqlConfig.transformLastUpdatedColumnName)
-      case _ => script
+      case _                         => script
     }
   }
 
