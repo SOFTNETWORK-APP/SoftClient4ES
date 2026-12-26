@@ -31,8 +31,8 @@ import org.scalatest.matchers.should.Matchers
   *   - Every arm of a simple `CASE e WHEN c` compares KNOWN operands only: Painless answers `null
   * == null` TRUE where SQL's `NULL = NULL` is UNKNOWN (C4).
   *   - Contexts differ in how they ACCESS a column, never in the rule (A-TF3): `x IS NULL` renders
-  *     what `ISNULL(x)` renders, bare or cast, with no context and under a query, an ingest
-  *     processor and a transform.
+  *     what `ISNULL(x)` renders, bare or cast, with no context and under a query and an ingest
+  *     processor (a view's source query is a query, story TF-3: `TransformSourceQuerySpec`).
   *
   * The population is DERIVED, not listed: every null-test shape x every operand the grammar's `IS
   * NULL` accepts (a bare name, over each type, and a `::` cast) x every context; every simple-CASE
@@ -59,19 +59,19 @@ class NullLogicContextSpec extends AnyFlatSpec with Matchers {
 
   // ---------------------------------------------------------------------------- the renderings
 
-  /** The four places a rule can be rendered in. `None` is the context-free rendering (HAVING's). */
+  /** The three places a rule can be rendered in. `None` is the context-free rendering (HAVING's).
+    */
   private val contexts: Seq[Option[PainlessContextType]] = Seq(
     None,
     Some(PainlessContextType.Query),
-    Some(PainlessContextType.Processor),
-    Some(PainlessContextType.Transform)
+    Some(PainlessContextType.Processor)
   )
 
   private def label(t: Option[PainlessContextType]): String = t.fold("none")(_.toString)
 
   /** The WHERE criteria of `sql` rendered in `t` as ONE script, prologue included -- what a filter
-    * script (`bridge.scriptQueryOf`) and a transform's filter deploy. The body is rendered FIRST:
-    * it is what registers the parameters.
+    * script (`bridge.scriptQueryOf`) deploys. The body is rendered FIRST: it is what registers the
+    * parameters.
     */
   private def criteria(sql: String, t: Option[PainlessContextType]): String = {
     val where = single(sql).where.flatMap(_.criteria).getOrElse(fail(s"[$sql] has no WHERE"))
@@ -92,7 +92,7 @@ class NullLogicContextSpec extends AnyFlatSpec with Matchers {
       .painless(Some(PainlessContext(tpe)))
 
   /** The script of `SELECT id, <expr> AS out FROM t` in a query (a script field, a sort, a terms
-    * key and a metric script render the expression the same way) or a transform.
+    * key and a metric script render the expression the same way).
     */
   private def field(expr: String, tpe: PainlessContextType): String = {
     val ctx = PainlessContext(tpe)
@@ -138,11 +138,11 @@ class NullLogicContextSpec extends AnyFlatSpec with Matchers {
       val shapes = nullTestShapes(o)
       val fields = for {
         shape <- shapes
-        tpe   <- Seq(PainlessContextType.Query, PainlessContextType.Transform)
+        tpe   <- Seq(PainlessContextType.Query)
       } yield s"$tpe field [$shape]" -> field(shape, tpe)
       val filters = for {
         shape <- shapes
-        tpe   <- Seq(PainlessContextType.Query, PainlessContextType.Transform)
+        tpe   <- Seq(PainlessContextType.Query)
       } yield {
         val sql = s"SELECT id FROM $table WHERE $shape = 'n'"
         s"$tpe filter [$sql]" -> criteria(sql, Some(tpe))
@@ -186,8 +186,7 @@ class NullLogicContextSpec extends AnyFlatSpec with Matchers {
       (sqlOp, op) <- Seq[(String, Operator)]("IS NULL" -> IS_NULL, "IS NOT NULL" -> IS_NOT_NULL)
       tpe <- Seq(
         PainlessContextType.Query,
-        PainlessContextType.Processor,
-        PainlessContextType.Transform
+        PainlessContextType.Processor
       )
     } {
       val sql = s"SELECT id FROM $table WHERE $o $sqlOp"
@@ -260,11 +259,9 @@ class NullLogicContextSpec extends AnyFlatSpec with Matchers {
       val decl = if (e.contains("'eq'")) "VARCHAR" else "INT"
       val filter = s"SELECT id FROM $table WHERE $e = ${if (decl == "INT") "1" else "'eq'"}"
       Seq(
-        s"query field [$e]"           -> field(e, PainlessContextType.Query),
-        s"transform field [$e]"       -> field(e, PainlessContextType.Transform),
-        s"query filter [$filter]"     -> criteria(filter, Some(PainlessContextType.Query)),
-        s"transform filter [$filter]" -> criteria(filter, Some(PainlessContextType.Transform)),
-        s"processor [$e]"             -> processor(e, decl)
+        s"query field [$e]"       -> field(e, PainlessContextType.Query),
+        s"query filter [$filter]" -> criteria(filter, Some(PainlessContextType.Query)),
+        s"processor [$e]"         -> processor(e, decl)
       )
     }
 
@@ -299,28 +296,6 @@ class NullLogicContextSpec extends AnyFlatSpec with Matchers {
   }
 
   // ------------------------------------------------------------------------------ contexts
-
-  /** Premise MEASURED at v0.25.0 for the null tests over a bare column (T0-1 `T.tN.qbody` =
-    * `T.tN.tbody`, T0-3 `T.<b*>.same`); a cast is not in it (`T.c3.same` is false: a `::DATE`
-    * converts differently under Transform), nor the arms a query converts and a transform does not.
-    */
-  "the Transform render of an unaliased WHERE" should "be the Query render" in {
-    val wheres =
-      bareOperands.flatMap(o => nullTestShapes(o).map(s => s"$s = 'n'")) ++
-      bareOperands.flatMap(o => Seq(s"$o IS NULL", s"$o IS NOT NULL")) ++
-      Seq(
-        "CASE n WHEN m THEN 1 ELSE 0 END = 1",
-        "CASE WHEN ISNULL(n) THEN 1 ELSE 0 END = 1",
-        "CASE WHEN n IS NOT NULL THEN 1 ELSE 0 END = 1"
-      )
-    wheres.foreach { w =>
-      val sql = s"SELECT id FROM $table WHERE $w"
-      withClue(s"[$sql]: ") {
-        criteria(sql, Some(PainlessContextType.Transform)) shouldBe
-        criteria(sql, Some(PainlessContextType.Query))
-      }
-    }
-  }
 
   "the Processor render of a null test" should "differ from the Query render only in the declaration" in {
     bareOperands.foreach { o =>
@@ -424,11 +399,6 @@ class NullLogicContextSpec extends AnyFlatSpec with Matchers {
     criteria(
       s"SELECT id FROM $table WHERE CASE WHEN ISNULL(n) THEN 1 ELSE 0 END = 1",
       Some(q)
-    ) shouldBe n + "def left1 = param1 == null ? 1 : 0; left1 == 1"
-    // T.t4 -- ISNULL under the Transform context
-    criteria(
-      s"SELECT id FROM $table WHERE CASE WHEN ISNULL(n) THEN 1 ELSE 0 END = 1",
-      Some(PainlessContextType.Transform)
     ) shouldBe n + "def left1 = param1 == null ? 1 : 0; left1 == 1"
     // Q.r8 -- WhenInstants, guarded already. `d` is declared DATE here, so the instant is taken at
     // its UTC midnight (a column mapped `date` and read as a TIMESTAMP renders no floor).

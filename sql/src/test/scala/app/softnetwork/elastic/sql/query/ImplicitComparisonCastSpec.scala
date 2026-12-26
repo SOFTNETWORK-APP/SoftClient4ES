@@ -273,15 +273,6 @@ class ImplicitComparisonCastSpec extends AnyFlatSpec with Matchers {
     )
   }
 
-  it should "keep a transform's text comparison as main renders it (A-82)" in {
-    val field =
-      resolved(
-        "SELECT CASE WHEN k = 1 THEN 1 ELSE 0 END AS v FROM t"
-      ).select.fieldsWithComputedAliases.head
-    val transform = field.painless(Some(PainlessContext(PainlessContextType.Transform)))
-    transform should not include "nv1"
-  }
-
   it should "spell exactly the literal rule's booleans (A-81 twin pin)" in {
     val script = whereScript("SELECT g FROM t WHERE k = b")
     val spelled = "equals(?:IgnoreCase)?\\('([^']*)'\\)".r
@@ -426,7 +417,6 @@ class ImplicitComparisonCastSpec extends AnyFlatSpec with Matchers {
     val render = (c: Criteria, ctx: PainlessContext) => c.painless(Some(ctx))
     val scopes: List[(String, Criteria => Any)] = List(
       "query"      -> renderedIn(PainlessContextType.Query)(render),
-      "transform"  -> renderedIn(PainlessContextType.Transform)(render),
       "processor"  -> renderedIn(PainlessContextType.Processor)(render),
       "type rule"  -> ((c: Criteria) => c.typeErrors),
       "validation" -> ((c: Criteria) => SQLTypeUtils.validatingComputedColumns(c.typeErrors)),
@@ -441,8 +431,7 @@ class ImplicitComparisonCastSpec extends AnyFlatSpec with Matchers {
           // the text row converts in a query only (A-82): the scopes differ, so the pin bites
           answer(node(), scopes.head._2).toString should include("nv1")
           answer(node(), scopes(1)._2).toString should not include "nv1"
-          answer(node(), scopes(2)._2).toString should not include "nv1"
-          answer(node(), scopes(5)._2).toString should not include "nv1"
+          answer(node(), scopes(4)._2).toString should not include "nv1"
         }
         answersEachScopeAsFresh(node, scopes)
       }

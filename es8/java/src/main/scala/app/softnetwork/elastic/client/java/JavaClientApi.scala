@@ -24,7 +24,7 @@ import app.softnetwork.elastic.client._
 import app.softnetwork.elastic.client.bulk._
 import app.softnetwork.elastic.client.scroll._
 import app.softnetwork.elastic.sql.bridge._
-import app.softnetwork.elastic.sql.query.{SQLAggregation, SingleSearch}
+import app.softnetwork.elastic.sql.query.{Criteria, SQLAggregation, SingleSearch}
 import app.softnetwork.elastic.sql.serialization._
 import app.softnetwork.elastic.client.result.{
   ElasticError,
@@ -2430,6 +2430,22 @@ trait JavaClientEnrichPolicyApi extends EnrichPolicyApi with JavaClientHelpers {
 trait JavaClientTransformApi extends TransformApi with JavaClientHelpers {
   _: JavaClientVersionApi with JavaClientCompanion =>
 
+  /** The source query of a transform, its clock bound to `timestamp`: the bridge's
+    * `transformSourceNode` for this client's major (the search trait's `painlessTarget`). The ONE
+    * function [[executeCreateTransform]] deploys and [[executeTransformSourceQuery]] answers with
+    * (story TF-3, DS-3).
+    */
+  private[this] def sourceQueryOf(timestamp: Long): Criteria => JsonNode = {
+    val target = PainlessTarget(JavaClientSearchBodySerializer.ElasticsearchMajor)
+    criteria => transformSourceNode(criteria)(timestamp, target)
+  }
+
+  override private[client] def executeTransformSourceQuery(
+    criteria: Criteria,
+    timestamp: Long
+  ): ElasticResult[JsonNode] =
+    renderTransformSourceQuery(criteria)(sourceQueryOf(timestamp))
+
   override private[client] def executeCreateTransform(
     config: TransformConfig,
     start: Boolean
@@ -2439,9 +2455,7 @@ trait JavaClientTransformApi extends TransformApi with JavaClientHelpers {
       index = None,
       retryable = false
     ) {
-      implicit val timestamp: Long = System.currentTimeMillis()
-      implicit val context: PainlessContextType = PainlessContextType.Transform
-      val json: String = config.node
+      val json: String = config.node(sourceQueryOf(System.currentTimeMillis()))
       logger.info(s"Creating transform: ${config.id} with definition:\n$json")
       apply()
         .transform()

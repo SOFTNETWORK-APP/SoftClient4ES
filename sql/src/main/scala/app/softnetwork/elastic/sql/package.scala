@@ -413,7 +413,7 @@ package object sql {
     }
 
     /** The methods the coercions of a rendering appended to this parameter: one list per scope, a
-      * query's and that of a script rendered outside one (an ingest processor, a transform,
+      * query's and that of a script rendered outside one (an ingest processor,
       * `SQLTypeUtils.rendersOutsideQuery`), as every per-node memo of a declared type is kept
       * (`SQLTypeUtils.PerScope`).
       *
@@ -523,12 +523,19 @@ package object sql {
       SQLTypeUtils.processorNullGuard(ref, s"(def)($parse${painlessMethods.mkString("")})")
   }
 
+  /** Where a Painless script runs: an ingest processor (`ctx.<field>`) or a query (`doc[...]`).
+    *
+    * 🔴 A transform's source query is a QUERY (story TF-3, D-TF-4): it filters the documents of the
+    * source index as the statement's own query does, so it renders in the Query context
+    * (`bridge.transformSourceNode`). The Transform context it had read the destination's names and
+    * dropped the query's conversions: `WHERE YEAR(dt) = 2024` compared the raw date with 2024 and a
+    * view stored no row where the query returned five.
+    */
   sealed trait PainlessContextType
 
   case object PainlessContextType {
     case object Processor extends PainlessContextType
     case object Query extends PainlessContextType
-    case object Transform extends PainlessContextType
   }
 
   /** The Elasticsearch major a Painless script is rendered for.
@@ -836,13 +843,10 @@ package object sql {
 
     def isProcessor: Boolean = context == PainlessContextType.Processor
 
-    def isTransform: Boolean = context == PainlessContextType.Transform
-
     lazy val timestamp: String = {
       context match {
         case PainlessContextType.Processor => CurrentFunction.processorTimestamp
-        case PainlessContextType.Query | PainlessContextType.Transform =>
-          CurrentFunction.queryTimestamp
+        case PainlessContextType.Query     => CurrentFunction.queryTimestamp
       }
     }
 
@@ -861,16 +865,6 @@ package object sql {
               LiteralParam(
                 identifier.processParamName,
                 None /*identifier.processCheckNotNull*/
-              )
-            )
-          else
-            None
-        case identifier: Identifier if isTransform =>
-          if (identifier.name.nonEmpty)
-            addParam(
-              LiteralParam(
-                identifier.transformParamName,
-                identifier.transformCheckNotNull
               )
             )
           else
@@ -910,13 +904,6 @@ package object sql {
             LiteralParam(
               identifier.processParamName,
               None /*identifier.processCheckNotNull*/
-            )
-          )
-        case identifier: Identifier if isTransform =>
-          get(
-            LiteralParam(
-              identifier.transformParamName,
-              None /*identifier.transformCheckNotNull*/
             )
           )
         case param: PainlessParam =>
@@ -1759,9 +1746,9 @@ package object sql {
       * that is what an aggregate reports (`AggregateFunction.outputTypeOf`), so `COUNT(d)` is a
       * BIGINT. One derivation (#292): there is no aggregate arm here of its own.
       *
-      * 🔴 Outside a query (an ingest processor, a transform) and while the computed column that
-      * installs such a processor is validated (A-96), a `COALESCE` or a `CASE` holding a literal
-      * read as a date or a timestamp is its TEXT type, the type its value has there
+      * 🔴 Outside a query (an ingest processor) and while the computed column that installs such a
+      * processor is validated (A-96), a `COALESCE` or a `CASE` holding a literal read as a date or
+      * a timestamp is its TEXT type, the type its value has there
       * (`SQLTypeUtils.textTypeOutsideQuery`, A-92, SCHEMA-5b R1-1): every comparison reads its
       * operands here, so each one compares that text as 0.24.0 did. The arithmetic reads the
       * reported type instead (`ArithmeticExpression`): it reads a temporal operand by its runtime
@@ -2024,12 +2011,12 @@ package object sql {
       *
       * Ordering a text against a number (and BETWEEN) is a DuckDB Binder Error, refused here too:
       * one verdict for core and arrow. The text rows bind in a QUERY only (A-82): where
-      * `SQLTypeUtils.readsWholeValues` holds -- an ingest processor or a transform rendering, a
-      * computed column's validation -- a processor would swallow a text that converts to nothing
-      * (`ignore_failure`) where DuckDB fails the statement, so main's verdict and bytes stay. A
-      * node that keeps the answer keeps it per scope (`SQLTypeUtils.PerScope`, A-95), whose slots
-      * split the scopes as `readsWholeValues` does. A string LITERAL is not a side of this table:
-      * it is read by what it is compared with ([[readingOf]]).
+      * `SQLTypeUtils.readsWholeValues` holds -- an ingest processor rendering, a computed column's
+      * validation -- a processor would swallow a text that converts to nothing (`ignore_failure`)
+      * where DuckDB fails the statement, so main's verdict and bytes stay. A node that keeps the
+      * answer keeps it per scope (`SQLTypeUtils.PerScope`, A-95), whose slots split the scopes as
+      * `readsWholeValues` does. A string LITERAL is not a side of this table: it is read by what it
+      * is compared with ([[readingOf]]).
       */
     def implicitTarget(left: SQLType, right: SQLType, equality: Boolean): Option[SQLType] = {
       val l = SQLTypeUtils.operandType(left)
@@ -2432,20 +2419,6 @@ package object sql {
           s"($processParamName == null ? $nullValue : $processParamName${painlessMethods.mkString("")})"
         )
 
-    lazy val transformParamName: String =
-      if (isAggregation && functions.size == 1) s"params.${metricName.getOrElse(aliasOrName)}"
-      else if (aliasOrName.nonEmpty)
-        s"doc['$aliasOrName'].value"
-      else ""
-
-    lazy val transformCheckNotNull: Option[String] =
-      if (aliasOrName.isEmpty || !nullable) None
-      else
-        Option(
-          s"(doc['$aliasOrName'].size() == 0 ? $nullValue : doc['$aliasOrName'].value${painlessMethods
-            .mkString("")})"
-        )
-
     def originalType: SQLType =
       if (name.trim.nonEmpty) SQLTypes.Any
       else this.baseType
@@ -2800,7 +2773,7 @@ package object sql {
     override lazy val contextKey: String = contextKeyOf(paramName)
 
     /** The same identity rule over an arbitrary operand rendering, so a PROCESSOR (`ctx.<field>`)
-      * or TRANSFORM (`doc['<alias>'].value`) registration keys on its chain too (issue #373).
+      * registration keys on its chain too (issue #373).
       */
     def contextKeyOf(base: String): String =
       // The folded RENDERINGS, not the SQL spellings: `YEAR(d)` and `EXTRACT(YEAR FROM d)` fold
@@ -2863,6 +2836,56 @@ package object sql {
       apply(name).withFunctions(List(function))
   }
 
+  /** The column keys a WHERE is resolved under by `SingleSearch.whereWithColumnKeys` (story TF-3,
+    * A-2), read by `GenericIdentifier.update` on the column it resolved, and by nothing else: no
+    * rendering reads it.
+    *
+    * Unset -- every resolution but that one -- a column resolves as it always has.
+    */
+  private[sql] object ColumnKeys {
+
+    private[this] val keys =
+      new scala.util.DynamicVariable[Option[Identifier => Option[String]]](None)
+
+    /** `body`, every column it resolves read under the key `key` answers for it. */
+    def withKeys[T](key: Identifier => Option[String])(body: => T): T =
+      keys.withValue(Some(key))(body)
+
+    /** `resolved` under its key, when a key is set and answers one: the document column of that
+      * name, with the type, the functions and the nullability `resolved` has. A nested column keeps
+      * its path: an UNNEST column, an UNNEST element, and a column under a path its table maps
+      * `nested` (the implicit nested wrapping reads that path, `ImplicitNested`).
+      */
+    def keyed(resolved: Identifier, request: SingleSearch): Identifier =
+      keys.value match {
+        case None => resolved
+        case Some(key) =>
+          resolved match {
+            case column: GenericIdentifier
+                if column.name.trim.nonEmpty && !column.nested && column.nestedElement.isEmpty &&
+                  !underNestedPath(column, request) =>
+              key(column) match {
+                case Some(k) =>
+                  column
+                    .copy(name = k, table = None, tableAlias = None)
+                    .withNullable(column.nullable)
+                case None => resolved
+              }
+            case _ => resolved
+          }
+      }
+
+    private def underNestedPath(column: GenericIdentifier, request: SingleSearch): Boolean = {
+      val parts = column.name.split('.')
+      parts.length > 1 && {
+        val schema = request.columnSchema(column.table)
+        (1 until parts.length).exists { i =>
+          NestedElements.mappedAsNested(schema, parts.take(i).mkString("."))
+        }
+      }
+    }
+  }
+
   case class GenericIdentifier(
     name: String,
     tableAlias: Option[String] = None,
@@ -2913,7 +2936,12 @@ package object sql {
     override def reportedLeafType: SQLType =
       col.map(_.dataType).getOrElse(super.reportedLeafType)
 
-    def update(request: SingleSearch): Identifier =
+    /** This column resolved against `request`; under the column keys of
+      * `SingleSearch.whereWithColumnKeys`, read under its key ([[ColumnKeys]]).
+      */
+    def update(request: SingleSearch): Identifier = ColumnKeys.keyed(updated(request), request)
+
+    private def updated(request: SingleSearch): Identifier =
       query.Having.aliasedAggregate(this) match {
         // A SELECT alias named in a HAVING, at any depth (`query.Having.resolveAggregateAliases`):
         // the aliased SELECT item, under whatever this name applied to it (`CAST(c AS DOUBLE)` is
@@ -2968,7 +2996,6 @@ package object sql {
         }
       val parts: Seq[String] = name.split("\\.").toSeq
       val tableAlias = parts.head
-      val mainTable = request.from.mainTable.name
       // A qualifier needs something to qualify: `parts.head` is only a table alias when a column
       // name follows it. Without the arity check a column that happens to share its table's name
       // — `FROM status WHERE status = 'done'` — matched `tableAliases` and was rewritten to
@@ -2983,27 +3010,15 @@ package object sql {
         if (parts.size > 1) request.aliasesToTable.get(tableAlias)
         else None
 
-      /** The schema for THIS column's own table.
-        *
-        * 🔴 Keyed on `table`, never on the alias. `request.schemas` is keyed the way
-        * `From.tableAliases` keys it -- the index name via `aliasKey` (story 21.2 AD-6) -- which is
-        * also how softclient4es-extensions builds its map. `tableAlias` is the SQL alias (`c`), a
-        * different language; looking the map up with it misses for every aliased JOIN.
+      /** The schema for THIS column's own table: `SingleSearch.columnSchema`, the ONE lookup
+        * `ImplicitNested` reads too (story TF-3, DS-6).
         *
         * 🔴 `this.table` is the fallback because `update` is not the first pass. The parser has
         * already normalised `c.zip` to `name = "zip"`, `table = Some("customers")` -- MEASURED --
         * so `parts.size` is 1, the qualified branch below is not taken, and `table` (local) is
         * None. `this.table` is then the ONLY surviving evidence of which leg the column came from.
-        *
-        * A known-but-absent leg deliberately does NOT fall back to the main table: attributing a
-        * joined column to the main table's schema resolves it against the wrong mapping, which is
-        * worse than not resolving it at all.
         */
-      val columnSchema: Option[Schema] =
-        table.orElse(this.table) match {
-          case Some(key) => request.schemas.get(key).orElse(request.schema)
-          case None      => request.schemas.get(mainTable).orElse(request.schema)
-        }
+      val columnSchema: Option[Schema] = request.columnSchema(table.orElse(this.table))
       if (table.nonEmpty) { // maybe from a JOIN or a subquery, not the main table
         request.unnestAliases.find(_._1 == tableAlias) match {
           case Some(tuple) if !nested =>

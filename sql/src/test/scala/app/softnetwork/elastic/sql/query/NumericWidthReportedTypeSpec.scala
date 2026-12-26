@@ -467,10 +467,9 @@ class NumericWidthReportedTypeSpec extends AnyFlatSpec with Matchers {
   }
 
   // A-45 (1): outside a query a DATEDIFF, or a ROUND over an integer, moves a date by the
-  // fractional number of days it was read as before it reported a width -- the processor's and
-  // the transform's bytes are main's (an ALTER re-creates no processor); a query moves it by whole
-  // days, a DATE
-  it should "keep main's processor and transform bytes for a date moved by DATEDIFF or ROUND" in {
+  // fractional number of days it was read as before it reported a width -- the processor's bytes
+  // are main's (an ALTER re-creates no processor); a query moves it by whole days, a DATE
+  it should "keep main's processor bytes for a date moved by DATEDIFF or ROUND" in {
     val mainTail = " + Math.round(lv1 * 86400000.0)))).atZone(ZoneId.of('Z')))"
     for (e <- List("d + DATEDIFF(d, d2)", "d + ROUND(n)", "d - ROUND(n, 1)")) {
       val sql = s"SELECT $e AS a FROM t"
@@ -482,22 +481,6 @@ class NumericWidthReportedTypeSpec extends AnyFlatSpec with Matchers {
         fieldOf(sql).identifier.reportedType shouldBe SQLTypes.Date
       }
     }
-    // the transform scripts, byte for byte as main renders them
-    val transform = PainlessContextType.Transform
-    rendered(fieldOf("SELECT d + DATEDIFF(d, d2) AS a FROM t"), transform) shouldBe
-    "def param1 = (doc['d'].size() == 0 ? null : doc['d'].value); def param2 = (doc['d2'].size() " +
-    "== 0 ? null : doc['d2'].value); def lv1 = (param2 == null || param1 == null) ? null : " +
-    "Long.valueOf(ChronoUnit.DAYS.between(param2.toLocalDate(), param1.toLocalDate())); (param1 " +
-    "== null || lv1 == null) ? null : (def)(Instant.ofEpochMilli(((long) (Math.floor(param1" +
-    ".toInstant().toEpochMilli() / 86400000.0) * 86400000.0 + Math.round(lv1 * 86400000.0))))" +
-    ".atZone(ZoneId.of('Z')))"
-    rendered(fieldOf("SELECT d + ROUND(n) AS a FROM t"), transform) shouldBe
-    "def param1 = (doc['d'].size() == 0 ? null : doc['d'].value); def param2 = (doc['n'].size() " +
-    "== 0 ? null : doc['n'].value); def param3 = Math.pow(10, 0); def lv1 = (param2 == null || " +
-    "param3 == null) ? null : Long.valueOf((long) (Math.signum(param2) * Math.round(Math" +
-    ".abs(param2) * param3) / param3)); (param1 == null || lv1 == null) ? null : (def)(Instant" +
-    ".ofEpochMilli(((long) (Math.floor(param1.toInstant().toEpochMilli() / 86400000.0) * " +
-    "86400000.0 + Math.round(lv1 * 86400000.0)))).atZone(ZoneId.of('Z')))"
     // the SCRIPT AS pipeline the parser builds
     for (e <- List("d + DATEDIFF(d, d2)", "d + ROUND(n)")) {
       val ddl = s"CREATE TABLE x (id KEYWORD, d DATE, d2 DATE, n INT, v DATE SCRIPT AS ($e))"

@@ -113,8 +113,8 @@ package object time {
       * oracle's `CAST(d + INTERVAL 1 DAY AS DATE)`; a TIMESTAMP for a sub-day interval, as DuckDB
       * types it. Over a bare DATE column it reported the column's runtime TIMESTAMP, while over a
       * DATE `COALESCE` it reported DATE: two answers for two DATE operands. Any other operand
-      * reports as before, and so does every operand while an ingest processor or a transform
-      * renders, whose bytes read this type (`GREATEST` / `LEAST` over it) and do not move
+      * reports as before, and so does every operand while an ingest processor renders, whose bytes
+      * read this type (`GREATEST` / `LEAST` over it) and do not move
       * (`SQLTypeUtils.rendersOutsideQuery`). An `ARRAY<DATE>` operand is one DATE element, the
       * value Painless reads (SCHEMA-6 D7, `SQLTypeUtils.operandType`), so it reports as a DATE
       * does.
@@ -373,9 +373,9 @@ package object time {
       * ZONE over `current_timestamp`). Its rows are read by the TIMESTAMP reader, which takes every
       * receiver -- a doc value, a `LocalDate`, a scripted key's text -- to a UTC `ZonedDateTime`.
       *
-      * 🔴 In a query only, `DateAdd.reportedOverDate`'s gate: an ingest processor and a transform,
-      * whose date arithmetic and GREATEST / LEAST read this type, keep their bytes. Any other
-      * operand (a TIME, an operand of unknown type) answers as before: what its rendering is
+      * 🔴 In a query only, `DateAdd.reportedOverDate`'s gate: an ingest processor, whose date
+      * arithmetic and GREATEST / LEAST read this type, keeps its bytes. Any other operand (a TIME,
+      * an operand of unknown type) answers as before: what its rendering is
       * (`Identifier.reportedType`'s fallback). `inputType`, `outputType` and the Painless are
       * unchanged.
       */
@@ -1545,13 +1545,13 @@ package object time {
       * java.time.temporal.TemporalAccessor") and the search answered HTTP 500. On that major the
       * raw doc value is first made the UTC `ZonedDateTime` it holds, through the normalisation
       * every temporal conversion of a doc value already takes (`painlessUtcZonedDateTime`). 7 and
-      * up hand a `ZonedDateTime`, and an ingest processor and a transform read no doc value: their
-      * scripts keep their bytes. `operand` is a name (the call's NULL guard tests it first).
+      * up hand a `ZonedDateTime`, and an ingest processor reads no doc value: its scripts keep
+      * their bytes. `operand` is a name (the call's NULL guard tests it first).
       */
     protected def formatterOperand(operand: String, context: Option[PainlessContext]): String =
       if (
         formatsRawDateDocValue &&
-        context.exists(c => !c.isProcessor && !c.isTransform && c.target.jodaCompatibleDates)
+        context.exists(c => !c.isProcessor && c.target.jodaCompatibleDates)
       ) s"${SQLTypeUtils.asOneValue(operand)}$painlessUtcZonedDateTime"
       else operand
   }

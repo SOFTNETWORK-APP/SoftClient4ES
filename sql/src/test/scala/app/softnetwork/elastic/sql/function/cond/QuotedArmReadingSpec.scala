@@ -106,11 +106,6 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
       case other => fail(s"$expr: $other")
     }
 
-  /** The transform script of `SELECT <expr> AS r FROM t`. */
-  private def transform(expr: String): String =
-    resolved(s"SELECT $expr AS r FROM t").select.fieldsWithComputedAliases.head
-      .painless(Some(PainlessContext(PainlessContextType.Transform)))
-
   behavior of "a quoted argument beside a number"
 
   it should "be read as the whole number it rounds to, half away from zero (R-54)" in {
@@ -279,16 +274,6 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
       "TIMESTAMP",
       "CAST(CASE WHEN n > 0 THEN d ELSE '2024-01-15' END AS TIMESTAMP)"
     ) should include(": \"2024-01-15\").replace(\" \", \"T\")")
-    // a transform reads text too: no java.time value is built from the literal
-    val transform =
-      resolved(
-        "SELECT COALESCE(d, '2024-01-15 10:30:00') AS r FROM t"
-      ).select.fieldsWithComputedAliases.head
-        .painless(Some(PainlessContext(PainlessContextType.Transform)))
-    withClue(transform) {
-      transform should include("\"2024-01-15\"")
-      transform should not include "LocalDate.ofEpochDay"
-    }
   }
 
   it should "be compared as its text outside a query, as 0.24.0 compares it (R1-1)" in {
@@ -320,7 +305,7 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
     "(\"2024-01-15\" != null && nif1.compareTo(\"2024-01-15\") == 0) ? null : nif1; " +
     "ctx.c = (param2 instanceof String && param2.indexOf(\":\") == 13 && " +
     "param2.charAt(10) == (char) \" \" ? param2.substring(0, 10) : param2)"
-    // every operator over every such conditional, in a pipeline and in a transform: no java.time
+    // every operator over every such conditional, in a pipeline: no java.time
     // value is built from a compared literal, none is compared with the text
     val operands = Seq(
       "COALESCE(d, '2024-01-15')",
@@ -356,14 +341,10 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
       o             <- operands
       (decl, shape) <- shapes
       expr = shape(o)
-      (venue, source) <- Seq("CREATE" -> processor(decl, expr), "TRANSFORM" -> transform(expr))
-    } withClue(s"$venue $expr -> $source: ")(javaTimeOverText.findFirstIn(source) shouldBe None)
+      source = processor(decl, expr)
+    } withClue(s"CREATE $expr -> $source: ")(javaTimeOverText.findFirstIn(source) shouldBe None)
     for ((decl, shape) <- shapes) {
       val expr = shape(nullIfOperand)
-      val transformed = transform(expr)
-      withClue(s"TRANSFORM $expr -> $transformed: ") {
-        javaTimeOverText.findFirstIn(transformed) shouldBe None
-      }
       if (expr.startsWith("CASE WHEN")) {
         val source = processor(decl, expr)
         withClue(s"CREATE $expr -> $source: ")(javaTimeOverText.findFirstIn(source) shouldBe None)
@@ -808,13 +789,12 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
       .validateResolved() shouldBe Right(())
   }
 
-  it should "keep the read types outside a query: a processor, a transform, a computed column" in {
+  it should "keep the read types outside a query: a processor, a computed column" in {
     // `id`, a KEYWORD of the computed column's table
     val expr = "COALESCE(COALESCE(n, '3'), id)"
     val source = processor("KEYWORD", expr)
     source should not include "String.valueOf"
     source should not include "\"3\""
-    transform("COALESCE(COALESCE(n, '3'), k)") should not include "String.valueOf"
     created("KEYWORD", expr) shouldBe a[Right[_, _]]
   }
 
@@ -981,8 +961,7 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
     s"$c$p"
   }
 
-  private val outsideQuery =
-    Seq(PainlessContextType.Transform -> "doc['d']", PainlessContextType.Processor -> "ctx.d")
+  private val outsideQuery = Seq(PainlessContextType.Processor -> "ctx.d")
 
   it should "be read in a query only, also where the comparison enters the script (RV6-1)" in {
     val sql = s"SELECT k FROM t WHERE $cdr = k"
@@ -1105,7 +1084,6 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
         primitivesTested(q) shouldBe 0
         primitivesTested(processorWithK(decl, e)) shouldBe 0
         primitivesTested(updateProcessor(e)) shouldBe 0
-        primitivesTested(transform(e)) shouldBe 0
       }
     }
     // the cut follows `NumericReducer.neverNull`: a processor ends at the reducer, a reducer with

@@ -1221,8 +1221,8 @@ object ArithmeticExpression {
 
   /** Is `o` a whole number whose width a [[WholeDaysInQueryOnly]] function reports (`DATEDIFF`,
     * `ROUND` over an integer)? Outside a query such an operand is the fractional number of days it
-    * was read as before the function reported a width, so an ingest processor or a transform keeps
-    * its bytes (the ALTER-churn rule); a query moves by whole days.
+    * was read as before the function reported a width, so an ingest processor keeps its bytes (the
+    * ALTER-churn rule); a query moves by whole days.
     */
   private def wholeInQueryOnly(o: PainlessScript): Boolean = o match {
     case _: WholeDaysInQueryOnly => true
@@ -1272,14 +1272,12 @@ object ArithmeticExpression {
     val perGroup = context.isEmpty
     val processor = context.exists(_.isProcessor)
     operand match {
-      case metric: Identifier
-          if metric.isAggregation && (perGroup || context.exists(_.isTransform)) =>
+      case metric: Identifier if metric.isAggregation && perGroup =>
         ref
       case nested: ArithmeticExpression
           if nested.dateArithmetic.exists(_.isInstanceOf[DaysShift]) =>
         if (perGroup) ref else s"$ref.toInstant().toEpochMilli()"
-      case reducer
-          if (perGroup || context.exists(_.isTransform)) && NumericReducer.overDates(reducer) =>
+      case reducer if perGroup && NumericReducer.overDates(reducer) =>
         ref
       case column: Identifier if column.name.trim.nonEmpty && column.functions.isEmpty =>
         if (processor) s"${SQLTypeUtils.processorInstant(ref)}.toInstant().toEpochMilli()"

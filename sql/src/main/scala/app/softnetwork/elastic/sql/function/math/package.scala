@@ -96,9 +96,9 @@ package object math {
     * a time, a text, a boolean) is a binder error to DuckDB; core answers the class its script
     * answers when it runs, `rendered`, so the declared type is the cells' one.
     *
-    * Outside a query ([[SQLTypeUtils.readsWholeValues]]: an ingest processor, a transform, the
-    * validation of a computed column, SCHEMA-6 R-66) the operand keeps NUMERIC, as on 0.24.0: no
-    * result column is typed in that scope.
+    * Outside a query ([[SQLTypeUtils.readsWholeValues]]: an ingest processor, the validation of a
+    * computed column, SCHEMA-6 R-66) the operand keeps NUMERIC, as on 0.24.0: no result column is
+    * typed in that scope.
     */
   private[math] def nonNumberOperand(operand: SQLType, rendered: SQLType): SQLType =
     if (SQLTypeUtils.readsWholeValues) SQLTypes.Numeric
@@ -183,9 +183,9 @@ package object math {
 
     /** `ABS` of a whole number answers a whole number of its argument's type per document, as its
       * type says -- Painless's `Math.abs` takes a `double` only, so it answered `3.0` for an INT
-      * `-3`. The argument is a parameter or a literal, read at most twice. Per group -- no context,
-      * or a view's per-group calculation -- every metric is the double Elasticsearch computed, and
-      * the rendering is the one it always was.
+      * `-3`. The argument is a parameter or a literal, read at most twice. Per group -- no context:
+      * a `bucket_script`, a `bucket_selector`, a view's per-group calculation -- every metric is
+      * the double Elasticsearch computed, and the rendering is the one it always was.
       */
     override def toPainlessCall(
       callArgs: List[String],
@@ -193,7 +193,7 @@ package object math {
     ): String =
       (mathOp, renderedTypeOf(arg), callArgs) match {
         case (Abs, _: SQLTinyInt | _: SQLSmallInt | _: SQLInt | _: SQLBigInt, List(a))
-            if context.exists(!_.isTransform) =>
+            if context.isDefined =>
           val x = s"(${a.trim})"
           s"($x < 0 ? -$x : $x)"
         case (op, _, List(a)) if SQLTypeUtils.convertsArms(context) && domain(op).nonEmpty =>
@@ -219,8 +219,8 @@ package object math {
       * `IllegalArgumentException`, not the `NullPointerException` `Objects.requireNonNull` throws:
       * Elasticsearch answers a script's error with its cause's status, a bad request (400) for an
       * illegal argument, where Elasticsearch 6.8 answered 500 for the null pointer. In a query
-      * only: an ingest processor and a transform keep their bytes. Each pair is the test of a value
-      * outside, and the reason; a NULL argument is not tested, and answers as it did.
+      * only: an ingest processor keeps its bytes. Each pair is the test of a value outside, and the
+      * reason; a NULL argument is not tested, and answers as it did.
       */
     private def domain(op: MathOp): List[(String => String, String)] = op match {
       case Asin => List((x => s"($x < -1 || $x > 1)", "ASIN is undefined outside [-1,1]"))
@@ -301,7 +301,7 @@ package object math {
       * The value is read three times, so an operand that is no name -- a function's rendering,
       * which the call's NULL guard does not test -- is bound once, and its NULL answers NULL:
       * `ROUND(ABS(x))` multiplied the NULL `ABS` of a document missing `x` and failed the shard.
-      * One form in a query, an ingest processor and a transform alike.
+      * One form in a query and an ingest processor alike.
       *
       * An operand that REPORTS a REAL (the FLOAT DuckDB types it) is rounded to decimal places as
       * DuckDB rounds a FLOAT: the same double rounding, then narrowed to a float
@@ -337,7 +337,7 @@ package object math {
                 // -9223372036854775800) and the column would read a second class. Only a BIGINT
                 // operand can leave the BIGINT a negative scale declares ([[reportedType]]): a
                 // narrower integer's rounded value always fits it, so it is not tested. In a query
-                // only, the `domain` gate: an ingest processor and a transform keep their bytes.
+                // only, the `domain` gate: an ingest processor keeps its bytes.
                 case _: SQLBigInt
                     if scale.exists(_ < 0) &&
                       SQLTypeUtils.operandType(arg.reportedType).isInstanceOf[SQLBigInt] &&
@@ -375,8 +375,8 @@ package object math {
       *
       * An `ARRAY<X>` operand is one X element, the value Painless reads (SCHEMA-6 D7,
       * `SQLTypeUtils.operandType`): `ROUND(arr, -1)` over an `ARRAY<INT>` reports the BIGINT its
-      * INT twin reports, in a query. Outside one (an ingest processor, a transform, the validation
-      * of a computed column) the operand is the whole list and keeps NUMERIC, as on 0.24.0.
+      * INT twin reports, in a query. Outside one (an ingest processor, the validation of a computed
+      * column) the operand is the whole list and keeps NUMERIC, as on 0.24.0.
       */
     override def reportedType: SQLType = SQLTypeUtils.operandType(arg.reportedType) match {
       case _: SQLTinyInt | _: SQLSmallInt | _: SQLInt if scale.exists(_ < 0)   => SQLTypes.BigInt

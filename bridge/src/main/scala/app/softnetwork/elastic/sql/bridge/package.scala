@@ -65,11 +65,11 @@ package object bridge {
     if (!script.script.contains("params.__now__")) {
       return script
     }
+    // A transform's source query is a query too (story TF-3, DS-4): it binds the timestamp its
+    // caller passes, the instant the transform is created at
     contextType match {
       case PainlessContextType.Query => script.param("__now__", timestamp)
-      case PainlessContextType.Transform =>
-        script.param("__now__", sqlConfig.transformLastUpdatedColumnName)
-      case _ => script
+      case _                         => script
     }
   }
 
@@ -1317,6 +1317,25 @@ package object bridge {
   ): JsonNode = {
     queryToJson(criteriaToQuery(criteria))
   }
+
+  /** The source query of a transform: the `query` node `criteria` renders as the statement's own
+    * query, for the major `target` (story TF-3, DS-1).
+    *
+    * 🔴 The ONE producer of a transform's source query (#292): the 7 / 8 / 9 clients deploy through
+    * it (`createTransform`) and answer it (`TransformApi.transformSourceQuery`), so the bytes a
+    * caller checks are the bytes deployed. A source query filters the documents of the source
+    * index, as a search does, so it renders in the QUERY context: the Transform context it had read
+    * the destination's names and dropped every conversion of the query -- `WHERE YEAR(dt) = 2024`
+    * compared the raw date with 2024 and the view stored no row.
+    *
+    * A clock binds `timestamp` (`now`), as a search binds its request time: a transform built from
+    * it compares with the instant it was created at (DS-4).
+    */
+  def transformSourceNode(criteria: Criteria)(implicit
+    timestamp: Long,
+    target: PainlessTarget
+  ): JsonNode =
+    criteriaToNode(criteria)(timestamp, PainlessContextType.Query, target)
 
   implicit def filterToQuery(
     filter: ElasticFilter

@@ -155,4 +155,41 @@ class ImplicitNestedConditionSpec extends AnyFlatSpec with Matchers {
       )
     )
   }
+
+  /** As softclient4es-extensions types a view's body: one schema per table (`updateAll`), which
+    * sets no single `schema`. The wrapping read that one alone, so a view's condition on a nested
+    * column was sent unwrapped and matched no document (story TF-3, AC 2).
+    */
+  private def resolvedPerTable(sql: String): SingleSearch = Parser(sql) match {
+    case Right(s: SingleSearch) => s.updateAll(Map("t" -> schema))
+    case other                  => fail(s"[$sql] expected a SingleSearch, got $other")
+  }
+
+  "a statement typed with one schema per table" should "wrap its nested conditions as with its one schema" in {
+    Seq(
+      "items.sku = 's1'",
+      "items.sku = 's2' AND items.qty > 2",
+      "items.sku = 's1' AND tags.v = 'x'",
+      "items.sku = 's1' OR g1 = 'e'",
+      "UPPER(items.sku) = 'S1'",
+      "o.a = 'x'",
+      "n > 1"
+    ).foreach { where =>
+      val sql = s"SELECT id FROM t WHERE $where"
+      withClue(where)(queryOf(resolvedPerTable(sql)) shouldBe queryOf(resolved(sql)))
+    }
+  }
+
+  it should "refuse by name what no nested query can test, as with its one schema" in {
+    Seq(
+      "items.qty > n"      -> "a column of the nested path items and a column of the document",
+      "items.sku = tags.v" -> "the nested paths items, tags"
+    ).foreach { case (where, reason) =>
+      val sql = s"SELECT id FROM t WHERE $where"
+      withClue(where) {
+        resolvedPerTable(sql).validateResolved().left.toOption.getOrElse("") should include(reason)
+        resolved(sql).validateResolved().left.toOption.getOrElse("") should include(reason)
+      }
+    }
+  }
 }

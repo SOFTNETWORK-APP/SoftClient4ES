@@ -17,7 +17,6 @@
 package app.softnetwork.elastic.client
 
 import app.softnetwork.elastic.client.rest.RestHighLevelClientApi
-import app.softnetwork.elastic.sql.PainlessContextType
 import app.softnetwork.elastic.sql.bridge._
 import app.softnetwork.elastic.sql.transform.{
   BucketScriptTransformAggregation,
@@ -56,8 +55,6 @@ class RestHighLevelClientTransformPivotSpec extends AnyWordSpec with Matchers {
   }
 
   implicit private val timestamp: Long = 1767139200000L // 2025-12-31T00:00:00Z
-
-  implicit private val context: PainlessContextType = PainlessContextType.Transform
 
   private val mapper = new ObjectMapper()
 

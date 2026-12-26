@@ -1065,6 +1065,49 @@ package object query {
       this.copy(schemas = schemas).update()
     }
 
+    /** The schema of the table a column reads: `table` is the column's `Identifier.table` (the key
+      * [[schemas]] is keyed by), `None` for a column of the main table.
+      *
+      * 🔴 The ONE lookup of a column's schema (story TF-3, DS-6, #292): identifier resolution
+      * (`GenericIdentifier.update`) and the implicit nested wrapping (`ImplicitNested`) both read
+      * it. The wrapping read [[schema]] alone, which a statement typed with [[updateAll]] does not
+      * set: a condition on a nested column of the main table was sent unwrapped there and matched
+      * no document, where the same statement typed with its one schema wraps it in its `nested`
+      * query.
+      *
+      * Keyed on the table, never on the SQL alias: [[schemas]] is keyed the way
+      * [[From.tableAliases]] keys it -- the index name via `aliasKey` (story 21.2 AD-6) -- which is
+      * also how softclient4es-extensions builds its map; the alias (`c`) misses for every aliased
+      * JOIN. A known-but-absent leg does NOT fall back to the main table's entry of [[schemas]]:
+      * attributing a joined column to the main table's mapping resolves it against the wrong
+      * mapping, which is worse than not resolving it at all.
+      */
+    def columnSchema(table: Option[String]): Option[Schema] =
+      table match {
+        case Some(key) => schemas.get(key).orElse(schema)
+        case None      => schemas.get(from.mainTable.name).orElse(schema)
+      }
+
+    /** This statement's WHERE, resolved again with every column `key` answers for read under that
+      * key: the column `c` for which `key` answers `Some("k")` becomes the column `k` of the
+      * document (no table, no table alias), with its resolved type (`col`), its functions and its
+      * nullability. `key` is asked for every column the WHERE reads, at every depth, once resolved
+      * (its `table`, `tableAlias` and `name` set); a nested column is never renamed. `_ => None`
+      * answers the WHERE as resolved.
+      *
+      * 🔴 Story TF-3 (A-2): a materialized view filters an ENRICHED stage, which holds a joined
+      * column under its output name (`s.code AS c` is the field `c`), while the statement's WHERE
+      * reads the joined index's own name (`code`). The rename is resolution's own walk
+      * (`Where.update`), the one walk that reaches and rebuilds every column a WHERE reads, at any
+      * depth: a node it missed would be untyped in the query too. The rendering then reads the
+      * stage's field the query's way (`bridge.transformSourceNode`); no rendering reads the keys.
+      *
+      * Pure: resolution only, nothing is stored on this statement. Call it on a statement already
+      * resolved ([[update]] / [[updateAll]]): re-resolving its WHERE answers its bytes (T0-8).
+      */
+    def whereWithColumnKeys(key: Identifier => Option[String]): Option[Criteria] =
+      where.flatMap(w => ColumnKeys.withKeys(key)(w.update(this)).criteria)
+
     lazy val scriptFields: Seq[Field] = {
       // A GROUP BY emits `"size": 0`, so NO hit is ever returned and a `script_fields` block can
       // never be fetched -- Elasticsearch would still parse and compile every Painless script in it

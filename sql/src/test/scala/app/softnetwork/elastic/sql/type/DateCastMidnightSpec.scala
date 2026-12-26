@@ -238,14 +238,13 @@ class DateCastMidnightSpec extends AnyFlatSpec with Matchers {
     midnight.toLocalTime.toString shouldBe "00:00"
   }
 
-  "an ingest processor and a transform" should "render the casts as they did" in {
+  "an ingest processor" should "render the casts as it did" in {
     val date =
       "def param1 = LocalDate.parse((\"2024-01-03\").replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")); param1"
-    for (contextType <- Seq(PainlessContextType.Processor, PainlessContextType.Transform))
-      rendered(
-        "SELECT CAST(CAST('2024-01-03' AS DATE) AS BIGINT) FROM t",
-        contextType
-      )._1 shouldBe date
+    rendered(
+      "SELECT CAST(CAST('2024-01-03' AS DATE) AS BIGINT) FROM t",
+      PainlessContextType.Processor
+    )._1 shouldBe date
     rendered(
       "SELECT CAST(CURRENT_DATE AS BIGINT) FROM t",
       PainlessContextType.Processor
@@ -259,11 +258,5 @@ class DateCastMidnightSpec extends AnyFlatSpec with Matchers {
     "def param1 = ctx.ts; " +
     "def param2 = (param1 == null ? null : (def)((param1 instanceof String ? ZonedDateTime.parse((param1).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : Instant.ofEpochMilli(param1).atZone(ZoneId.of('Z'))))); " +
     "(param2 != null ? (def)(param2.toInstant().toEpochMilli()) : null)"
-    rendered(
-      "SELECT CAST(COALESCE(CAST(d AS DATE), CAST('2024-01-01' AS DATE)) AS BIGINT) FROM t",
-      PainlessContextType.Transform
-    )._1 shouldBe
-    d + dateOfD + s"def param3 = $literal; " +
-    "(param2 != null ? param2 : param3).toInstant().toEpochMilli()"
   }
 }

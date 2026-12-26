@@ -77,19 +77,16 @@ class ConcatNullArgumentSpec extends AnyFlatSpec with Matchers {
   }
 
   /** One rule in every context (the lead's ruling of 2026-10-23, overturning #382 Ruling B): an
-    * ingest processor -- a computed column, a view's -- and a transform skip a NULL argument as a
-    * query does. The processor made the whole call NULL, printed the NULL literal as `null`, and
-    * applied `UPPER` to its last argument only.
+    * ingest processor -- a computed column, a view's -- skips a NULL argument as a query does. The
+    * processor made the whole call NULL, printed the NULL literal as `null`, and applied `UPPER` to
+    * its last argument only.
     */
-  "an ingest processor and a transform" should "skip a NULL argument, as a query does" in {
+  "an ingest processor" should "skip a NULL argument, as a query does" in {
     scriptOf("SELECT CONCAT(k, 'x') FROM t", PainlessContextType.Processor) shouldBe
     "def param1 = ctx.k; ((param1 == null ? \"\" : String.valueOf(param1)) + \"x\")"
     scriptOf("SELECT CONCAT(NULL, 'x') FROM t", PainlessContextType.Processor) shouldBe
     "(\"\" + \"x\")"
     scriptOf("SELECT UPPER(CONCAT(k, 'x')) FROM t", PainlessContextType.Processor) shouldBe
     "def param1 = ctx.k; ((param1 == null ? \"\" : String.valueOf(param1)) + \"x\").toUpperCase()"
-    scriptOf("SELECT CONCAT(k, 'x') FROM t", PainlessContextType.Transform) shouldBe
-    "def param1 = (doc['k'].size() == 0 ? null : doc['k'].value); " +
-    "((param1 == null ? \"\" : String.valueOf(param1)) + \"x\")"
   }
 }
