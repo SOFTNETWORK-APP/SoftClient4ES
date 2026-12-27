@@ -21,7 +21,13 @@ import app.softnetwork.elastic.client.result.ElasticResult
 import app.softnetwork.elastic.sql.schema.TableAlias
 import com.fasterxml.jackson.databind.JsonNode
 import io.searchbox.client.JestResult
-import io.searchbox.indices.aliases.{AddAliasMapping, GetAliases, ModifyAliases, RemoveAliasMapping}
+import io.searchbox.indices.aliases.{
+  AddAliasMapping,
+  AliasMapping,
+  GetAliases,
+  ModifyAliases,
+  RemoveAliasMapping
+}
 
 import scala.jdk.CollectionConverters._
 
@@ -42,17 +48,14 @@ trait JestAliasApi extends AliasApi with JestClientHelpers {
       index = Some(s"${alias.table} -> ${alias.alias}"),
       retryable = false // Aliases operations can not be retried
     ) {
-      val builder = new AddAliasMapping.Builder(alias.table, alias.alias)
-      // the filter as Java collections, from its JSON node: Gson does not read the Scala maps a
-      // filter read back from an index holds below its first key
-      Option(alias.node.get("filter")).filter(_.isObject).foreach { filter =>
-        builder.setFilter(javaOf(filter).asInstanceOf[java.util.Map[String, AnyRef]])
-      }
-      alias.routing.foreach(builder.addRouting)
-      alias.indexRouting.foreach(builder.addIndexRouting)
-      alias.searchRouting.foreach(builder.addSearchRouting)
+      // TF-4 (D2): the alias's whole `_alias` body (filter, routing, the flags), as Java
+      // collections Gson serialises: `AddAliasMapping` cannot carry `is_write_index`
       new ModifyAliases.Builder(
-        builder.build()
+        new JestAliasApi.NodeAliasMapping(
+          alias.table,
+          alias.alias,
+          javaOf(alias.node).asInstanceOf[java.util.Map[String, AnyRef]]
+        )
       ).build()
     }
 
@@ -141,4 +144,29 @@ trait JestAliasApi extends AliasApi with JestClientHelpers {
         ).asJava
       ).build()
     }
+}
+
+object JestAliasApi {
+
+  /** Story TF-4 (D2) -- an `add` alias action carrying a whole `_alias` body: `{"add": {"index",
+    * "alias", <body>}}`.
+    */
+  private[jest] final class NodeAliasMapping(
+    index: String,
+    aliasName: String,
+    body: java.util.Map[String, AnyRef]
+  ) extends AliasMapping {
+
+    override def getType: String = "add"
+
+    override def getData: java.util.List[java.util.Map[String, AnyRef]] = {
+      val params = new java.util.LinkedHashMap[String, AnyRef]()
+      params.put("index", index)
+      params.put("alias", aliasName)
+      params.putAll(body)
+      val action = new java.util.LinkedHashMap[String, AnyRef]()
+      action.put(getType, params)
+      java.util.Collections.singletonList[java.util.Map[String, AnyRef]](action)
+    }
+  }
 }

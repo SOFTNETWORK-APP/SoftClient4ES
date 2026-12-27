@@ -38,6 +38,7 @@ trait JestMappingApi extends MappingApi with JestClientHelpers {
     with JestRefreshApi
     with JestVersionApi
     with JestAliasApi
+    with JestCountApi
     with JestClientCompanion =>
 
   /** Set the mapping for an index.
@@ -83,11 +84,15 @@ trait JestMappingApi extends MappingApi with JestClientHelpers {
           return ElasticFailure(error.copy(operation = Some("getMapping"), index = Some(index)))
         case ElasticSuccess(indexObj) =>
           if (Option(indexObj).isDefined && indexObj.has(index)) {
-            val settingsObj = indexObj
+            val mappings = indexObj
               .getAsJsonObject(index)
               .getAsJsonObject("mappings")
-              .getAsJsonObject("_doc")
-            ElasticSuccess(settingsObj.toString)
+            // TF-4 (A-4): an index without mapping answers `{}`, as the other clients do
+            if (mappings != null && mappings.size() == 0) ElasticSuccess("{}")
+            else {
+              val settingsObj = mappings.getAsJsonObject("_doc")
+              ElasticSuccess(settingsObj.toString)
+            }
           } else {
             val message = s"Index '$index' not found in the loaded mapping."
             logger.error(s"❌ $message")

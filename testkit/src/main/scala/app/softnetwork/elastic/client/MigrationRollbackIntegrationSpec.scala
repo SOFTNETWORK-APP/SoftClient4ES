@@ -208,37 +208,21 @@ trait MigrationRollbackIntegrationSpec extends GatewayIntegrationTestKit {
     val t = s"zr2${if (shape == "ALTER TABLE") "a" else "u"}$i"
     table(t)
     val before = state(t)
-    // the backup, as its caller takes it
-    val (backup, tempAliases) =
+    // the backup, as its caller takes it (TF-4 D5: `updateMapping` backs up the create body)
+    val backup =
       if (shape == "ALTER TABLE") {
         val s = api.loadSchema(t).get
-        (
-          IndexBackup(s.indexMappings.toString, s.indexSettings.toString, s.indexAliases),
-          s.indexAliases
-        )
+        IndexBackup(s.indexMappings.toString, s.indexSettings.toString, s.indexAliases)
       } else
-        (IndexBackup(api.getMapping(t).get, api.loadSettings(t).get, api.getAliases(t).get), Nil)
-    // the temporary index as step 1 leaves it (the ALTER TABLE one carries the table's aliases),
-    // with the documents of step 2
-    val tmp = s"${t}_tmp_x"
-    if (
-      api
-        .createIndex(tmp, mappings = Some(newProperties), aliases = tempAliases)
-        .toOption
-        .contains(true)
-    ) ()
-    else {
-      // a client whose create refuses a filter read back cannot reach this state through ALTER
-      // TABLE (its step 1 fails first): the aliases go on with the filter it accepts
-      Try(api.deleteIndex(tmp))
-      api
-        .createIndex(
-          tmp,
-          mappings = Some(newProperties),
-          aliases = tempAliases.map(IndexMigration.plainAlias)
+        IndexBackup(
+          api.getMappingProperties(t).get,
+          api.loadSettings(t).get,
+          api.getAliases(t).get
         )
-        .get shouldBe true
-    }
+    // the temporary index as step 1 leaves it (TF-4 D4: without alias), with the documents of
+    // step 2
+    val tmp = s"${t}_tmp_x"
+    api.createIndex(tmp, mappings = Some(newProperties), aliases = Nil).get shouldBe true
     api.reindex(t, tmp, refresh = true).get._1 shouldBe true
     api.deleteIndex(t).get shouldBe true
     stage(t, tmp)
@@ -263,7 +247,8 @@ trait MigrationRollbackIntegrationSpec extends GatewayIntegrationTestKit {
     ids.foreach(id => api.index(t, id, s"""{"id":"$id","n":$id}""").get shouldBe true)
     api.addAlias(TableAlias(t, s"${t}_a")).get shouldBe true
     api.refresh(t)
-    val backup = IndexBackup(api.getMapping(t).get, api.loadSettings(t).get, api.getAliases(t).get)
+    val backup =
+      IndexBackup(api.getMappingProperties(t).get, api.loadSettings(t).get, api.getAliases(t).get)
     val tmp = s"${t}_tmp_x"
     api
       .createIndex(
@@ -324,7 +309,7 @@ trait MigrationRollbackIntegrationSpec extends GatewayIntegrationTestKit {
       before.keySet shouldBe ids.toSet
       before.values.foreach(_.path("tags").size() shouldBe 1)
       val backup =
-        IndexBackup(api.getMapping(t).get, api.loadSettings(t).get, api.getAliases(t).get)
+        IndexBackup(api.getMappingProperties(t).get, api.loadSettings(t).get, api.getAliases(t).get)
       // the temporary index as a routed ALTER TABLE leaves it: its pipeline holds only what the
       // table declares (here: none)
       val tmp = s"${t}_tmp_x"

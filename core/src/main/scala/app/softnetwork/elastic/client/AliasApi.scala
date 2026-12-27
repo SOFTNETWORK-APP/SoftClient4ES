@@ -351,22 +351,28 @@ trait AliasApi extends ElasticClientHelpers { _: IndicesApi =>
           }
 
           val aliasesNode = root.path("aliases")
-          val aliases: Map[String, JsonNode] =
+          val aliases: Seq[(String, JsonNode)] =
             if (aliasesNode != null && aliasesNode.isObject) {
+              // the entries' iterator: mapping the Set view would build a hash set (no order)
               aliasesNode
                 .properties()
+                .iterator()
                 .asScala
                 .map { entry =>
                   val aliasName = entry.getKey
                   val aliasValue = entry.getValue
                   aliasName -> aliasValue
                 }
-                .toMap
+                .toList
             } else {
-              Map.empty
+              Nil
             }
 
-          ElasticSuccess(aliases.toSeq.map(alias => TableAlias(index, alias._1, alias._2)))
+          // TF-4 (D1 (a)): each alias as Elasticsearch answered it, its filter the raw JSON
+          // tree (never a Value below its first key), in the order of the answer
+          ElasticSuccess(aliases.map { case (name, body) =>
+            TableAlias.fromJson(index, name, body)
+          })
       }
     } match {
       case success @ ElasticSuccess(aliases) =>

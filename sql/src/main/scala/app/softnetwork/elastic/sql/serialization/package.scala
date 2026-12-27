@@ -180,6 +180,50 @@ package object serialization {
     ListMap(conversion: _*)
   }
 
+  /** Story TF-4 (A-5) -- an alias body (`filter`, routing, flags) as [[extractObject]] lifts it,
+    * with ONE difference: the JSON text `"null"` stays the text, `StringValue("null")`, at any
+    * depth. [[Value.apply]] reads that text as SQL NULL, so a filter on the text `"null"` (a term
+    * on a keyword holding `"null"`) lost its value, and an array holding it (`["null","a"]`) threw.
+    * The keys keep the order of the JSON object. Every other value is read as `extractObject` reads
+    * it (an array is typed by its first element; an array of arrays throws as there).
+    *
+    * The one builder of an alias body read from Elasticsearch into a table
+    * (`schema.Index.toTable`), and of the filter `TableAlias.ddl` renders (#292).
+    */
+  private[elastic] def aliasBody(node: JsonNode): ObjectValue =
+    ObjectValue(aliasEntries(node))
+
+  private def aliasEntries(node: JsonNode): ListMap[String, Value[_]] =
+    listMapOf[String, Value[_]](
+      node
+        .properties()
+        .asScala
+        .iterator
+        .flatMap(entry => aliasValue(entry.getValue).map(entry.getKey -> _))
+    )
+
+  private def aliasValue(node: JsonNode): Option[Value[_]] =
+    if (node.isTextual && node.asText() == "null") Some(StringValue("null"))
+    else if (node.isObject) Some(ObjectValue(aliasEntries(node)))
+    else if (node.isArray) Some(aliasArray(node.elements().asScala.flatMap(aliasValue).toList))
+    else Value(node).map(raw => Value(raw))
+
+  /** The values of an array, typed by the first one as [[Value.apply]] types a sequence. */
+  private def aliasArray(values: Seq[Value[_]]): Value[_] =
+    values.headOption match {
+      case None                  => EmptyValues()
+      case Some(_: StringValue)  => StringValues(values.asInstanceOf[Seq[StringValue]])
+      case Some(_: ByteValue)    => ByteValues(values.asInstanceOf[Seq[ByteValue]])
+      case Some(_: ShortValue)   => ShortValues(values.asInstanceOf[Seq[ShortValue]])
+      case Some(_: IntValue)     => IntValues(values.asInstanceOf[Seq[IntValue]])
+      case Some(_: LongValue)    => LongValues(values.asInstanceOf[Seq[LongValue]])
+      case Some(_: FloatValue)   => FloatValues(values.asInstanceOf[Seq[FloatValue]])
+      case Some(_: DoubleValue)  => DoubleValues(values.asInstanceOf[Seq[DoubleValue]])
+      case Some(_: BooleanValue) => BooleanValues(values.asInstanceOf[Seq[BooleanValue]])
+      case Some(_: ObjectValue)  => ObjectValues(values.asInstanceOf[Seq[ObjectValue]])
+      case _                     => throw new IllegalArgumentException("Unsupported Values type")
+    }
+
   private[elastic] def extractArray(
     node: JsonNode
   ): Seq[Value[_]] = {

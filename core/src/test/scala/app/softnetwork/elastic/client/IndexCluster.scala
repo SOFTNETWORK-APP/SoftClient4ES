@@ -22,7 +22,6 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.slf4j.{Logger, LoggerFactory}
 
-import scala.collection.immutable.ListMap
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
@@ -34,15 +33,16 @@ import scala.util.control.NonFatal
   *   - its reindex copies the documents in order and stops at the first one the target mapping does
   *     not accept (an integer field holding a non-integer, a `yyyy-MM-dd` date holding a
   *     timestamp), leaving the documents copied before it;
-  *   - its create keeps a `TableAlias` as the ES 8 client sends it, without its filter; its
-  *     add-alias records the alias node;
+  *   - its create and its add-alias keep a `TableAlias` as every client sends it since TF-4 (D2):
+  *     its `node`, the filter included;
+  *   - its `getMappingProperties` answers the `mappings` object, as the Java clients do;
   *   - every request can be faulted: [[IndexCluster.Fault]]; any other exception the cluster raises
   *     is a defect of the cluster, recorded in [[IndexCluster.unplanned]].
   *
-  * Requests are named `(op, role, n)`: `op` in create, copy, delete, open, exists, addAlias,
+  * Requests are named `(op, role, n)`: `op` in create, copy, delete, open, close, exists, addAlias,
   * removeAlias, updateSettings; `role` is the index name, `tmp` for a temporary index
-  * (`<name>_tmp_…`), and `<source role>><target role>` for a copy; `n` counts the requests of that
-  * op on that role.
+  * (`<name>_tmp_…`), `cmp` for the index that compares a mapping (`<name>_tmp_cmp_…`, TF-4 D3), and
+  * `<source role>><target role>` for a copy; `n` counts the requests of that op on that role.
   */
 class IndexCluster(
   pipelines: Map[String, String] = Map.empty,
@@ -113,6 +113,7 @@ class IndexCluster(
         case None => effect
         case Some(Refuse) =>
           ElasticFailure(ElasticError(s"$op refused on $role", statusCode = Some(503)))
+        case Some(Fails(error)) => ElasticFailure(error)
         case Some(ErrorAfterEffect) =>
           effect match {
             case ElasticSuccess(_) =>
@@ -208,14 +209,10 @@ class IndexCluster(
     mapper.writeValueAsString(root)
   }
 
-  /** An alias as a create request leaves it, the ES 8 client's render (`executeCreateIndex`):
-    * routing and flags, NOT the filter. Never `alias.node` here: a filter read back keeps
-    * [[app.softnetwork.elastic.sql.Value]] s below its first key, and Jackson walks them as beans,
-    * through the NULL every statement of the JVM shares; once a statement has given that NULL an
-    * expression, the walk never ends.
+  /** An alias as a create request leaves it: its `node`, the ONE render every client sends since
+    * TF-4 (D2), the filter included (raw since D1, never a bean).
     */
-  private def createdAlias(alias: TableAlias): ObjectNode =
-    alias.copy(filter = ListMap.empty).node
+  private def createdAlias(alias: TableAlias): ObjectNode = alias.node
 
   private def notFound(index: String): ElasticFailure =
     ElasticFailure(
@@ -262,8 +259,7 @@ class IndexCluster(
     call(
       "create",
       roleOf(index),
-      // the alias names only: a filter read back renders its Values as Jackson beans, whose
-      // property order is not stable from one JVM to the next
+      // the alias names only: their bodies are compared on the index itself
       s"create($index, $settings, ${mappings.getOrElse("-")}, ${aliases.map(_.alias).mkString("[", ",", "]")})",
       false
     ) {
@@ -325,10 +321,10 @@ class IndexCluster(
       if (indices.contains(index)) ElasticResult.success(true) else notFound(index)
     }
 
-  override private[client] def executeCloseIndex(index: String): ElasticResult[Boolean] = {
-    calls += normalise(s"close($index)")
-    if (indices.contains(index)) ElasticResult.success(true) else notFound(index)
-  }
+  override private[client] def executeCloseIndex(index: String): ElasticResult[Boolean] =
+    call("close", roleOf(index), s"close($index)", false) {
+      if (indices.contains(index)) ElasticResult.success(true) else notFound(index)
+    }
 
   override private[client] def executeReindex(
     sourceIndex: String,
@@ -368,6 +364,12 @@ class IndexCluster(
     ElasticResult.success(indices.contains(index))
   }
 
+  /** The documents of the indices counted (every query matches all of them). */
+  override private[client] def executeCount(query: ElasticQuery): ElasticResult[Option[Double]] = {
+    calls += normalise(s"count(${query.indices.mkString(",")})")
+    ElasticResult.success(Some(query.indices.flatMap(indices.get).map(_.docs.size).sum.toDouble))
+  }
+
   override private[client] def executeGetMapping(index: String): ElasticResult[String] = {
     calls += normalise(s"getMapping($index)")
     indices.get(index) match {
@@ -379,6 +381,13 @@ class IndexCluster(
       case None => notFound(index)
     }
   }
+
+  /** As the Java clients answer it (`JavaClientApi.getMappingProperties`): the `mappings` object.
+    */
+  override def getMappingProperties(index: String): ElasticResult[String] =
+    getMapping(index).flatMap { json =>
+      ElasticResult.success(mapper.writeValueAsString(mapper.readTree(json).path("mappings")))
+    }
 
   override private[client] def executeSetMapping(
     index: String,
@@ -490,6 +499,11 @@ object IndexCluster {
   /** It answers an error and changes nothing. */
   case object Refuse extends Fault
 
+  /** It answers `error` and changes nothing: an error as a client reports it (its text, status and
+    * operation), e.g. a transport failure.
+    */
+  final case class Fails(error: ElasticError) extends Fault
+
   /** It takes effect, then answers an error (a timeout after the master applied it). */
   case object ErrorAfterEffect extends Fault
 
@@ -510,9 +524,14 @@ object IndexCluster {
   /** What Elasticsearch refuses in a create: the settings it generates. */
   val refusedKeys: Seq[String] = Seq("uuid", "creation_date", "provided_name", "version")
 
-  def roleOf(index: String): String = if (index.contains("_tmp_")) "tmp" else index
+  def roleOf(index: String): String =
+    if (index.contains("_tmp_cmp_")) "cmp" else if (index.contains("_tmp_")) "tmp" else index
 
-  /** One line per request: temporary names as `_tmp_X`, line breaks folded. */
+  /** One line per request: temporary names as `_tmp_X` (`_tmp_cmp_X` for a mapping probe), line
+    * breaks folded.
+    */
   def normalise(s: String): String =
-    s.replaceAll("_tmp_[0-9a-f]{8,13}", "_tmp_X").replaceAll("\\s*\\n\\s*", " ")
+    s.replaceAll("_tmp_cmp_[0-9a-f]{8}", "_tmp_cmp_X")
+      .replaceAll("_tmp_[0-9a-f]{8,13}", "_tmp_X")
+      .replaceAll("\\s*\\n\\s*", " ")
 }

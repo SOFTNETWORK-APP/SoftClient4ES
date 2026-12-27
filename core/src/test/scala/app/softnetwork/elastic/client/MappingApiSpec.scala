@@ -45,15 +45,40 @@ class MappingApiSpec
     var executeOpenIndexResult: ElasticResult[Boolean] = ElasticSuccess(true)
     var executeCloseIndexResult: ElasticResult[Boolean] = ElasticSuccess(true)
 
+    /** TF-4 (D3): the requests sent, in order, temporary names normalised
+      * (`IndexCluster.normalise`).
+      */
+    val requests: scala.collection.mutable.ListBuffer[String] =
+      scala.collection.mutable.ListBuffer()
+
+    /** TF-4 (D3): the mapping each index was created with: the index that compares a mapping
+      * (`<index>_tmp_cmp_<8 hex>`) reads back what it was created with, as Elasticsearch answers
+      * it, unless [[probeMapping]] says what Elasticsearch stored instead.
+      */
+    val createdMappings: scala.collection.mutable.Map[String, String] =
+      scala.collection.mutable.Map()
+
+    /** TF-4 (D3): what the comparing index reads back (a value Elasticsearch normalised). */
+    var probeMapping: Option[String] = None
+
+    private def record(request: String): Unit = requests += IndexCluster.normalise(request)
+
     override private[client] def executeSetMapping(
       index: String,
       mapping: String
     ): ElasticResult[Boolean] = {
+      record(s"setMapping($index, $mapping)")
       executeSetMappingResult
     }
 
     override private[client] def executeGetMapping(index: String): ElasticResult[String] = {
-      executeGetMappingResult
+      record(s"getMapping($index)")
+      if (index.contains("_tmp_cmp_"))
+        probeMapping
+          .orElse(createdMappings.get(index))
+          .map(m => ElasticSuccess(m))
+          .getOrElse(executeGetMappingResult)
+      else executeGetMappingResult
     }
 
     override private[client] def executeIndexExists(index: String): ElasticResult[Boolean] = {
@@ -66,6 +91,11 @@ class MappingApiSpec
       mappings: Option[String],
       aliases: Seq[TableAlias]
     ): ElasticResult[Boolean] = {
+      record(s"create($index)")
+      executeCreateIndexResult match {
+        case ElasticSuccess(true) => mappings.foreach(m => createdMappings(index) = m)
+        case _                    =>
+      }
       executeCreateIndexResult
     }
 
@@ -73,6 +103,7 @@ class MappingApiSpec
       executeGetIndexResult
 
     override private[client] def executeDeleteIndex(index: String): ElasticResult[Boolean] = {
+      record(s"delete($index)")
       executeDeleteIndexResult
     }
 
@@ -82,6 +113,7 @@ class MappingApiSpec
       refresh: Boolean,
       pipeline: Option[String]
     ): ElasticResult[(Boolean, Option[Long])] = {
+      record(s"copy($sourceIndex, $targetIndex)")
       executeReindexFunction(sourceIndex, targetIndex, refresh)
     }
 
@@ -2462,6 +2494,141 @@ class MappingApiSpec
         // Then
         result.isSuccess shouldBe true
         // Temp index name format: products_tmp_<8-char-uuid>
+      }
+    }
+
+    "the TF-4 mapping verdict (D3, D10)" should {
+
+      val current = """{"properties":{"name":{"type":"text"}}}"""
+      val probe = "my-index_tmp_cmp_X"
+      val withDateDetection =
+        """{"properties":{"name":{"type":"text"}},"date_detection":true}"""
+
+      "take a difference Elasticsearch normalises away as equal: 3 requests, no migration (D3)" in {
+        mappingApi.executeGetMappingResult = ElasticSuccess(current)
+        // the default Elasticsearch drops: the probe reads back the index's mapping
+        mappingApi.probeMapping = Some(current)
+        val wanted = """{"properties":{"name":{"type":"text","index":true}}}"""
+
+        mappingApi.shouldUpdateMapping("my-index", wanted) shouldBe ElasticSuccess(false)
+        mappingApi.requests.toList shouldBe List(
+          "getMapping(my-index)",
+          s"create($probe)",
+          s"getMapping($probe)",
+          s"delete($probe)"
+        )
+
+        mappingApi.requests.clear()
+        mappingApi.updateMapping("my-index", wanted) shouldBe ElasticSuccess(true)
+        mappingApi.requests.filterNot(_.contains("_tmp_cmp_")).toList shouldBe List(
+          "getMapping(my-index)"
+        )
+        verify(mockLogger).info("✅ Mapping for index 'my-index' is already up to date")
+      }
+
+      "send no probe when the local comparison is equal (D3)" in {
+        mappingApi.executeGetMappingResult = ElasticSuccess(validMapping)
+        mappingApi.shouldUpdateMapping("my-index", validMapping) shouldBe ElasticSuccess(false)
+        mappingApi.requests.toList shouldBe List("getMapping(my-index)")
+      }
+
+      "migrate a difference the probe confirms, and delete the probe first (D3)" in {
+        mappingApi.executeGetMappingResult = ElasticSuccess(current)
+        mappingApi.updateMapping("my-index", updatedMapping) shouldBe ElasticSuccess(true)
+        val calls = mappingApi.requests.toList
+        calls.take(4) shouldBe List(
+          "getMapping(my-index)",
+          s"create($probe)",
+          s"getMapping($probe)",
+          s"delete($probe)"
+        )
+        calls should contain("create(my-index_tmp_X)")
+        calls should contain("copy(my-index, my-index_tmp_X)")
+      }
+
+      "keep the local verdict when the probe is refused, and say so (D3)" in {
+        mappingApi.executeGetMappingResult = ElasticSuccess(current)
+        mappingApi.executeCreateIndexResult =
+          ElasticFailure(ElasticError("forbidden", statusCode = Some(403)))
+        mappingApi.shouldUpdateMapping("my-index", updatedMapping) shouldBe ElasticSuccess(true)
+        mappingApi.requests.toList shouldBe List("getMapping(my-index)", s"create($probe)")
+        verify(mockLogger).warn(contains("could not be created (forbidden)"))
+      }
+
+      "delete an unacknowledged probe and keep the local verdict (D3)" in {
+        mappingApi.executeGetMappingResult = ElasticSuccess(current)
+        mappingApi.executeCreateIndexResult = ElasticSuccess(false)
+        mappingApi.shouldUpdateMapping("my-index", updatedMapping) shouldBe ElasticSuccess(true)
+        mappingApi.requests.toList shouldBe List(
+          "getMapping(my-index)",
+          s"create($probe)",
+          s"delete($probe)"
+        )
+      }
+
+      "warn, naming it, when the probe cannot be deleted (D3)" in {
+        mappingApi.executeGetMappingResult = ElasticSuccess(current)
+        mappingApi.probeMapping = Some(current)
+        mappingApi.executeDeleteIndexResult = ElasticFailure(ElasticError("delete refused"))
+        val wanted = """{"properties":{"name":{"type":"text","index":true}}}"""
+        mappingApi.shouldUpdateMapping("my-index", wanted) shouldBe ElasticSuccess(false)
+        verify(mockLogger).warn(
+          matches(
+            "⚠️ The index 'my-index_tmp_cmp_[0-9a-f]{8}' that compared the mapping of index 'my-index' could not be deleted: delete refused\\. Delete it\\."
+          )
+        )
+      }
+
+      "apply a root-only difference in place: ONE PUT of the differing keys (D10)" in {
+        mappingApi.executeGetMappingResult = ElasticSuccess(current)
+        mappingApi.updateMapping("my-index", withDateDetection) shouldBe ElasticSuccess(true)
+        mappingApi.requests.toList shouldBe List(
+          "getMapping(my-index)",
+          """setMapping(my-index, {"date_detection":true})"""
+        )
+      }
+
+      "migrate when Elasticsearch refuses the PUT (400), the refusal first in a failure (D10)" in {
+        mappingApi.executeGetMappingResult = ElasticSuccess(current)
+        mappingApi.executeSetMappingResult =
+          ElasticFailure(ElasticError("mapper cannot be changed.", statusCode = Some(400)))
+        mappingApi.updateMapping("my-index", withDateDetection) shouldBe ElasticSuccess(true)
+        mappingApi.requests should contain("copy(my-index, my-index_tmp_X)")
+
+        mappingApi.requests.clear()
+        mappingApi.executeReindexFunction =
+          (_, _, _) => ElasticFailure(ElasticError("Reindex failed", statusCode = Some(400)))
+        val failure = mappingApi.updateMapping("my-index", withDateDetection)
+        failure.isFailure shouldBe true
+        failure.error.get.message should startWith(
+          "updating the mapping of index 'my-index' in place (date_detection) was refused: mapper cannot be changed; "
+        )
+        failure.error.get.message should include("Index 'my-index' is unchanged")
+      }
+
+      "answer any other refusal of the PUT as it is, without migrating (D10)" in {
+        Seq(None, Some(403), Some(503)).foreach { status =>
+          mappingApi.requests.clear()
+          mappingApi.executeGetMappingResult = ElasticSuccess(current)
+          val refusal = ElasticError(s"refused $status", statusCode = status)
+          mappingApi.executeSetMappingResult = ElasticFailure(refusal)
+          withClue(s"status=$status ") {
+            mappingApi.updateMapping("my-index", withDateDetection) shouldBe ElasticFailure(refusal)
+            mappingApi.requests.exists(_.startsWith("copy(")) shouldBe false
+            mappingApi.requests.exists(_.startsWith("create(")) shouldBe false
+          }
+        }
+      }
+
+      "answer an unacknowledged PUT as a failure naming it (D10)" in {
+        mappingApi.executeGetMappingResult = ElasticSuccess(current)
+        mappingApi.executeSetMappingResult = ElasticSuccess(false)
+        val result = mappingApi.updateMapping("my-index", withDateDetection)
+        result.isFailure shouldBe true
+        result.error.get.message shouldBe
+        "updating the mapping of index 'my-index' in place (date_detection) was not acknowledged"
+        result.error.get.statusCode shouldBe None
+        mappingApi.requests.exists(_.startsWith("copy(")) shouldBe false
       }
     }
   }

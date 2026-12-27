@@ -96,23 +96,38 @@ trait SettingsApi { _: IndicesApi =>
 
     logger.debug(s"🔧 Updating settings for index $index: $settings")
 
+    // Story TF-4 (D8, D-TF-64): total, and every close that may have closed the index is followed
+    // by ONE open -- after a success, and after a failure (the cause first, then the re-open's
+    // outcome). A failed close touched nothing: no open.
     closeIndex(index) match {
       case failure @ ElasticFailure(error) =>
         logger.error(
           s"❌ Closing index $index failed, settings for index '$index' will not be updated: ${error.message}"
         )
         failure
+      case ElasticSuccess(false) =>
+        val cause = ElasticError(
+          message = s"closing index '$index' was not acknowledged; its settings were not updated",
+          statusCode = None,
+          index = Some(index),
+          operation = Some("updateSettings")
+        )
+        logger.error(s"❌ ${cause.message}")
+        ElasticFailure(reopenAfter(index, cause))
       case ElasticSuccess(true) =>
         executeUpdateSettings(index, settings) match {
-          case failure @ ElasticFailure(error) =>
+          case ElasticFailure(error) =>
             logger.error(s"❌ Updating settings for index '$index' failed: ${error.message}")
-            failure
+            ElasticFailure(reopenAfter(index, error))
           case ElasticSuccess(false) =>
-            ElasticResult.failure(
-              ElasticError(
-                message = s"❌ Updating settings for index '$index' failed",
-                operation = Some("updateSettings"),
-                index = Some(index)
+            ElasticFailure(
+              reopenAfter(
+                index,
+                ElasticError(
+                  message = s"❌ Updating settings for index '$index' failed",
+                  operation = Some("updateSettings"),
+                  index = Some(index)
+                )
               )
             )
           case _ =>
@@ -120,6 +135,38 @@ trait SettingsApi { _: IndicesApi =>
             openIndex(index)
         }
     }
+  }
+
+  /** Story TF-4 (D8) -- re-opens `index` once after a failure that followed a close, and appends
+    * the outcome of that open to `cause` (its text, status and operation stay first): `; index
+    * '<i>' was re-opened`, `; re-opening index '<i>' was not acknowledged`, or `; re-opening index
+    * '<i>' failed: <its message>`.
+    */
+  private def reopenAfter(index: String, cause: ElasticError): ElasticError = {
+    val outcome = reopenOutcome(index, ElasticResult.attempt(openIndex(index)).flatMap(r => r))
+    cause.copy(message = s"${cause.message}$outcome")
+  }
+
+  /** What [[reopenAfter]] appends, by the outcome of its open: the ONE place the text lives (#292).
+    */
+  private def reopenOutcome(index: String, opened: ElasticResult[Boolean]): String =
+    opened match {
+      case ElasticSuccess(true)  => s"; index '$index' was re-opened"
+      case ElasticSuccess(_)     => s"; re-opening index '$index' was not acknowledged"
+      case ElasticFailure(error) => s"; re-opening index '$index' failed: ${error.message}"
+    }
+
+  /** Story TF-4 (D8, D-TF-71) -- whether `error`, a failure [[updateSettings]] answered for
+    * `index`, carries the outcome of the re-open it sent after its close ([[reopenAfter]]): the
+    * index's state is then said. A read of the message, no request.
+    */
+  private[client] def reopenOutcomeIn(index: String, error: ElasticError): Boolean = {
+    val message = Option(error.message).getOrElse("")
+    Seq[ElasticResult[Boolean]](
+      ElasticSuccess(true),
+      ElasticSuccess(false),
+      ElasticFailure(ElasticError(""))
+    ).exists(opened => message.contains(reopenOutcome(index, opened)))
   }
 
   /** Get the refresh interval of an index.

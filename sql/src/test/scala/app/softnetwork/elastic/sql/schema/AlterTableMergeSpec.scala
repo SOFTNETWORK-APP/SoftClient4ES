@@ -149,6 +149,22 @@ class AlterTableMergeSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "produce a non-empty diff and an ALTER TABLE for an alias-only change" in {
+    // `TableDiff.isEmpty` left `aliases` out: an ALTER TABLE whose only statements were SET ALIAS
+    // or DROP ALIAS was "no changes detected", answered `DdlResult(false)` and stored nothing.
+    val set = statementsOf("ALTER TABLE users SET ALIAS users_a = (routing = 'r1')")
+    val withAlias = users.merge(set)
+
+    val added = users.diff(withAlias)
+    added.isEmpty shouldBe false
+    added.alterTable("users", ifExists = false).map(_.statements) shouldBe Some(set)
+
+    val removed = withAlias.diff(users)
+    removed.isEmpty shouldBe false
+    removed.alterTable("users", ifExists = false).map(_.statements) shouldBe
+    Some(statementsOf("ALTER TABLE users DROP ALIAS users_a"))
+  }
+
   it should "still apply ALTER COLUMN ... SET FIELDS (...)" in {
     // Control for the plural branch this fix was modelled on.
     val merged = users.merge(

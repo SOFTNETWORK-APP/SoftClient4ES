@@ -232,12 +232,12 @@ trait JavaClientIndicesApi extends IndicesApi with JavaClientHelpers {
             .aliases(
               aliases
                 .map(alias => {
-                  var builder =
-                    new Alias.Builder().isWriteIndex(alias.isWriteIndex).isHidden(alias.isHidden)
-                  alias.routing.foreach(r => builder = builder.routing(r))
-                  alias.indexRouting.foreach(ir => builder = builder.indexRouting(ir))
-                  alias.searchRouting.foreach(sr => builder = builder.searchRouting(sr))
-                  (alias.alias, builder.build())
+                  // TF-4 (D2): the alias's ONE render, the `_alias` body `addAlias` sends
+                  // (filter, routing, the flags only when true)
+                  (
+                    alias.alias,
+                    new Alias.Builder().withJson(new StringReader(alias.node.toString)).build()
+                  )
                 })
                 .toMap
                 .asJava
@@ -354,13 +354,31 @@ trait JavaClientIndicesApi extends IndicesApi with JavaClientHelpers {
             .build()
         )
     ) { response =>
-      val failures = response.failures().asScala.map(_.cause().reason())
-      if (failures.nonEmpty) {
-        logger.error(
-          s"Reindexing from $sourceIndex to $targetIndex failed with errors: ${failures.take(10).mkString(", ")}"
+      // TF-4 (D6): the documents Elasticsearch refused, into the ONE message
+      val failures = response.failures().asScala.toList.map { failure =>
+        val cause = failure.cause()
+        ReindexFailure.Item(
+          causeType = Option(cause).flatMap(c => Option(c.`type`())).getOrElse("unknown"),
+          reason = Option(cause).flatMap(c => Option(c.reason())).getOrElse(""),
+          causedBy = Option(cause)
+            .flatMap(c => Option(c.causedBy()))
+            .map(cb =>
+              (Option(cb.`type`()).getOrElse("unknown"), Option(cb.reason()).getOrElse(""))
+            ),
+          status = Some(failure.status())
         )
       }
-      (failures.isEmpty, Option(response.total()))
+      if (failures.nonEmpty) {
+        val error = ReindexFailure.error(sourceIndex, targetIndex, failures)
+        logger.error(error.message)
+        Left(error)
+      } else {
+        val total: Option[Long] = Option(response.total()).map(t => t: Long)
+        Right((true, total))
+      }
+    }.flatMap[(Boolean, Option[Long])] {
+      case Left(error)   => ElasticFailure(error)
+      case Right(result) => ElasticSuccess(result)
     }
 
   override private[client] def executeIndexExists(index: String): ElasticResult[Boolean] =
@@ -610,6 +628,7 @@ trait JavaClientMappingApi extends MappingApi with JavaClientHelpers {
     with JavaClientRefreshApi
     with JavaClientVersionApi
     with JavaClientAliasApi
+    with JavaClientCountApi
     with JavaClientCompanion =>
 
   override private[client] def executeSetMapping(

@@ -246,8 +246,12 @@ case class TableDiff(
   pipeline: List[PipelineDiff],
   aliases: List[AliasDiff]
 ) {
+
+  /** Every kind of change counts, aliases included: without them, an ALTER TABLE whose only
+    * statements are `SET ALIAS` / `DROP ALIAS` was "no changes" and stored nothing.
+    */
   def isEmpty: Boolean =
-    columns.isEmpty && mappings.isEmpty && settings.isEmpty && pipeline.isEmpty
+    columns.isEmpty && mappings.isEmpty && settings.isEmpty && pipeline.isEmpty && aliases.isEmpty
 
   def alterTable(tableName: String, ifExists: Boolean): Option[AlterTable] = {
     if (isEmpty) {

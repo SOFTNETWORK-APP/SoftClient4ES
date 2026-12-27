@@ -173,7 +173,7 @@ def updateSettings(
 - Closes the index before applying settings
 - Opens the index after successful update
 - If closing fails, settings are not applied
-- If update fails, index remains closed
+- If the close is not acknowledged or the update fails, the index is re-opened and the error says so (`; index '<index>' was re-opened`, `; re-opening index '<index>' was not acknowledged` or `; re-opening index '<index>' failed: …`), an index closed before the call included
 
 **Examples:**
 

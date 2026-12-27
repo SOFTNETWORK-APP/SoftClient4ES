@@ -1569,6 +1569,9 @@ class TableExecutor(
     var dropTmpPipelines: collection.mutable.Seq[() => Either[ElasticError, Boolean]] =
       collection.mutable.Seq()
 
+    // the names of the temporary pipelines `dropTmpPipelines` deletes, in the same order
+    var tmpPipelines: Seq[String] = Seq()
+
     val (tmpDefaultPipelineName, tmpDefaultPipeline) =
       migratePipeline(
         indexName,
@@ -1613,10 +1616,12 @@ class TableExecutor(
                 )
                 .toEither
             }
-          if (pipelineName != NoPipeline)
+          if (pipelineName != NoPipeline) {
+            tmpPipelines :+= pipelineName
             dropTmpPipelines :+= { () =>
               api.pipeline(DropPipeline(pipelineName, ifExists = true)).toEither
             }
+          }
         }
       case None => // do Nothing
     }
@@ -1658,10 +1663,12 @@ class TableExecutor(
                 )
                 .toEither
             }
-          if (pipelineName != NoPipeline)
+          if (pipelineName != NoPipeline) {
+            tmpPipelines :+= pipelineName
             dropTmpPipelines :+= { () =>
               api.pipeline(DropPipeline(pipelineName, ifExists = true)).toEither
             }
+          }
         }
       case None => // do Nothing
     }
@@ -1753,9 +1760,44 @@ class TableExecutor(
       }
     }
 
+    /* Story TF-4 (D7) -- after a failed migration, the temporary pipelines it created: deleted
+     * when no temporary index is left (`ifExists`; a failure is logged and named), kept and named
+     * when one is (it still names them), or when its existence is unknown. One RPC decides. */
+    def afterFailedMigration(error: ElasticError): ElasticError =
+      if (tmpPipelines.isEmpty) error
+      else {
+        val names = tmpPipelines.map(p => s"'$p'").mkString(", ")
+        scala.util.Try(api.indexExists(tmpIndex, pattern = false)) match {
+          case scala.util.Success(ElasticSuccess(false)) =>
+            val failures = dropTmpPipelines.zip(tmpPipelines).flatMap { case (drop, name) =>
+              scala.util.Try(drop()) match {
+                case scala.util.Success(Right(_))  => None
+                case scala.util.Success(Left(err)) => Some(s"'$name': ${err.message}")
+                case scala.util.Failure(t)         => Some(s"'$name': ${t.getMessage}")
+              }
+            }
+            if (failures.isEmpty) {
+              logger.info(s"Temporary pipelines $names of index $indexName deleted")
+              error
+            } else {
+              logger.error(
+                s"Temporary pipelines of index $indexName not deleted: ${failures.mkString("; ")}"
+              )
+              error.copy(message =
+                s"${error.message.trim} The temporary pipelines could not all be deleted: ${failures
+                  .mkString("; ")}."
+              )
+            }
+          case _ =>
+            error.copy(message =
+              s"${error.message.trim} The temporary pipelines $names are kept with the temporary index '$tmpIndex'."
+            )
+        }
+      }
+
     run(steps) match {
-      case failure @ Left(_) => failure
-      case Right(_)          =>
+      case Left(error) => Left(afterFailedMigration(error))
+      case Right(_)    =>
         // A step fails in two ways, and both restore: it THROWS (the exception then propagates),
         // or it answers an error RESULT -- a pipeline Elasticsearch refuses (a `split` or a `join`
         // written without its `separator` answers 400) -- which is returned as it was. The error
