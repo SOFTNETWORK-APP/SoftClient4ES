@@ -696,11 +696,17 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
     *   - the name of the index to check
     * @param mapping
     *   - the mapping to compare with the current mapping of the index
+    * @param settings
+    *   - the settings a migration would create the index with
     * @return
     *   true if the mapping is different, false otherwise
     */
-  override def shouldUpdateMapping(index: String, mapping: String): ElasticResult[Boolean] =
-    delegate.shouldUpdateMapping(index, mapping)
+  override def shouldUpdateMapping(
+    index: String,
+    mapping: String,
+    settings: String
+  ): ElasticResult[Boolean] =
+    delegate.shouldUpdateMapping(index, mapping, settings)
 
   /** Update the mapping of an index to a new mapping.
     *
@@ -747,10 +753,9 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
     index: String,
     tempIndex: String,
     original: IndexBackup,
-    failedAt: MigrationStep,
-    tempAliases: Seq[TableAlias]
+    failedAt: MigrationStep
   ): RollbackOutcome =
-    delegate.rollbackMigration(index, tempIndex, original, failedAt, tempAliases)
+    delegate.rollbackMigration(index, tempIndex, original, failedAt)
 
   override private[client] def executeSetMapping(
     index: String,

@@ -612,7 +612,8 @@ package object schema {
 
       }
 
-      val aliases = esAliases.aliases.map(entry => entry._1 -> implicitly[Value[_]](entry._2.node))
+      // TF-4 (A-5): each alias body through the ONE builder that keeps the text "null"
+      val aliases = esAliases.aliases.map(entry => entry._1 -> (aliasBody(entry._2.node): Value[_]))
 
       // 4. Final construction of the Table
       Table(

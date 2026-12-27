@@ -364,9 +364,10 @@ class SettingsApiSpec
         // When
         val result = settingsApi.updateSettings("my-index")
 
-        // Then
+        // Then: the cause first, then the re-open's outcome (TF-4 D8)
         result.isFailure shouldBe true
-        result.error.get.message shouldBe "Update failed"
+        result.error.get.message shouldBe "Update failed; index 'my-index' was re-opened"
+        result.error.get.statusCode shouldBe Some(500)
 
         // closeIndex logs info messages
         verify(mockLogger).info(contains("Closing index 'my-index'"))
@@ -865,9 +866,9 @@ class SettingsApiSpec
         openCalled shouldBe false
       }
 
-      "not call open if update fails" in {
+      "re-open the index once if update fails (TF-4 D8)" in {
         // Given
-        var openCalled = false
+        var openCalled = 0
 
         val workflowApi = new NopeClientApi {
           override protected def logger: Logger = mockLogger
@@ -884,17 +885,120 @@ class SettingsApiSpec
           }
 
           override private[client] def executeOpenIndex(index: String): ElasticResult[Boolean] = {
-            openCalled = true
+            openCalled += 1
             ElasticSuccess(true)
           }
 
         }
 
         // When
-        workflowApi.updateSettings("my-index")
+        val result = workflowApi.updateSettings("my-index")
 
-        // Then
-        openCalled shouldBe false
+        // Then: v0.25.0 left the index closed
+        openCalled shouldBe 1
+        result.error.map(_.message) shouldBe Some("Update failed; index 'my-index' was re-opened")
+      }
+    }
+
+    "updateSettings after a close (TF-4 D8)" should {
+
+      /** The requests sent, in order, and what each answers. */
+      class CensusApi(
+        close: ElasticResult[Boolean],
+        update: ElasticResult[Boolean],
+        open: ElasticResult[Boolean]
+      ) extends NopeClientApi {
+        override protected def logger: Logger = mockLogger
+        val requests: scala.collection.mutable.ListBuffer[String] =
+          scala.collection.mutable.ListBuffer()
+        override private[client] def executeCloseIndex(index: String): ElasticResult[Boolean] = {
+          requests += s"close($index)"
+          close
+        }
+        override private[client] def executeUpdateSettings(
+          index: String,
+          settings: String
+        ): ElasticResult[Boolean] = {
+          requests += s"update($index)"
+          update
+        }
+        override private[client] def executeOpenIndex(index: String): ElasticResult[Boolean] = {
+          requests += s"open($index)"
+          open
+        }
+      }
+
+      val refused = ElasticError("static setting refused", statusCode = Some(400))
+      val opens: Seq[(String, ElasticResult[Boolean], String)] = Seq(
+        ("acknowledged", ElasticSuccess(true), "; index 'my-index' was re-opened"),
+        (
+          "unacknowledged",
+          ElasticSuccess(false),
+          "; re-opening index 'my-index' was not acknowledged"
+        ),
+        (
+          "failed",
+          ElasticFailure(ElasticError("open refused")),
+          "; re-opening index 'my-index' failed: open refused"
+        )
+      )
+      val failures: Seq[(String, ElasticResult[Boolean], ElasticResult[Boolean], String)] = Seq(
+        (
+          "an unacknowledged close",
+          ElasticSuccess(false),
+          ElasticSuccess(true),
+          "closing index 'my-index' was not acknowledged; its settings were not updated"
+        ),
+        (
+          "a refused update",
+          ElasticSuccess(true),
+          ElasticFailure(refused),
+          "static setting refused"
+        ),
+        (
+          "an unacknowledged update",
+          ElasticSuccess(true),
+          ElasticSuccess(false),
+          "❌ Updating settings for index 'my-index' failed"
+        )
+      )
+
+      for {
+        (failure, close, update, cause) <- failures
+        (openLabel, open, suffix)       <- opens
+      } s"re-open the index once after $failure, the re-open $openLabel" in {
+        val api = new CensusApi(close, update, open)
+        val result = api.updateSettings("my-index", """{"index":{"codec":"best_compression"}}""")
+        result.isFailure shouldBe true
+        val error = result.error.get
+        error.message shouldBe cause + suffix
+        // the cause's status and operation stay: Elasticsearch's refusal as it answered it
+        if (failure == "a refused update") error.statusCode shouldBe Some(400)
+        else {
+          error.index shouldBe Some("my-index")
+          error.operation shouldBe Some("updateSettings")
+        }
+        if (failure == "an unacknowledged close") {
+          error.statusCode shouldBe None
+          // no settings sent
+          api.requests.toList shouldBe List("close(my-index)", "open(my-index)")
+        } else
+          api.requests.toList shouldBe List("close(my-index)", "update(my-index)", "open(my-index)")
+      }
+
+      "open once after a success, as before" in {
+        val api = new CensusApi(ElasticSuccess(true), ElasticSuccess(true), ElasticSuccess(true))
+        api.updateSettings("my-index") shouldBe ElasticSuccess(true)
+        api.requests.toList shouldBe List("close(my-index)", "update(my-index)", "open(my-index)")
+      }
+
+      "send nothing after a failed close" in {
+        val closeFailure = ElasticError("forbidden", statusCode = Some(403))
+        val api =
+          new CensusApi(ElasticFailure(closeFailure), ElasticSuccess(true), ElasticSuccess(true))
+        val result = api.updateSettings("my-index")
+        result.error.map(_.message) shouldBe Some("forbidden")
+        api.requests.toList shouldBe List("close(my-index)")
       }
     }
 

@@ -2812,11 +2812,15 @@ package object schema {
     isHidden: Boolean = false
   ) {
 
+    /** Story TF-4 (D2) -- the ONE render of this alias, the `_alias` body every client sends at a
+      * create and at an add. The filter is rendered as Jackson's `valueToTree` renders raw Scala
+      * values (`TableAlias.plainJson`), a [[Value]] unwrapped first; anything else throws, naming
+      * its class. The flags only when true.
+      */
     def node: ObjectNode = {
       val node = mapper.createObjectNode()
       if (filter.nonEmpty) {
-        val filterNode = mapper.valueToTree[JsonNode](filter.asJava)
-        node.set("filter", filterNode)
+        node.set[JsonNode]("filter", TableAlias.plainJson(filter))
       }
       routing.foreach(r => node.put("routing", r))
       indexRouting.foreach(r => node.put("index_routing", r))
@@ -2835,7 +2839,8 @@ package object schema {
     def ddl: String = {
       val opts = scala.collection.mutable.ListBuffer[String]()
       if (filter.nonEmpty) {
-        opts += s"filter = ${Value(filter).ddl}"
+        // TF-4 (D2, #292): the filter `node` renders, through the one alias-body builder (A-5)
+        opts += s"filter = ${aliasBody(node.get("filter")).ddl}"
       }
       routing.foreach(r => opts += s"routing = '$r'")
       indexRouting.foreach(r => opts += s"index_routing = '$r'")
@@ -2846,17 +2851,103 @@ package object schema {
       if (isHidden) {
         opts += s"is_hidden = true"
       }
-      s"ALTER TABLE $table SET ALIAS ($alias = ${if (opts.nonEmpty) s"(${opts.mkString(", ")})"
-      else "()"})"
+      // TF-4 (AC4): the statement the grammar parses back (`SET ALIAS <name> = (<options>)`);
+      // v0.25.0 wrapped `<name> = …` in parentheses, which no parser production accepts
+      s"ALTER TABLE $table SET ALIAS $alias = ${if (opts.nonEmpty) s"(${opts.mkString(", ")})"
+      else "()"}"
     }
   }
 
   object TableAlias {
+
+    /** Story TF-4 (D1 (a)) -- an alias as Elasticsearch answers it (its `_alias` body): the filter
+      * as raw Scala values, the exact JSON text (`jsonNodeToMap`: maps, lists, strings, numbers,
+      * booleans, `null`), never a [[Value]]. The text `"null"` stays the text.
+      */
+    def fromJson(table: String, alias: String, node: JsonNode): TableAlias = {
+      val filter: ListMap[String, Any] = node.get("filter") match {
+        case f: ObjectNode => jsonNodeToMap(f)
+        case _             => ListMap.empty[String, Any]
+      }
+      def text(key: String): Option[String] =
+        Option(node.get(key)).filter(n => n.isValueNode && !n.isNull).map(_.asText())
+      def flag(key: String): Boolean =
+        Option(node.get(key)).exists(n => n.isBoolean && n.asBoolean())
+      TableAlias(
+        table = table,
+        alias = alias,
+        filter = filter,
+        routing = text("routing"),
+        indexRouting = text("index_routing"),
+        searchRouting = text("search_routing"),
+        isWriteIndex = flag("is_write_index"),
+        isHidden = flag("is_hidden")
+      )
+    }
+
+    /** Story TF-4 (D2) -- a filter value as Jackson's `valueToTree` renders it with the core mapper
+      * (`NON_NULL`: a `null` map entry is left out), TOTAL over what a filter holds: a [[Value]] is
+      * unwrapped ([[Value.unwrap]]) and rendered; maps as objects (their order kept); iterables,
+      * arrays and `Option` as arrays and values; strings, booleans, characters, numbers,
+      * `java.time`, `java.util.Date`, `UUID` and enums as `valueToTree` renders them. Anything else
+      * throws an `IllegalArgumentException` naming its class: a bean is never serialised (#457).
+      */
+    private[schema] def plainJson(value: Any): JsonNode = value match {
+      case null        => mapper.getNodeFactory.nullNode()
+      case None        => mapper.getNodeFactory.nullNode()
+      case Some(v)     => plainJson(v)
+      case v: Value[_] => plainJson(Value.unwrap(v))
+      case s: String   => mapper.getNodeFactory.textNode(s)
+      case b: Boolean  => mapper.getNodeFactory.booleanNode(b)
+      case i: Int      => mapper.getNodeFactory.numberNode(i)
+      case m: scala.collection.Map[_, _] =>
+        val node = mapper.createObjectNode()
+        m.foreach { case (k, v) =>
+          if (v != null && v != None) node.set[JsonNode](String.valueOf(k), plainJson(v))
+        }
+        node
+      case m: java.util.Map[_, _] =>
+        val node = mapper.createObjectNode()
+        m.asInstanceOf[java.util.Map[Any, Any]].asScala.foreach { case (k, v) =>
+          if (v != null) node.set[JsonNode](String.valueOf(k), plainJson(v))
+        }
+        node
+      case a: Array[_] =>
+        val node = mapper.createArrayNode()
+        a.foreach(v => node.add(plainJson(v)))
+        node
+      case i: Iterable[_] =>
+        val node = mapper.createArrayNode()
+        i.foreach(v => node.add(plainJson(v)))
+        node
+      case i: java.lang.Iterable[_] =>
+        val node = mapper.createArrayNode()
+        i.asInstanceOf[java.lang.Iterable[Any]].asScala.foreach(v => node.add(plainJson(v)))
+        node
+      case scalar
+          if scalar.isInstanceOf[java.lang.Number] ||
+            scalar.isInstanceOf[java.lang.Character] ||
+            scalar.isInstanceOf[java.time.temporal.TemporalAccessor] ||
+            scalar.isInstanceOf[java.time.temporal.TemporalAmount] ||
+            scalar.isInstanceOf[java.util.Date] ||
+            scalar.isInstanceOf[java.util.UUID] ||
+            scalar.isInstanceOf[java.lang.Enum[_]] =>
+        mapper.valueToTree[JsonNode](scalar)
+      case other =>
+        throw new IllegalArgumentException(
+          s"an alias filter cannot hold a value of ${other.getClass.getName}: $other"
+        )
+    }
+
+    /** An alias from its body as a [[Value]] (a table's alias, `Table.indexAliases`): the filter
+      * unwrapped ALL the way down ([[Value.unwrap]], TF-4 D1 (b)): raw Scala values, never a
+      * [[Value]] below its first key.
+      */
     def apply(table: String, alias: String, value: Value[_]): TableAlias = {
       val obj = value.asInstanceOf[ObjectValue]
       val filter = obj.value.get("filter") match {
         case Some(ObjectValue(f)) =>
-          f.map { case (k, v) => k -> v.value }
+          f.map { case (k, v) => k -> Value.unwrap(v) }
         case _ => ListMap.empty[String, Any]
       }
       val routing = obj.value.get("routing") match {

@@ -326,6 +326,10 @@ def updateMapping(
 - `ElasticSuccess[Boolean]` with `true` if mapping created/updated successfully
 - `ElasticFailure` with error details
 
+**What needs a migration:** the new mapping is compared with the index's on its `properties` and on each root key it carries (a root key only the index carries is not a change). A difference found this way is confirmed by Elasticsearch: the new mapping is stored in a throwaway index `<index>_tmp_cmp_<8 hex>` (1 shard, 0 replicas, no pipeline, always deleted), so that a value Elasticsearch normalises (`"256"` stored as `256`) or a default it drops is not taken as a change.
+
+A change of root keys only (`_meta`, `dynamic`, `date_detection`, `numeric_detection`, `dynamic_date_formats`, `dynamic_templates`, `runtime`, `_source`, `_field_names`) is applied in place, with one PUT mapping of the keys that differ: the index, its uuid and its documents are kept. The migration runs when Elasticsearch refuses that update (400), and for a `_routing` change or a `runtime` that drops a field (Elasticsearch merges `runtime` by name, so only a migration drops it). On Elasticsearch 8, disabling `_source` in place hides the `_source` of every document already in the index, not only of the later ones.
+
 **Migration Process:**
 When mapping update requires reindexing:
 1. Backup original mapping, settings and aliases
@@ -338,7 +342,9 @@ When mapping update requires reindexing:
 8. Delete temporary index
 9. **On failure:** Automatic rollback, which never deletes the last copy of the documents (see [rollbackMigration](#rollbackmigration))
 
-The aliases of the index are not carried over by a successful migration: re-add them afterwards.
+The index is re-created with its aliases (filters, routing and write flag included); the temporary index never carries an alias. While a migration runs, the index and its aliases are absent from the deletion of the index to its re-creation, and read part of the documents during the copy back: pause the writes and reads that must see every document, or use the [versioned-index recipe](#zero-downtime-mapping-update) for zero downtime.
+
+A migration is refused before it starts when the new mapping disables or filters `_source`, or the index's own `_source` is filtered: a reindex copies each document only through its `_source`. The error ends with `Index '<index>' is unchanged.` An index holding no document is migrated all the same.
 
 **Examples:**
 
@@ -526,7 +532,7 @@ Rolls back a failed migration from the step that failed. It never deletes the la
 - **The deletion of the original failed** (step 3): a deletion that answered an error may still take effect, so one existence check decides. Still there: nothing is deleted, and the temporary index is kept and named. Gone: the index is restored. Unknown: nothing is deleted.
 - **The original was deleted** (steps 4 to 6): the index is restored, if the temporary index exists. The restore deletes the index left by the failed step, re-creates it with the original mapping and settings (without the settings Elasticsearch generates: `uuid`, `creation_date`, `provided_name`, `version`) and with its ingest pipelines (`default_pipeline`, `final_pipeline`) set to `_none`, copies the documents back through no pipeline, attaches the original pipelines back (close, update the settings, open; an index with no pipeline is only opened), re-adds each original alias (filters included), and deletes the temporary index last. The documents come back as the copy to the temporary index (step 2) left them: no pipeline runs on them a second time.
 - Any rollback step that fails stops the rollback. After a failed deletion of one copy, the other copy is never deleted.
-- A temporary index kept while the index holds every document loses the aliases it was created with, so no alias reads both copies.
+- The temporary index never carries an alias, so no alias reads both copies.
 
 **What the error says:** the cause, then one sentence saying where the documents are:
 
@@ -773,7 +779,11 @@ client.getMapping("non-existent") match {
 ```scala
 client.updateMapping("my-index", incompatibleMapping) match {
   case ElasticFailure(error) =>
-    // e.g. "Reindex failed for index 'my-index_tmp_1a2b3c4d'. Index 'my-index' is unchanged."
+    // e.g. "Reindex from 'my-index' to 'my-index_tmp_1a2b3c4d' failed: 1 document(s) refused:
+    //   document_parsing_exception: [1:42] failed to parse field [d] of type [date] ...
+    //   (caused by illegal_argument_exception: ...). Index 'my-index' is unchanged."
+    // Elasticsearch's reasons, grouped by type (at most 3, then "and <k> more"), and the status
+    // of the first refused document
     println(s"Migration failed: ${error.message}")
 }
 ```

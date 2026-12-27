@@ -17,17 +17,17 @@
 package app.softnetwork.elastic.client
 
 import app.softnetwork.elastic.client.result.ElasticError
-import app.softnetwork.elastic.sql.Value
 import app.softnetwork.elastic.sql.schema.TableAlias
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 
-import scala.collection.immutable.ListMap
+import scala.jdk.CollectionConverters._
 
 /** What a reindex migration backs up before it starts: the definition its rollback restores.
   *
   * @param mapping
-  *   the original mapping
+  *   the original mapping, as a create request takes it (`getMappingProperties`, typeless; TF-4
+  *   D5): the restore re-creates the index with it as it is
   * @param settings
   *   the original settings as JSON, `{"index": {…}}` or the raw `index` object; the settings
   *   Elasticsearch generates are removed when it is restored
@@ -125,34 +125,6 @@ private[client] object IndexMigration {
     cause.copy(message = s"${text(cause)}. $state", statusCode = status)
   }
 
-  /** A mapping of `index` as a create request takes it. `getMapping` answers it wrapped, per
-    * client: the Java clients as `{"mappings": …}`, Jest as `{"<index>": {"mappings": …}}`, the
-    * REST clients as the mapping itself (its `_doc` type, if any, is the create's business). The
-    * wrapper is removed; anything else is returned unchanged, so a bare mapping whose one field is
-    * named `mappings` is never taken for a wrapper.
-    */
-  def creatableMapping(index: String, mapping: String): String = {
-    def mappingsOf(node: JsonNode): Option[JsonNode] = node match {
-      case wrapper: ObjectNode if wrapper.size() == 1 =>
-        wrapper.get("mappings") match {
-          case inner: ObjectNode => Some(inner)
-          case _                 => None
-        }
-      case _ => None
-    }
-    scala.util.Try(mapper.readTree(mapping)).toOption match {
-      case Some(root: ObjectNode) =>
-        // Jest's shape first: an index named `mappings` is answered as {"mappings":{"mappings":…}}
-        Option(root.get(index))
-          .filter(_ => root.size() == 1)
-          .flatMap(mappingsOf)
-          .orElse(mappingsOf(root))
-          .map(mapper.writeValueAsString)
-          .getOrElse(mapping)
-      case _ => mapping
-    }
-  }
-
   /** The value of a pipeline setting that runs no pipeline (the forward's, too). */
   val NoPipeline: String = "_none"
 
@@ -193,22 +165,84 @@ private[client] object IndexMigration {
       case _ => (settings, None)
     }
 
-  /** `alias` with a filter Elasticsearch accepts back. A filter read from an index (its `_alias`
-    * body, or a loaded table) keeps [[Value]] s below its first key: rendered as they are, they are
-    * Jackson beans to a Java client and SQL literals to a REST one. Every nested [[Value]] is
-    * unwrapped to its raw value; a raw value is left as it is.
+  /** Story TF-4 (D11, D-TF-63/66/67) -- why a reindex migration of `index` to `target` would lose
+    * documents through `_source`, or `None`.
+    *
+    * A reindex copies each document through its `_source` only, twice: to the temporary index
+    * created with the NEW mapping, then back. The root `_source` of both mappings is read through
+    * [[MappingConverter.typeless]] (#292) with no version (D-TF-71): `_source` is a root key no
+    * per-major step touches, so the verdict never depends on `GET /`. The first match refuses:
+    *   1. the target's `_source` is disabled (`enabled` the boolean `false` or the text `"false"`,
+    *      A-6): nothing could be copied back after the deletion, whatever the index's says;
+    *   1. the target's `includes` / `excludes` differ from the index's: the values it leaves out
+    *      are lost;
+    *   1. the index's own `_source` is filtered: the first copy drops the values the index indexed
+    *      but left out of its `_source`, whatever the target.
+    *
+    * A disabled index `_source` toward a whole target is not refused: the first copy fails before
+    * the deletion, or there is nothing to copy. 0 RPC: the caller counts the documents only on a
+    * match (an empty index migrates, D-TF-67).
+    *
+    * @return
+    *   the reason, status 400 (`operation` "migrateIndex")
     */
-  def plainAlias(alias: TableAlias): TableAlias =
-    if (alias.filter.isEmpty) alias
-    else alias.copy(filter = alias.filter.map { case (k, v) => k -> plain(v) })
-
-  private def plain(value: Any): Any = value match {
-    case v: Value[_] => Value.unwrap(v)
-    case m: ListMap[_, _] =>
-      m.map { case (k, v) => k -> plain(v) }
-    case m: scala.collection.Map[_, _] =>
-      ListMap(m.toSeq.map { case (k, v) => k -> plain(v) }: _*)
-    case s: Seq[_] => s.map(plain)
-    case other     => other
+  def sourceRefusal(
+    index: String,
+    current: String,
+    target: String
+  ): Option[ElasticError] = {
+    def sourceOf(mapping: String): Option[ObjectNode] =
+      scala.util.Try(mapper.readTree(mapping)).toOption match {
+        case Some(root: ObjectNode) =>
+          MappingConverter.typeless(root, None).get("_source") match {
+            case source: ObjectNode => Some(source)
+            case _                  => None
+          }
+        case _ => None
+      }
+    // A-6: `enabled` as Elasticsearch parses it (`Booleans.parseBoolean`: the boolean, or exactly
+    // the text "true" / "false"; any other text fails the create before anything is deleted)
+    def disabled(source: ObjectNode): Boolean =
+      Option(source.get("enabled")).exists { e =>
+        (e.isBoolean && !e.booleanValue()) || (e.isTextual && e.textValue() == "false")
+      }
+    def filters(source: Option[ObjectNode]): (Seq[String], Seq[String]) = {
+      def paths(source: ObjectNode, key: String): Seq[String] =
+        Option(source.get(key)) match {
+          case Some(array) if array.isArray => array.elements().asScala.map(_.asText()).toList
+          case Some(one) if one.isTextual   => Seq(one.asText())
+          case _                            => Nil
+        }
+      source.map(s => (paths(s, "includes"), paths(s, "excludes"))).getOrElse((Nil, Nil))
+    }
+    def filtered(f: (Seq[String], Seq[String])): Boolean = f._1.nonEmpty || f._2.nonEmpty
+    val instead = "; load a new index from the original documents instead"
+    val indexSource = sourceOf(current)
+    val targetSource = sourceOf(target)
+    val reason: Option[String] = targetSource match {
+      case Some(t) if disabled(t) =>
+        Some(
+          s"Index '$index' cannot be migrated to a mapping whose _source is disabled (${mapper
+            .writeValueAsString(t)}): a reindex copies each document through its _source, so none could be copied back$instead"
+        )
+      case Some(t) if filtered(filters(Some(t))) && filters(Some(t)) != filters(indexSource) =>
+        Some(
+          s"Index '$index' cannot be migrated to a mapping whose _source is filtered (${mapper
+            .writeValueAsString(t)}): a reindex copies each document through its _source, so the values it leaves out would be lost$instead"
+        )
+      case _ =>
+        indexSource.filter(s => filtered(filters(Some(s)))).map { s =>
+          s"Index '$index' cannot be migrated: its own _source is filtered (${mapper
+            .writeValueAsString(s)}), so a reindex would lose the values it leaves out$instead"
+        }
+    }
+    reason.map(message =>
+      ElasticError(
+        message = message,
+        statusCode = Some(400),
+        index = Some(index),
+        operation = Some("migrateIndex")
+      )
+    )
   }
 }

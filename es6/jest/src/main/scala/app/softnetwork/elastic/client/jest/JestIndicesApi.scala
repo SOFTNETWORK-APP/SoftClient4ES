@@ -16,9 +16,14 @@
 
 package app.softnetwork.elastic.client.jest
 
-import app.softnetwork.elastic.client.IndicesApi
+import app.softnetwork.elastic.client.{IndicesApi, ReindexFailure}
 import app.softnetwork.elastic.client.jest.actions.{GetIndex, GetLicense, WaitForShards}
-import app.softnetwork.elastic.client.result.ElasticResult
+import app.softnetwork.elastic.client.result.{
+  ElasticError,
+  ElasticFailure,
+  ElasticResult,
+  ElasticSuccess
+}
 import app.softnetwork.elastic.sql.schema.{mapper, TableAlias}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import io.searchbox.client.JestResult
@@ -135,7 +140,11 @@ trait JestIndicesApi extends IndicesApi with JestClientHelpers {
     }
   }
 
-  /** Open an index.
+  /** Open an index and return once one of its shards is active.
+    *
+    * By default ES 6.8 waits for no shard on an open (`wait_for_active_shards` = 0): a read right
+    * after the open answered `no_shard_available_action_exception`, and so did one right after
+    * `updateSettings`, which closes and re-opens the index.
     * @see
     *   [[IndicesApi.openIndex]]
     */
@@ -145,7 +154,7 @@ trait JestIndicesApi extends IndicesApi with JestClientHelpers {
       index = Some(index),
       retryable = true
     ) {
-      new OpenIndex.Builder(index).build()
+      new OpenIndex.Builder(index).setParameter("wait_for_active_shards", "1").build()
     }
   }
 
@@ -158,23 +167,56 @@ trait JestIndicesApi extends IndicesApi with JestClientHelpers {
     targetIndex: String,
     refresh: Boolean,
     pipeline: Option[String]
-  ): ElasticResult[(Boolean, Option[Long])] =
-    executeJestAction[JestResult, (Boolean, Option[Long])](
-      operation = "reindex",
-      index = Some(s"$sourceIndex -> $targetIndex"),
-      retryable = true
-    ) {
-      new Reindex.Builder(
-        s"""{"index": "$sourceIndex"}""",
-        s"""{"index": "$targetIndex"}"""
-      ).build()
-    } { result =>
-      val success = result.isSucceeded
-      val docsReindexed = Try {
-        result.getJsonObject.get("total").getAsLong
-      }.toOption
-      (success, docsReindexed)
+  ): ElasticResult[(Boolean, Option[Long])] = {
+    val indexStr = s" on index '$sourceIndex -> $targetIndex'"
+    logger.debug(s"Executing operation 'reindex'$indexStr")
+    tryAction {
+      apply().execute(
+        new Reindex.Builder(
+          s"""{"index": "$sourceIndex"}""",
+          s"""{"index": "$targetIndex"}"""
+        ).build()
+      )
+    } match {
+      case scala.util.Success(result) =>
+        val status = result.getResponseCode match {
+          case 0    => None // No HTTP response
+          case code => Some(code)
+        }
+        // TF-4 (D6): the documents Elasticsearch refused, from the body, succeeded or not
+        val failures = ReindexFailure.itemsOf(Option(result.getJsonString).getOrElse(""))
+        if (failures.nonEmpty) {
+          val error = ReindexFailure.error(sourceIndex, targetIndex, failures)
+          val withStatus = error.copy(statusCode = error.statusCode.orElse(status))
+          logger.error(withStatus.message)
+          ElasticFailure(withStatus)
+        } else if (result.isSucceeded) {
+          val docsReindexed = Try {
+            result.getJsonObject.get("total").getAsLong
+          }.toOption
+          ElasticSuccess((true, docsReindexed))
+        } else {
+          val error = ElasticError(
+            message = Option(result.getErrorMessage).filter(_.nonEmpty).getOrElse("Unknown error"),
+            cause = None,
+            statusCode = status,
+            operation = Some("reindex")
+          )
+          logError("reindex", indexStr, error)
+          ElasticFailure(error)
+        }
+      case scala.util.Failure(ex) =>
+        logger.error(s"Exception during operation 'reindex'$indexStr: ${ex.getMessage}", ex)
+        ElasticFailure(
+          ElasticError(
+            message = s"Exception during reindex: ${ex.getMessage}",
+            cause = Some(ex),
+            statusCode = None,
+            operation = Some("reindex")
+          )
+        )
     }
+  }
 
   /** Check if an index exists.
     * @see

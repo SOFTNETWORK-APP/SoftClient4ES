@@ -21,9 +21,14 @@ import akka.actor.ActorSystem
 import akka.stream.scaladsl.{Flow, Source}
 import app.softnetwork.elastic.client._
 import app.softnetwork.elastic.client.bulk._
-import app.softnetwork.elastic.client.result.{ElasticFailure, ElasticResult, ElasticSuccess}
+import app.softnetwork.elastic.client.result.{
+  ElasticError,
+  ElasticFailure,
+  ElasticResult,
+  ElasticSuccess
+}
 import app.softnetwork.elastic.client.scroll._
-import app.softnetwork.elastic.sql.{ObjectValue, PainlessContextType, PainlessTarget, Value}
+import app.softnetwork.elastic.sql.{PainlessContextType, PainlessTarget}
 import app.softnetwork.elastic.sql.bridge._
 import app.softnetwork.elastic.sql.policy.{
   EnrichPolicy,
@@ -320,12 +325,12 @@ trait RestHighLevelClientIndicesApi extends IndicesApi with RestHighLevelClientH
           .aliases(
             aliases
               .map(alias => {
-                var a =
-                  new Alias(alias.alias).writeIndex(alias.isWriteIndex).isHidden(alias.isHidden)
-                if (alias.filter.nonEmpty) {
-                  val filterNode = Value(alias.filter).asInstanceOf[ObjectValue].toJson
-                  a = a.filter(filterNode.toString)
-                }
+                // TF-4 (D2): from the alias's ONE render; the flags only when true
+                var a = new Alias(alias.alias)
+                if (alias.isWriteIndex) a = a.writeIndex(true)
+                if (alias.isHidden) a = a.isHidden(true)
+                Option(alias.node.get("filter")).foreach(filter => a = a.filter(filter.toString))
+                alias.routing.foreach(r => a = a.routing(r))
                 alias.indexRouting.foreach(ir => a = a.indexRouting(ir))
                 alias.searchRouting.foreach(sr => a = a.searchRouting(sr))
                 a
@@ -414,7 +419,11 @@ trait RestHighLevelClientIndicesApi extends IndicesApi with RestHighLevelClientH
     refresh: Boolean,
     pipeline: Option[String]
   ): ElasticResult[(Boolean, Option[Long])] =
-    executeRestAction[Request, org.elasticsearch.client.Response, (Boolean, Option[Long])](
+    executeRestAction[
+      Request,
+      Either[org.elasticsearch.client.ResponseException, org.elasticsearch.client.Response],
+      Either[ElasticError, (Boolean, Option[Long])]
+    ](
       operation = "reindex",
       index = Some(s"$sourceIndex->$targetIndex"),
       retryable = false
@@ -436,24 +445,60 @@ trait RestHighLevelClientIndicesApi extends IndicesApi with RestHighLevelClientH
         req
       }
     )(
-      executor = req => apply().getLowLevelClient.performRequest(req)
-    )(resp => {
-      resp.getStatusLine match {
-        case statusLine if statusLine.getStatusCode >= 400 =>
-          (false, None)
-        case _ =>
-          val json = JsonParser
-            .parseString(
-              scala.io.Source.fromInputStream(resp.getEntity.getContent).mkString
+      // TF-4 (D6): a reindex Elasticsearch refuses document by document answers a 4xx whose body
+      // holds the failures: it is read, not thrown
+      executor = req =>
+        try Right(apply().getLowLevelClient.performRequest(req))
+        catch { case e: org.elasticsearch.client.ResponseException => Left(e) }
+    )(answer => {
+      def bodyOf(resp: org.elasticsearch.client.Response): String =
+        Option(resp)
+          .flatMap(r => Option(r.getEntity))
+          .map(e => scala.io.Source.fromInputStream(e.getContent, "UTF-8").mkString)
+          .getOrElse("")
+      answer match {
+        case Right(resp) =>
+          val body = bodyOf(resp)
+          val failures = ReindexFailure.itemsOf(body)
+          if (failures.nonEmpty) {
+            val error = ReindexFailure.error(sourceIndex, targetIndex, failures)
+            Left(
+              error.copy(statusCode =
+                error.statusCode.orElse(Some(resp.getStatusLine.getStatusCode))
+              )
             )
-            .getAsJsonObject
-          if (json.has("failures") && json.get("failures").getAsJsonArray.size() > 0) {
-            (false, None)
+          } else if (resp.getStatusLine.getStatusCode >= 400) Right((false, None))
+          else {
+            val json = JsonParser.parseString(body).getAsJsonObject
+            Right((true, Some(json.get("created").getAsLong)))
+          }
+        case Left(e) =>
+          val status = Option(e.getResponse).map(_.getStatusLine.getStatusCode)
+          val failures = scala.util.Try(bodyOf(e.getResponse)).toOption match {
+            case Some(body) => ReindexFailure.itemsOf(body)
+            case None       => Nil
+          }
+          if (failures.nonEmpty) {
+            val error = ReindexFailure.error(sourceIndex, targetIndex, failures)
+            Left(error.copy(statusCode = error.statusCode.orElse(status)))
           } else {
-            (true, Some(json.get("created").getAsLong))
+            logger.warn(s"Response exception during operation 'reindex': ${e.getMessage}")
+            Left(
+              ElasticError(
+                message = s"HTTP error during reindex: ${e.getMessage}",
+                cause = Some(e),
+                statusCode = status,
+                operation = Some("reindex")
+              )
+            )
           }
       }
-    })
+    }).flatMap[(Boolean, Option[Long])] {
+      case Left(error) =>
+        logger.error(error.message)
+        ElasticFailure(error)
+      case Right(result) => ElasticSuccess(result)
+    }
 
   override private[client] def executeIndexExists(index: String): ElasticResult[Boolean] =
     executeRestAction[GetIndexRequest, Boolean, Boolean](
@@ -589,9 +634,10 @@ trait RestHighLevelClientAliasApi extends AliasApi with RestHighLevelClientHelpe
         if (alias.isWriteIndex) {
           aliasAction.writeIndex(true)
         }
-        if (alias.filter.nonEmpty) {
-          val filterNode = Value(alias.filter).asInstanceOf[ObjectValue].toJson
-          aliasAction.filter(filterNode.toString)
+        // TF-4 (D2): the filter of the alias's ONE render
+        Option(alias.node.get("filter")).foreach(filter => aliasAction.filter(filter.toString))
+        if (alias.isHidden) {
+          aliasAction.isHidden(true)
         }
         alias.routing.foreach(aliasAction.routing)
         alias.indexRouting.foreach(aliasAction.indexRouting)
@@ -714,6 +760,7 @@ trait RestHighLevelClientMappingApi extends MappingApi with RestHighLevelClientH
     with RestHighLevelClientRefreshApi
     with RestHighLevelClientVersionApi
     with RestHighLevelClientAliasApi
+    with RestHighLevelClientCountApi
     with RestHighLevelClientCompanion =>
 
   override private[client] def executeSetMapping(

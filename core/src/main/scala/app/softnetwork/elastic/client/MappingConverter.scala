@@ -76,6 +76,68 @@ object MappingConverter {
       copy
     }
 
+  /** Story TF-4 (D3, #292) -- `mapping` as the writer sends it, typeless: [[withoutCoreFieldMeta]]
+    * (what Elasticsearch below 7.6 is sent), then a `_doc` type unwrapped (its keys at the root,
+    * after the other root keys). The form every `getMappingProperties` answers, so a wanted mapping
+    * and an index's compare key by key; the comparison of `updateMapping` and the `_source` check
+    * of a migration read both sides through it. A mapping that is not a JSON object is returned
+    * unchanged.
+    */
+  def typeless(mapping: String, elasticVersion: String): String =
+    scala.util.Try(mapper.readTree(mapping)).toOption match {
+      case Some(root: ObjectNode) =>
+        val typed = typeless(root, elasticVersion)
+        if (typed eq root) mapping else mapper.writeValueAsString(typed)
+      case _ => mapping
+    }
+
+  /** [[typeless]] of a parsed mapping: `mapping` itself when there is nothing to change, else a
+    * changed copy (never `mapping`).
+    */
+  def typeless(mapping: ObjectNode, elasticVersion: String): ObjectNode =
+    typeless(mapping, Some(elasticVersion))
+
+  /** [[typeless]] by a version that may be unknown: `None` leaves out the per-major step
+    * ([[withoutCoreFieldMeta]]), the one that needs the version, and only unwraps a `_doc` type:
+    * `updateMapping`'s comparison when no side holds core's field `meta` ([[holdsCoreFieldMeta]]),
+    * or when no version can be read (TF-4 F1); a migration's `_source` check, which reads a root
+    * key that step never touches (TF-4 D11, D-TF-71).
+    */
+  def typeless(mapping: ObjectNode, elasticVersion: Option[String]): ObjectNode = {
+    val stripped = elasticVersion.fold(mapping)((v: String) => withoutCoreFieldMeta(mapping, v))
+    stripped.get("_doc") match {
+      case doc: ObjectNode =>
+        val root = mapper.createObjectNode()
+        stripped.properties().asScala.foreach { entry =>
+          if (entry.getKey != "_doc") root.set[JsonNode](entry.getKey, entry.getValue)
+        }
+        doc.properties().asScala.foreach(entry => root.set[JsonNode](entry.getKey, entry.getValue))
+        root
+      case _ => stripped
+    }
+  }
+
+  /** Story TF-4 (F1) -- whether [[withoutCoreFieldMeta]] below 7.6 changes `mapping`: a field,
+    * where it looks (`properties`, a `_doc` type's, object fields, multi-fields), whose `meta`
+    * holds one of core's keys or is empty. Otherwise the version changes nothing in [[typeless]],
+    * so `updateMapping`'s comparison reads none. Read, never copied.
+    */
+  def holdsCoreFieldMeta(mapping: ObjectNode): Boolean = {
+    def changed(meta: ObjectNode): Boolean =
+      meta.size() == 0 || app.softnetwork.elastic.schema.FieldMeta.Keys.exists(k => meta.has(k))
+    def holds(fields: JsonNode): Boolean =
+      fields != null && fields.isObject && fields.elements().asScala.exists {
+        case node: ObjectNode =>
+          (node.get("meta") match {
+            case meta: ObjectNode => changed(meta)
+            case _                => false
+          }) || holds(node.get("properties")) || holds(node.get("fields"))
+        case _ => false
+      }
+    val doc = Option(mapping.get("_doc")).map(_.get("properties")).orNull
+    holds(mapping.get("properties")) || holds(doc)
+  }
+
   /** [[withoutCoreFieldMeta]] of a mapping as text (`MappingApi.setMapping`). */
   def withoutCoreFieldMeta(mapping: String, elasticVersion: String): String =
     if (ElasticsearchVersion.supportsFieldMeta(elasticVersion)) mapping
