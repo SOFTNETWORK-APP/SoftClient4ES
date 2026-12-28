@@ -17,7 +17,15 @@
 package app.softnetwork.elastic.sql.function
 
 import app.softnetwork.elastic.sql.`type`.{SQLType, SQLTypeUtils, SQLTypes}
-import app.softnetwork.elastic.sql.query.{Bucket, BucketPath, Field, Limit, OrderBy, SingleSearch}
+import app.softnetwork.elastic.sql.query.{
+  Bucket,
+  BucketPath,
+  Field,
+  Limit,
+  NestedElements,
+  OrderBy,
+  SingleSearch
+}
 import app.softnetwork.elastic.sql.{Expr, Identifier, Null, TokenRegex, Updateable}
 
 package object aggregate {
@@ -218,9 +226,10 @@ package object aggregate {
     }.toMap
 
     /** Window subclasses that should emit `LIMIT N` inside their OVER clause when round-tripping to
-      * SQL. Defaults to false so existing windows (FIRST_VALUE / LAST_VALUE / ARRAY_AGG /
-      * aggregate-style) keep the bare round-trip; ranking windows override to true so the push-down
-      * syntax is preserved.
+      * SQL. Defaults to false so the windows with no inline LIMIT of their own (FIRST_VALUE /
+      * LAST_VALUE, whose limit is always 1, and the aggregate-style ones) keep the bare round-trip;
+      * ranking windows and ARRAY_AGG (TF-2d, #247) override to true so the LIMIT they were written
+      * with is preserved.
       */
     protected def emitsLimitInOver: Boolean = false
 
@@ -309,24 +318,56 @@ package object aggregate {
       )
   }
 
+  /** `ARRAY_AGG(x) [OVER (… [LIMIT n])]`: every value of its partition or group, as one list.
+    *
+    * @param limit
+    *   the `LIMIT n` written inside its OVER clause, and only that one: a statement's LIMIT bounds
+    *   its rows or groups, never a list (TF-2d D1).
+    * @param defaultSize
+    *   the values a list without its own LIMIT asks Elasticsearch for (TF-2d D2, A-2, A-8): the
+    *   source's `index.max_inner_result_window` (`NestedElements.maxInnerResultWindow`, raised or
+    *   lowered), else Elasticsearch's default of 100. Set by [[update]] from the schema core
+    *   attaches; 100 with none.
+    */
   case class ArrayAgg(
     identifier: Identifier,
     partitionBy: Seq[Identifier] = Seq.empty,
     orderBy: Option[OrderBy],
     fields: Seq[Field] = Seq.empty,
-    limit: Option[Limit] = None
+    limit: Option[Limit] = None,
+    defaultSize: Int = NestedElements.DefaultInnerHitsSize
   ) extends WindowFunction {
     override def window: Window = ARRAY_AGG
     override def withPartitionBy(partitionBy: Seq[Identifier]): WindowFunction =
       this.copy(partitionBy = partitionBy)
     override def withFields(fields: Seq[Field]): WindowFunction = this
+
+    /** TF-2d (#247) -- the inline `LIMIT n` is part of the window: rendered, it parses back with
+      * the same limit (the REPL, a JOIN leg), where a dropped one would turn into [[defaultSize]].
+      */
+    override protected def emitsLimitInOver: Boolean = true
+
+    /** The `size` of this list's `top_hits` (TF-2d D2): its inline `LIMIT n`, else [[defaultSize]].
+      * THE one size function: both bridges read it (#292).
+      */
+    def topHitsSize: Int = limit.map(_.limit).getOrElse(defaultSize)
+
+    /** Whether this list asks for every value of its partition or group: it has no inline LIMIT
+      * (TF-2d D11). Such a list that Elasticsearch truncates fails loudly in core.
+      */
+    def completeList: Boolean = limit.isEmpty
+
     override def update(request: SingleSearch): WindowFunction = super
       .update(request)
       .asInstanceOf[ArrayAgg]
       .copy(
         identifier = identifier.update(request),
         orderBy = orderBy.map(_.update(request)),
-        limit = limit.orElse(request.limit)
+        // TF-2d D1 -- the window's own LIMIT, never the statement's (`limit.orElse(request.limit)`
+        // handed `LIMIT 2` to every list, and a `LIMIT 150` drew Elasticsearch's 400)
+        defaultSize = NestedElements
+          .maxInnerResultWindow(request.schema)
+          .getOrElse(NestedElements.DefaultInnerHitsSize)
       )
     override def multivalued: Boolean = true
   }

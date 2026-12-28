@@ -1,5 +1,7 @@
 package app.softnetwork.elastic.sql.parser
 
+import app.softnetwork.elastic.sql.function.aggregate.ArrayAgg
+import app.softnetwork.elastic.sql.query.SingleSearch
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -47,11 +49,15 @@ class WindowFunctionCoverageSpec extends AnyFlatSpec with Matchers {
       same("RANK", "RANK() OVER (PARTITION BY department ORDER BY salary DESC) AS rk"),
       same("DENSE_RANK", "DENSE_RANK() OVER (PARTITION BY department ORDER BY salary DESC) AS dr"),
       same("ranking without PARTITION BY", "ROW_NUMBER() OVER (ORDER BY salary DESC) AS rn"),
-      // ranking windows DO carry their inline LIMIT through the rendering (RankingWindow overrides
-      // emitsLimitInOver); the ARRAY_AGG case below shows the other half of that decision.
+      // ranking windows and ARRAY_AGG (TF-2d, #247) carry their inline LIMIT through the
+      // rendering (both override emitsLimitInOver); the ARRAY_AGG case below proves its round trip.
       same(
         "RANK inline LIMIT",
         "RANK() OVER (PARTITION BY department ORDER BY salary DESC LIMIT 3) AS rk"
+      ),
+      same(
+        "ARRAY_AGG inline LIMIT",
+        "ARRAY_AGG(tag) OVER (PARTITION BY product ORDER BY ts ASC LIMIT 10) AS t"
       ),
       // all five percentile spellings converge on one canonical rendering. This is the PR's headline
       // finding, and it is only a finding because the expected string is pinned.
@@ -107,20 +113,36 @@ class WindowFunctionCoverageSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  /** ⚠️ Known loss, pinned deliberately so the day it is fixed this test says so.
-    *
-    * `ARRAY_AGG`'s inline `LIMIT` is parsed and kept on the AST, but `emitsLimitInOver` is false
-    * for everything except ranking windows, so the rendering drops it. Any consumer that
-    * round-trips SQL through the AST — the REPL, JOIN reconstruction — loses the bound. Worse,
-    * `ArrayAgg.update` then falls back to `request.limit`, so the statement's own LIMIT is
-    * substituted for the inline one — a different answer, not an error. See issue #247. Pinned to
-    * today's behaviour on purpose: fixing #247 makes this test fail, which is the point.
+  /** Issue #247, fixed by TF-2d (D3): `ARRAY_AGG`'s inline `LIMIT` used to be parsed and kept on
+    * the AST but dropped by the rendering (`emitsLimitInOver` was false for everything but ranking
+    * windows), so any consumer that round-trips SQL through the AST -- the REPL, a JOIN leg's
+    * reconstruction -- lost the bound, and `ArrayAgg.update` then substituted the statement's own
+    * LIMIT for it. The rendering now carries it, and the rendered statement parses back with the
+    * SAME limit; the statement's LIMIT is never a list's (D1).
     */
-  it should "drop ARRAY_AGG's inline LIMIT when rendering (known asymmetry)" in {
-    val written = "ARRAY_AGG(tag) OVER (PARTITION BY product ORDER BY ts ASC LIMIT 10) AS t"
-    val Right(statement) = Parser(select + written + from)
-    statement.sql shouldBe
-    (select + "ARRAY_AGG(tag) OVER (PARTITION BY product ORDER BY ts ASC) AS t" + from)
+  it should "keep ARRAY_AGG's inline LIMIT through a render and a re-parse (#247)" in {
+    def limitOf(sql: String): Option[Int] =
+      Parser(sql) match {
+        case Right(s: SingleSearch) =>
+          s.windowFunctions.collectFirst { case a: ArrayAgg => a.limit.map(_.limit) }.flatten
+        case other => fail(s"did not parse: $sql -> $other")
+      }
+    val written =
+      select + "ARRAY_AGG(tag) OVER (PARTITION BY product ORDER BY ts ASC LIMIT 10) AS t" + from
+    val Right(statement) = Parser(written)
+    statement.sql shouldBe written
+    limitOf(statement.sql) shouldBe Some(10)
+    // a statement LIMIT neither reaches the rendered window nor the parsed one
+    val withStatementLimit =
+      select + "ARRAY_AGG(tag) OVER (PARTITION BY product ORDER BY ts ASC) AS t" + from + " LIMIT 2"
+    val Right(limited) = Parser(withStatementLimit)
+    limited.sql should include("ARRAY_AGG(tag) OVER (PARTITION BY product ORDER BY ts ASC) AS t")
+    limitOf(limited.sql) shouldBe None
+    limited match {
+      case s: SingleSearch =>
+        s.update().windowFunctions.collectFirst { case a: ArrayAgg => a.limit } shouldBe Some(None)
+      case other => fail(s"$other")
+    }
   }
 
   /** Rejections the documentation states explicitly. Each asserts WHY it was rejected: a negative

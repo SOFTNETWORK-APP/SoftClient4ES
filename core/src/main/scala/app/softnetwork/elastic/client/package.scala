@@ -483,7 +483,11 @@ package object client extends SerializationApi {
     // The aggregation whose `value_count` this one's NULL is read from, when it shares the count
     // of another aggregate of the same expression (`SQLAggregation.valueCountOwner`). None ⇒ its
     // own.
-    valueCountOwner: Option[String] = None
+    valueCountOwner: Option[String] = None,
+    // TF-2d (D11) -- an `ARRAY_AGG` with no inline LIMIT (`ArrayAgg.completeList`): it answers
+    // every value of its partition or group, so a `top_hits` that holds fewer than its total fails
+    // loudly (`ElasticConversion.extractAllTopHitsWith`) instead of answering a truncated list.
+    completeList: Boolean = false
   ) {
     def multivalued: Boolean =
       aggType == AggregationType.ArrayAgg ||
@@ -589,7 +593,11 @@ package object client extends SerializationApi {
       agg.auxiliary,
       aggResultField,
       temporal = agg.temporal,
-      valueCountOwner = agg.valueCountOwner
+      valueCountOwner = agg.valueCountOwner,
+      completeList = agg.aggType match {
+        case a: ArrayAgg => a.completeList
+        case _           => false
+      }
     )
   }
 
@@ -760,10 +768,8 @@ package object client extends SerializationApi {
       */
     def instantRowKeys(context: ConversionContext): Seq[String] =
       context match {
-        case s: SchemaColumns if !s.reading.instants.isEmpty || !s.reading.asReadKeys.isEmpty =>
-          // SCHEMA-6 (A-28) -- the as-read partition keys are internal row keys too
-          s.reading.instants.values().toArray(new Array[String](0)).toSeq ++
-            s.reading.asReadKeys.values().toArray(new Array[String](0)).toSeq
+        case s: SchemaColumns if !s.reading.instants.isEmpty =>
+          s.reading.instants.values().toArray(new Array[String](0)).toSeq
         case _ => Nil
       }
 

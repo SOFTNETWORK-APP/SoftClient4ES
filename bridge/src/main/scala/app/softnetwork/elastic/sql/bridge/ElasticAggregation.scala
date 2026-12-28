@@ -299,8 +299,17 @@ object ElasticAggregation {
                   // non-positive LIMIT is meaningless for top-N, so it falls
                   // back to the default cap rather than emitting size:0.
                   case _: RankingWindow =>
-                    Some(th.limit.map(_.limit).filter(_ > 0).getOrElse(100))
-                  case _ => th.limit.map(_.limit)
+                    Some(
+                      th.limit
+                        .map(_.limit)
+                        .filter(_ > 0)
+                        .getOrElse(NestedElements.DefaultInnerHitsSize)
+                    )
+                  // TF-2d (D1, D2) -- ARRAY_AGG: its inline LIMIT, else every value up to the
+                  // source's `index.max_inner_result_window` (100 by default); never the
+                  // statement's LIMIT, never Elasticsearch's default of 3. One size function (#292)
+                  case a: ArrayAgg => Some(a.topHitsSize)
+                  case _           => th.limit.map(_.limit)
                 }
               }
               // Ranking emits fetchSource = only the ORDER BY columns (used

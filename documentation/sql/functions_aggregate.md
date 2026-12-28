@@ -1057,6 +1057,7 @@ Collect values into an array for each partition. Implemented using `OVER` and pu
 ARRAY_AGG(expr) OVER (
   [PARTITION BY partition_expr, ...]
   [ORDER BY order_expr [ASC|DESC], ...]
+  [LIMIT n]
 )
 ```
 
@@ -1064,15 +1065,43 @@ ARRAY_AGG(expr) OVER (
 - `expr` - Expression to collect
 - `PARTITION BY` - Optional grouping columns
 - `ORDER BY` - Optional ordering (if not provided, only expr column name is used for sorting)
+- `LIMIT n` - Optional: answer the first n values only
 
 **Output:**
 - `ARRAY<type_of_expr>` - Array of collected values
 
 **Behavior:**
-- Collects all values of `expr` within each partition into an array
+- Collects all values of `expr` within each partition (or each `GROUP BY` group, or the whole
+  result) into an array
 - If `OVER` is not provided, only the expr column name is used for sorting
 - Optimized to Elasticsearch `top_hits` aggregation
 - Post-processing converts hits to array of scalars
+- Without `LIMIT n`, it asks Elasticsearch for as many values as the source returns per partition:
+  its `index.max_inner_result_window` setting, 100 by default (over an index pattern, a list of
+  indices or an alias over several indices, the lowest of their settings). A partition or group
+  holding more values fails the statement rather than answer a cut list:
+  `ARRAY_AGG(id) has 150 values in one partition or group, more than the 100 Elasticsearch returns
+  (index.max_inner_result_window). Write LIMIT n inside its OVER clause to answer its first n
+  values.` Raise the index's `index.max_inner_result_window`, or write `LIMIT n`
+- The statement's own `LIMIT` limits the rows, never the list: `SELECT … ARRAY_AGG(id) … LIMIT 2`
+  answers two rows, each holding every value of its partition (earlier versions also cut each list
+  to 2 values, and a statement `LIMIT` above 100 failed the statement)
+- `LIMIT n` runs from 1 to the same setting (100 by default). Above it, the statement is refused
+  before it runs (`ARRAY_AGG(id) OVER (… LIMIT 200) asks for more than 100 values per partition,
+  the most Elasticsearch returns for <index> (index.max_inner_result_window).`); below 1, when it
+  is parsed (`… must ask for at least 1 value per partition. Write LIMIT 1 or more, or remove the
+  LIMIT.`). Over a source typed from `_field_caps` (a user who may not read the mapping), the
+  setting is unknown and Elasticsearch answers for it
+- An unaliased `ARRAY_AGG(…) OVER (… LIMIT n)` column is named after its text, which now includes
+  its `LIMIT n`: alias the column to keep a stable name
+- `PARTITION BY` refuses two keys Elasticsearch cannot partition as SQL does, with a 400 naming the
+  column: a column declared `ARRAY`, or a field of a list of objects (see
+  [columns holding several values](dql_statements.md#columns-holding-several-values)); and a column the indices of a pattern, a list of indices or
+  an alias map in different families of keys (numbers, dates and booleans; `ip`; text and
+  `keyword`): `PARTITION BY pz is not supported over 'logs-*': its indices map the column as date
+  and keyword, so Elasticsearch has no single partition key for it. Partition by another column, or
+  query the indices separately.` Number types that differ (`integer` and `long`, `float` and
+  `double`, `date` and `date_nanos`) are one family and are answered
 
 **Examples:**
 
@@ -1195,13 +1224,15 @@ LIMIT 100;
 
 **LIMIT Consideration:**
 ```sql
--- Always use LIMIT with ARRAY_AGG to prevent memory issues
+-- A department of more than 100 employees fails the statement without LIMIT n
+-- (or with the index's own index.max_inner_result_window, when it is set):
+-- LIMIT n answers each department's first n names, in the window's ORDER BY
 SELECT 
   department,
   ARRAY_AGG(name) OVER (
     PARTITION BY department 
     ORDER BY hire_date ASC
-    LIMIT 100  -- Important: limits result set size
+    LIMIT 100  -- 1 to index.max_inner_result_window (100 by default)
   ) AS employees
 FROM emp;
 ```
