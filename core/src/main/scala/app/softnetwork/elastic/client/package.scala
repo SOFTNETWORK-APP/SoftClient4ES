@@ -673,14 +673,18 @@ package object client extends SerializationApi {
       context: ConversionContext,
       version: => Option[String] = None
     ): ConversionContext =
-      read(single, context, version, _ => Set.empty)
+      read(single, context, version, Set.empty, Set.empty)
 
-    /** [[of]], the keys of the levels `instants` names read as their buckets' instants. */
+    /** [[of]], the keys of the levels `instants` names read as their buckets' instants and those
+      * `covered` names by the reader both sides of a window join read them with
+      * (`AggregateReading.of`).
+      */
     private def read(
       single: SingleSearch,
       context: ConversionContext,
       version: => Option[String],
-      instants: SetOperationValues.DateReading => Set[String]
+      instants: Set[String],
+      covered: Set[String]
     ): ConversionContext =
       context match {
         case NativeContext | _: DocumentContext =>
@@ -696,28 +700,25 @@ package object client extends SerializationApi {
               document = context.document
             ),
             single.doubleKeyLevels
-          )(elements, AggregateReading.of(single, dates, instants(dates)))
+          )(elements, AggregateReading.of(single, dates, instants, covered))
         case other => other
       }
 
-    /** SCHEMA-2b (B7 a) -- `context` for the rows of `base`, the base query of the window-enriched
-      * statement `request` (`SearchApi.createBaseQuery`): [[of]] 's reading, with each plain
-      * PARTITION BY column of `request` read by its type and carried through the projection
-      * (`HitReading.of(carried)`), so the base row holds the partition key the window values are
-      * joined on -- a column paired by instant (`PartitionKeys.instantColumns`, the set
-      * [[ofWindowAggregation]] reads too) by its `epoch_millis` doc value too
-      * (`HitReading.of(instants)`, which the base request asks); the document plan under
-      * [[DocumentContext]]; `context` itself otherwise.
+    /** SCHEMA-2b (B7 a), TF-2a (D1) -- `context` for the rows of `base`, the base query of a
+      * window-enriched statement (`SearchApi.createBaseQuery`), whose join plan `join` is: [[of]]
+      * 's reading, with each PARTITION BY level the join does not cover read by its type and
+      * carried through the projection (`HitReading.of(carried)`, `WindowJoin.uncovered`), and each
+      * hit `fields` entry the join asks read under its levels' hidden keys (`HitReading.of(join)`);
+      * the document plan under [[DocumentContext]]; `context` itself otherwise.
       */
     def ofWindowBase(
-      request: SingleSearch,
+      join: WindowJoin,
       base: SingleSearch,
       context: ConversionContext,
       version: => Option[String]
     ): ConversionContext =
       context match {
         case NativeContext | _: DocumentContext =>
-          val document = context.document
           val dates = SetOperationValues.DateReading(version)
           val elements = ElementConversions.of(base, dates)
           SchemaColumns(
@@ -726,52 +727,29 @@ package object client extends SerializationApi {
               dates,
               HitReading.multiValuedFor(base, dates.elasticVersion),
               elements.keySet,
-              request.windowFunctions.flatMap(_.buckets),
-              PartitionKeys.instantColumns(request, dates, document),
-              document
+              join.uncovered,
+              join.hitKeys,
+              context.document
             ),
             base.doubleKeyLevels
           )(elements)
         case other => other
       }
 
-    /** SCHEMA-2b -- `context` for the response of `aggRequest`, the window aggregation request of
-      * the window-enriched statement `request`: [[of]] 's reading, the key of each partition column
-      * paired by instant (`PartitionKeys.instantColumns`, the set [[ofWindowBase]] reads too) read
-      * as the bucket's instant; `context` itself when it is not native.
+    /** SCHEMA-2b, TF-2a (D1, D3) -- `context` for the response of `aggRequest`, the window
+      * aggregation request of a window-enriched statement: [[of]] 's reading, the key of each
+      * partition level its join covers (`covered`, by bucket name) read by the reader both sides
+      * read it with, a plain date one (`instants`) as the bucket's instant; `context` itself when
+      * it is not native. Built by the join plan (`WindowJoin.of`), which holds it.
       */
-    def ofWindowAggregation(
-      request: SingleSearch,
+    private[client] def ofWindowAggregation(
       aggRequest: SingleSearch,
       context: ConversionContext,
-      version: => Option[String]
+      version: => Option[String],
+      instants: Set[String],
+      covered: Set[String]
     ): ConversionContext =
-      read(
-        aggRequest,
-        context,
-        version,
-        dates => PartitionKeys.instantColumns(request, dates, context.document)
-      )
-
-    /** The partition columns' doc values the base query of a window statement read in `context`
-      * asks (`PartitionKeys.withInstantDocValues`), sorted; none elsewhere.
-      */
-    def instantFields(context: ConversionContext): Seq[String] =
-      context match {
-        case s: SchemaColumns if !s.reading.instants.isEmpty =>
-          s.reading.instants.keySet().toArray(new Array[String](0)).toSeq.sorted
-        case _ => Nil
-      }
-
-    /** The row keys of those doc values (`PartitionKeys.instantKey`): dropped by the final
-      * projection; none elsewhere.
-      */
-    def instantRowKeys(context: ConversionContext): Seq[String] =
-      context match {
-        case s: SchemaColumns if !s.reading.instants.isEmpty =>
-          s.reading.instants.values().toArray(new Array[String](0)).toSeq
-        case _ => Nil
-      }
+      read(aggRequest, context, version, instants, covered)
 
     /** The schema a response read in `context` carries (D13). */
     def schemaOf(context: ConversionContext): Option[ResultSchema] =

@@ -17,11 +17,9 @@
 package app.softnetwork.elastic.client
 
 import app.softnetwork.elastic.sql.`type`.{SQLType, SQLTypes}
-import app.softnetwork.elastic.sql.query.{Bucket, MultiSearch, SingleSearch, TemporalLiterals}
+import app.softnetwork.elastic.sql.query.{MultiSearch, SingleSearch, TemporalLiterals}
 import app.softnetwork.elastic.sql.query.MultiSearch.SetOperationType
-import app.softnetwork.elastic.sql.serialization.JacksonConfig
 import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.node.{ArrayNode, ObjectNode}
 
 import java.time.{Instant, LocalDate, LocalDateTime, LocalTime, ZoneOffset, ZonedDateTime}
 import java.time.temporal.ChronoUnit
@@ -67,9 +65,16 @@ private[client] object AggregateReading {
   /** What a reader answers for a value it cannot read: the caller reads it as it always did. */
   case object Unread
 
-  /** Reads a bucket node; `doubleLevel` as `ElasticConversion.extractBucketKey` takes it. */
+  /** Reads a bucket node; `doubleLevel` as `ElasticConversion.extractBucketKey` takes it.
+    *
+    * TF-2a (D3) -- `value` is the SAME reading of a key value alone (a doc value, a script field's
+    * value: one element of a hit's `fields` entry), the bucket arm without `key_as_string`: the
+    * base side of a window join reads its partition key with the reader its window aggregation
+    * reads the bucket with.
+    */
   trait KeyReader {
     def read(bucket: JsonNode, doubleLevel: Boolean): Any
+    def value(key: JsonNode): Any
   }
 
   /** Today's reading everywhere. */
@@ -83,20 +88,42 @@ private[client] object AggregateReading {
   private val DayMillis = 86400000L
 
   /** The readers of `single`'s aggregation response; [[Empty]] where it has no schema (D10: no
-    * declared type) or no aggregation.
+    * declared type) or no aggregation, but for the levels `covered` names.
     *
     * @param instants
-    *   the levels whose key is read as the bucket's INSTANT ([[InstantKey]]): the partition columns
-    *   of a window statement paired by instant ([[PartitionKeys.instantColumns]]), when `single` is
-    *   its window aggregation request; none otherwise.
+    *   the levels whose key is read as the bucket's INSTANT ([[InstantKey]]): the plain date
+    *   partition levels a window join covers (`WindowJoin`, TF-2a D3), when `single` is its window
+    *   aggregation request; none otherwise.
+    * @param covered
+    *   TF-2a (D3) -- the partition levels a window join covers, by bucket name: each one's reader
+    *   wrapped in a [[CoveredKey]], which reads a key it (or no reader) cannot read with
+    *   `ElasticConversion.keyValue` -- the ONE reader both sides of the join read the level with.
     */
   def of(
     single: SingleSearch,
     dates: SetOperationValues.DateReading,
-    instants: Set[String] = Set.empty
+    instants: Set[String] = Set.empty,
+    covered: Set[String] = Set.empty
   ): AggregateReading =
-    if (single.schema.isEmpty || (single.buckets.isEmpty && single.sqlAggregations.isEmpty)) Empty
-    else {
+    if (single.schema.isEmpty || (single.buckets.isEmpty && single.sqlAggregations.isEmpty)) {
+      if (covered.isEmpty) Empty
+      else {
+        // no declared type: a covered level (a typed expression) is read by `keyValue` alone
+        val keys = new java.util.HashMap[String, KeyReader]()
+        single.buckets.foreach { b =>
+          val name = b.name
+          if (covered.contains(name) && !keys.containsKey(name))
+            keys.put(name, new CoveredKey(null, single.doubleKeyLevels.contains(name)))
+        }
+        if (keys.isEmpty) Empty
+        else
+          new AggregateReading(
+            keys,
+            new java.util.HashMap[String, JsonNode => Any](),
+            new java.util.HashMap[String, java.util.HashMap[String, JsonNode => Any]]()
+          )
+      }
+    } else {
       val readers =
         new HitReading.Readers(
           single.fieldAliases,
@@ -111,10 +138,14 @@ private[client] object AggregateReading {
       single.buckets.foreach { b =>
         val name = b.name
         if (name.nonEmpty && !keys.containsKey(name)) {
-          val reader =
+          val typed =
             if (instants.contains(name)) InstantKey
-            // a GROUP BY level's key by its type, a window level's by its partition type (A-28)
+            // a level's key by its type, a GROUP BY level and a window level alike
+            // (`MultiSearch.levelType`; a window level over a list is refused first, TF-2d D5)
             else keyReader(name, MultiSearch.levelType(single, b), dates, readers)
+          val reader =
+            if (covered.contains(name)) new CoveredKey(typed, single.doubleKeyLevels.contains(name))
+            else typed
           if (reader ne null) keys.put(name, reader)
         }
       }
@@ -216,34 +247,38 @@ private[client] object AggregateReading {
     def read(bucket: JsonNode, doubleLevel: Boolean): Any = {
       val text = bucket.get("key_as_string")
       if (text != null && text.isTextual) text.asText()
-      else {
-        val key = bucket.get("key")
-        if (key != null && key.isValueNode && !key.isNull) key.asText() else Unread
-      }
+      else value(bucket.get("key"))
     }
+
+    def value(key: JsonNode): Any =
+      if (key != null && key.isValueNode && !key.isNull) key.asText() else Unread
   }
 
-  /** A window partition level paired by instant ([[PartitionKeys.instantColumns]]): the bucket's
+  /** A plain date partition level a window join covers (`WindowJoin`, TF-2a D3): the bucket's
     * `key`, the epoch milliseconds of the instant Elasticsearch buckets the date by (aggregations
     * are millisecond-resolution), as its decimal text -- the spelling of the base side's
-    * `epoch_millis` doc value ([[PartitionKeys.instantOf]]). Never `key_as_string`: the field's
-    * format at UTC spells one instant otherwise than the stored text does (`2024-01-31 10:30 Z` vs
-    * `... 11:30 CET`).
+    * `epoch_millis` doc value, read by `value`: its text cut at the `.` (a `date_nanos` value's
+    * sub-millisecond fraction left out, as its aggregation buckets it; no parse). Never
+    * `key_as_string`: the field's format at UTC spells one instant otherwise than the stored text
+    * does (`2024-01-31 10:30 Z` vs `... 11:30 CET`).
     */
   private object InstantKey extends KeyReader {
-    def read(bucket: JsonNode, doubleLevel: Boolean): Any = {
-      val key = bucket.get("key")
-      val millis =
-        if (key == null || !key.isNumber) null
-        else wholeOf(key, Long.MinValue, Long.MaxValue, text = false)
-      if (millis eq null) Unread else millis.toString
-    }
+    def read(bucket: JsonNode, doubleLevel: Boolean): Any = value(bucket.get("key"))
+
+    def value(key: JsonNode): Any =
+      if (key == null) Unread
+      else if (key.isNumber) {
+        val millis = wholeOf(key, Long.MinValue, Long.MaxValue, text = false)
+        if (millis eq null) Unread else millis.toString
+      } else if (key.isTextual) PartitionKeys.millisText(key)
+      else Unread
   }
 
   /** A `boolean` level: the key `1` / `0` (`key_as_string` `"true"` / `"false"`). */
   private object BooleanKey extends KeyReader {
-    def read(bucket: JsonNode, doubleLevel: Boolean): Any = {
-      val key = bucket.get("key")
+    def read(bucket: JsonNode, doubleLevel: Boolean): Any = value(bucket.get("key"))
+
+    def value(key: JsonNode): Any = {
       if (key == null) Unread
       else if (key.isBoolean) java.lang.Boolean.valueOf(key.booleanValue())
       else if (key.isNumber) {
@@ -262,8 +297,9 @@ private[client] object AggregateReading {
     * (B3's exact rule); an `Integer` (`int`) or a `Long`.
     */
   private final class WholeKey(min: Long, max: Long, int: Boolean) extends KeyReader {
-    def read(bucket: JsonNode, doubleLevel: Boolean): Any = {
-      val key = bucket.get("key")
+    def read(bucket: JsonNode, doubleLevel: Boolean): Any = value(bucket.get("key"))
+
+    def value(key: JsonNode): Any = {
       val whole = if (key == null) null else wholeOf(key, min, max, text = true)
       if (whole eq null) Unread
       else if (int) java.lang.Integer.valueOf(whole.intValue())
@@ -273,8 +309,9 @@ private[client] object AggregateReading {
 
   /** A `DOUBLE` level: the number; a non-finite key's text (`NonFiniteKeys`) is the Double. */
   private object DoubleKey extends KeyReader {
-    def read(bucket: JsonNode, doubleLevel: Boolean): Any = {
-      val key = bucket.get("key")
+    def read(bucket: JsonNode, doubleLevel: Boolean): Any = value(bucket.get("key"))
+
+    def value(key: JsonNode): Any = {
       if (key == null) Unread
       else if (key.isNumber) java.lang.Double.valueOf(key.doubleValue())
       else if (key.isTextual && ElasticConversion.NonFiniteKeys.contains(key.asText()))
@@ -285,8 +322,9 @@ private[client] object AggregateReading {
 
   /** A `REAL` level: the number at `REAL`'s precision; a non-finite key's text is the Float. */
   private object RealKey extends KeyReader {
-    def read(bucket: JsonNode, doubleLevel: Boolean): Any = {
-      val key = bucket.get("key")
+    def read(bucket: JsonNode, doubleLevel: Boolean): Any = value(bucket.get("key"))
+
+    def value(key: JsonNode): Any = {
       if (key == null) Unread
       else if (key.isNumber) java.lang.Float.valueOf(key.floatValue())
       else if (key.isTextual && ElasticConversion.NonFiniteKeys.contains(key.asText()))
@@ -300,37 +338,48 @@ private[client] object AggregateReading {
     * only on 1970-01-01, any other key as it always was; a text key (a scripted level) by `text`.
     */
   private final class TemporalKey(kind: SQLType, text: JsonNode => Any) extends KeyReader {
-    def read(bucket: JsonNode, doubleLevel: Boolean): Any = {
-      val key = bucket.get("key")
+    def read(bucket: JsonNode, doubleLevel: Boolean): Any = value(bucket.get("key"))
+
+    def value(key: JsonNode): Any = {
       if (key == null || key.isNull) Unread
       else if (key.isNumber) {
         val millis = wholeOf(key, Long.MinValue, Long.MaxValue, text = false)
         if (millis eq null) Unread
         else {
-          val value = exactly(kind, millis.longValue())
-          if (value == null) Unread else value
+          val exact = exactly(kind, millis.longValue())
+          if (exact == null) Unread else exact
         }
       } else if (key.isTextual) text(key)
       else Unread
     }
   }
 
-  /** `instant` as a value of `kind` when it is EXACTLY one (A-23): a `DATE` at a whole UTC day, a
-    * `TIME` on 1970-01-01, a `TIMESTAMP` always (at UTC); `null` otherwise.
+  /** TF-2a (D3) -- the reader of a partition level a window join covers, on BOTH sides: the cache
+    * side reads its bucket with `read`, the base side the level's doc value or script value with
+    * `value`, each through the level's typed reader (`typed`) where it has one and it reads the
+    * key; else -- no reader, or [[Unread]] -- through the `key` arm of
+    * `ElasticConversion.extractBucketKey` (`ElasticConversion.keyValue`), never `key_as_string`,
+    * which the base side does not have. So both sides read one key with ONE function.
     */
-  private[client] def exactly(kind: SQLType, instant: Instant): Any =
-    kind match {
-      case SQLTypes.Date =>
-        if (instant.getNano == 0 && Math.floorMod(instant.getEpochSecond, 86400L) == 0L)
-          LocalDate.ofEpochDay(Math.floorDiv(instant.getEpochSecond, 86400L))
-        else null
-      case SQLTypes.Time =>
-        if (instant.getEpochSecond >= 0L && instant.getEpochSecond < 86400L)
-          LocalTime.ofNanoOfDay(instant.getEpochSecond * 1000000000L + instant.getNano)
-        else null
-      case _ => instant.atZone(ZoneOffset.UTC)
+  private[client] final class CoveredKey(typed: KeyReader, doubleKey: Boolean) extends KeyReader {
+    def read(bucket: JsonNode, doubleLevel: Boolean): Any = {
+      val key = if (typed eq null) Unread else typed.read(bucket, doubleLevel)
+      if (key.asInstanceOf[AnyRef] eq Unread)
+        ElasticConversion.keyValue(bucket.get("key"), doubleLevel)
+      else key
     }
 
+    def value(key: JsonNode): Any = {
+      val read = if (typed eq null) Unread else typed.value(key)
+      if (read.asInstanceOf[AnyRef] eq Unread) ElasticConversion.keyValue(key, doubleKey)
+      else read
+    }
+  }
+
+  /** The epoch milliseconds `millis` as a value of `kind` when they are EXACTLY one (A-23): a
+    * `DATE` at a whole UTC day, a `TIME` on 1970-01-01, a `TIMESTAMP` always (at UTC); `null`
+    * otherwise.
+    */
   private def exactly(kind: SQLType, millis: Long): Any =
     kind match {
       case SQLTypes.Date =>
@@ -453,33 +502,44 @@ private[client] object AggregateReading {
     } else null
 }
 
-/** SCHEMA-2b (B8) -- the partition key of ONE side of a window statement's join: ONE function per
-  * statement and side, the names of today's derivation hoisted, each value through its key function
-  * -- a `TIMESTAMP` / `TIME` value truncated to the millisecond under [[SchemaColumns]] (doc
-  * values, a bucket's `key` and a `date_nanos` aggregation are milliseconds, a `_source` may hold
-  * more), every other value as it is. Each name is read under its row key: the name itself, but on
-  * the base side of a partition column paired by instant ([[PartitionKeys.instantColumns]]), the
-  * key its `epoch_millis` doc value is read under ([[PartitionKeys.instantKey]]).
+/** SCHEMA-2b (B8), TF-2a (D1, D3) -- the partition key of ONE side of ONE partition path of a
+  * window statement's join, built once per statement, path and side ([[WindowJoin]]): the names of
+  * the path's levels, each value read under its row key through its key function.
+  *
+  *   - The cache side reads every level under its name, the key its window aggregation's row holds.
+  *   - The base side reads a level the join COVERS under its hidden key ([[WindowJoin.partKey]]):
+  *     the value its doc value or script field gave through the level's reader, the reader of its
+  *     buckets. A base row with no such value has a NULL component, which pairs with no bucket.
+  *   - It reads an UNCOVERED level under its name, as 0.25.0 read it, a name the row lacks left
+  *     out; a `TIMESTAMP` / `TIME` value truncated to the millisecond under [[SchemaColumns]] (a
+  *     bucket's `key` is milliseconds, a `_source` may hold more).
+  *   - An uncovered level a computed item of the base names (A-7) is [[AggregateReading.Unread]]:
+  *     its base value is the item's, never the level's, so it pairs with no bucket.
   */
 private[client] final class PartitionKeys(
   names: Array[String],
   rowKeys: Array[String],
-  keyOf: Array[Any => Any]
+  keyOf: Array[Any => Any],
+  kinds: Array[Int]
 ) {
 
-  /** The partition key of `row`: `__global__` without PARTITION BY; a name `row` lacks left out. */
+  /** The partition key of `row`: `__global__` without PARTITION BY. */
   def of(row: ListMap[String, Any]): ListMap[String, Any] =
     if (names.isEmpty) PartitionKeys.Global
     else {
       val builder = ListMap.newBuilder[String, Any]
       var i = 0
       while (i < names.length) {
-        row.get(rowKeys(i)) match {
-          case Some(v) =>
-            val keyFunction = keyOf(i)
-            builder += names(i) -> (if (keyFunction eq null) v else keyFunction(v))
-          case None =>
-        }
+        val kind = kinds(i)
+        if (kind == PartitionKeys.Unpairable) builder += names(i) -> AggregateReading.Unread
+        else
+          row.get(rowKeys(i)) match {
+            case Some(v) =>
+              val keyFunction = keyOf(i)
+              builder += names(i) -> (if (keyFunction eq null) v else keyFunction(v))
+            case None =>
+              if (kind == PartitionKeys.Covered) builder += names(i) -> null
+          }
         i += 1
       }
       builder.result()
@@ -491,6 +551,15 @@ private[client] object PartitionKeys {
   /** The one partition of a window statement with no PARTITION BY. */
   val Global: ListMap[String, Any] = ListMap("__global__" -> true)
 
+  /** A level read under its name: a name the row lacks is left out. */
+  private[client] final val AsRead = 0
+
+  /** A covered level on the base side: read under its hidden key, absent = a NULL component. */
+  private[client] final val Covered = 1
+
+  /** An uncovered level a computed item of the base names (A-7): pairs with no bucket. */
+  private[client] final val Unpairable = 2
+
   private val toMillis: Any => Any = {
     case z: ZonedDateTime => z.truncatedTo(ChronoUnit.MILLIS)
     case t: LocalTime     => t.truncatedTo(ChronoUnit.MILLIS)
@@ -498,208 +567,52 @@ private[client] object PartitionKeys {
     case other            => other
   }
 
-  /** The partition keys of `request`'s rows read in `context`: the window aggregation's (cache
-    * side) or the base query's (base side).
+  /** The partition keys of one partition path (`levels`) of a window statement, on the base side
+    * (`base`, its rows read in `context`, `SchemaColumns.ofWindowBase`) or the cache side.
     */
-  def of(request: SingleSearch, context: ConversionContext): PartitionKeys = {
-    val partitions = request.windowFunctions.flatMap(wf => wf.partitionBy.zip(wf.buckets))
-    val names = partitions.map(_._1.aliasOrName).distinct.toArray
-    val instants: java.util.HashMap[String, String] = context match {
-      case s: SchemaColumns => s.reading.instants
-      case _                => null
-    }
-    // the base side of an instant column reads its doc value's key; the cache side, whose reading
-    // holds no instant, reads the name, under which its key reader put the bucket's instant
-    val rowKeys: Array[String] =
-      if ((instants eq null) || instants.isEmpty) names
-      else
-        names.map { name =>
-          val key = instants.get(name)
-          if (key ne null) key else name
-        }
-    val keyOf = new Array[Any => Any](names.length)
-    if (context.isInstanceOf[SchemaColumns]) {
-      var i = 0
-      while (i < names.length) {
-        val name = names(i)
-        if (rowKeys(i) eq name)
-          partitions.find(_._1.aliasOrName == name).foreach { case (_, bucket) =>
-            MultiSearch.partitionType(bucket).sqlType match {
-              case SQLTypes.Timestamp | SQLTypes.Time => keyOf(i) = toMillis
-              case _                                  =>
-            }
+  def of(
+    levels: Seq[WindowJoin.Level],
+    context: ConversionContext,
+    base: Boolean
+  ): PartitionKeys = {
+    val n = levels.size
+    val names = new Array[String](n)
+    val rowKeys = new Array[String](n)
+    val keyOf = new Array[Any => Any](n)
+    val kinds = new Array[Int](n)
+    val schemaColumns = context.isInstanceOf[SchemaColumns]
+    var i = 0
+    levels.foreach { level =>
+      val name = level.name
+      names(i) = name
+      if (base && level.unpairable) {
+        kinds(i) = Unpairable
+        rowKeys(i) = name
+      } else if (base && level.covered) {
+        kinds(i) = Covered
+        rowKeys(i) = WindowJoin.partKey(name)
+      } else {
+        kinds(i) = AsRead
+        rowKeys(i) = name
+        if (!level.covered && schemaColumns)
+          MultiSearch.partitionType(level.bucket).sqlType match {
+            case SQLTypes.Timestamp | SQLTypes.Time => keyOf(i) = toMillis
+            case _                                  =>
           }
-        i += 1
       }
+      i += 1
     }
-    new PartitionKeys(names, rowKeys, keyOf)
+    new PartitionKeys(names, rowKeys, keyOf, kinds)
   }
 
-  // ---------------------------------------------------------------------------------------------
-  // Partition columns paired by instant
-  // ---------------------------------------------------------------------------------------------
-
-  /** The PARTITION BY columns of the window statement `request` paired by INSTANT: each plain
-    * column whose key is a date read AS STORED (`DateRoute.AsStored`: core does not read every
-    * value of its format as the Elasticsearch major does). Its base row holds the stored text and
-    * its bucket's `key_as_string` is the field's format applied to the bucket's instant at UTC: two
-    * spellings of one instant (`2024-01-31 11:30 CET` stored, `2024-01-31 10:30 Z` from
-    * Elasticsearch 8.18.3), which never paired. Both sides pair instead by the instant
-    * Elasticsearch supplies -- the bucket's millisecond `key` (cache side,
-    * `AggregateReading.of(instants)`) and the column's `epoch_millis` doc value (base side,
-    * [[withInstantDocValues]], `HitReading.of(instants)`) --, as Elasticsearch partitions a date;
-    * core never parses the text. The displayed value stays the stored text.
-    *
-    * A column the base statement COMPUTES under the same name (`CONCAT(pz, '') AS pz`) is not
-    * paired by instant: its reader reads the hit's `fields` entry of that name, so a doc value
-    * asked there would be read as the item's value. Such an item keeps the window's partition
-    * bucket, so no script field is sent for it either (Elasticsearch 8.18.3): both sides read it as
-    * 0.24.0 did, and the column and its window values read NULL, as on 0.24.0.
-    *
-    * ONE function for both sides, its set taken as it is by each (`SchemaColumns.ofWindowBase`: the
-    * base reading and the base request's `docvalue_fields`; `SchemaColumns.ofWindowAggregation`:
-    * the bucket keys), decided per statement from the declared types, the mapping formats, the
-    * major (`dates`), the base statement's projection and the plan (`document`).
-    *
-    * The rows a write stores (`document`, `HitReading.document`) pair EVERY plain DATE / TIMESTAMP
-    * / TIME partition column by instant, not only one read as stored: the row keeps the stored
-    * text, which a typed reader would rewrite (`2025-01-06` as `2025-01-06T00:00:00Z`, which a
-    * `yyyy-MM-dd` target refuses), so both sides pair by the instant Elasticsearch supplies.
+  /** The instant of an `epoch_millis` doc value: its text cut at the `.` -- the epoch milliseconds'
+    * decimal text, the spelling of a date bucket's `key` ([[AggregateReading]]'s instant reader); a
+    * `date_nanos` value's sub-millisecond fraction left out, as its aggregation buckets it. No
+    * parse: Elasticsearch formats the number.
     */
-  def instantColumns(
-    request: SingleSearch,
-    dates: SetOperationValues.DateReading,
-    document: Boolean
-  ): Set[String] =
-    if (request.schema.isEmpty) Set.empty
-    else {
-      val candidates = request.windowFunctions
-        .flatMap(wf => wf.partitionBy.zip(wf.buckets))
-        .collect {
-          case (id, bucket)
-              if id.aliasOrName == bucket.identifier.name && byInstant(bucket, dates, document) =>
-            id.aliasOrName
-        }
-        .toSet
-      if (candidates.isEmpty) candidates
-      else {
-        // the output names the base statement computes: `SingleSearch.withoutWindows`'s SELECT --
-        // this statement's (updated) items but its windows, `__cN` numbered without them -- the
-        // projection its reading reads computed columns from (`HitReading.isComputed`)
-        val computed = request.select
-          .copy(fields = request.select.fields.filterNot(_.identifier.hasWindow))
-          .fieldsWithComputedAliases
-          .filter(HitReading.isComputed)
-          .map(_.outputName)
-          .toSet
-        candidates.filterNot(computed.contains)
-      }
-    }
-
-  /** A plain date column whose key is read as stored, or any plain date column of the rows a write
-    * stores (see [[instantColumns]]).
-    */
-  private def byInstant(
-    bucket: Bucket,
-    dates: SetOperationValues.DateReading,
-    document: Boolean
-  ): Boolean = {
-    val id = bucket.identifier
-    val name = id.name
-    val plain =
-      !id.nested && id.functions.isEmpty && name.nonEmpty && name.indexOf('.') < 0 &&
-      bucket.name == name
-    plain && {
-      val t = MultiSearch.partitionType(bucket)
-      t.sqlType match {
-        case SQLTypes.Date | SQLTypes.Timestamp | SQLTypes.Time =>
-          document || DateRoute.of(t.sqlType, t.format, dates).isInstanceOf[DateRoute.AsStored]
-        case _ => false
-      }
-    }
-  }
-
-  /** The base row key the doc value of the instant column `name` is read under: led by a NUL, so no
-    * column's name, and dropped by the final projection.
-    */
-  private[client] def instantKey(name: String): String = "\u0000instant:" + name
-
-  /** The instant of a base row's `epoch_millis` doc value (a one-element array of its text): the
-    * epoch milliseconds' decimal text, the spelling of [[AggregateReading]] 's instant key -- any
-    * sub-millisecond fraction (a `date_nanos` value) left out, as its aggregation buckets it. No
-    * parse: Elasticsearch formats the number. A document holding several values keeps them all and
-    * pairs with no bucket (NULL, as on main).
-    */
-  private[client] def instantOf(node: JsonNode): Any =
-    if (node.isArray) {
-      if (node.size() == 1) millisText(node.get(0))
-      else {
-        val values = List.newBuilder[String]
-        val it = node.elements()
-        while (it.hasNext) values += millisText(it.next())
-        values.result()
-      }
-    } else millisText(node)
-
-  private def millisText(node: JsonNode): String = {
+  private[client] def millisText(node: JsonNode): String = {
     val text = node.asText()
     val dot = text.indexOf('.')
     if (dot < 0) text else text.substring(0, dot)
   }
-
-  /** `query` (a search body) also asking each column of `fields` as its `epoch_millis` doc value
-    * (`docvalue_fields`, accepted with a `format` from Elasticsearch 6.4 on, through 9): the base
-    * query of a window statement whose `fields` pair by instant. Built once per statement; `query`
-    * itself when `fields` is empty.
-    */
-  private[client] def withInstantDocValues(query: String, fields: Seq[String]): String =
-    baseRequest(query, fields, Nil)
-
-  /** The `_source` paths the base request of a COMPUTED-ONLY window statement asks (D4): the
-    * distinct, non-empty name of every PARTITION BY column -- with or without a function, a dotted
-    * path kept --, whether a schema is attached or not. Such a base fetches no `_source`
-    * (`SingleSearch.sourceless`), yet its rows read their partition keys from it (B10): asked here,
-    * the `_source` subtree each key reads is the one the whole document gave, so every key answers
-    * as it did, with a narrower payload. Its caller asks it only for a sourceless base: a base with
-    * a plain column keeps its own includes.
-    */
-  private[client] def sourceColumns(request: SingleSearch): Seq[String] =
-    request.windowFunctions
-      .flatMap(_.partitionBy)
-      .map(_.name)
-      .filter(_.nonEmpty)
-      .distinct
-
-  /** `query` (a window statement's base search body) asking each column of `instants` as its
-    * `epoch_millis` doc value ([[withInstantDocValues]]) and, when `includes` is not empty, the
-    * `_source` of those paths only (`{"includes": …}`, in place of the `false` a sourceless base is
-    * sent with, [[sourceColumns]]): ONE parse for both. `query` itself when both are empty. Built
-    * once per statement.
-    */
-  private[client] def baseRequest(
-    query: String,
-    instants: Seq[String],
-    includes: Seq[String]
-  ): String =
-    if (instants.isEmpty && includes.isEmpty) query
-    else
-      JacksonConfig.objectMapper.readTree(query) match {
-        case root: ObjectNode =>
-          if (instants.nonEmpty) {
-            val docValues = root.get("docvalue_fields") match {
-              case existing: ArrayNode => existing
-              case _                   => root.putArray("docvalue_fields")
-            }
-            instants.foreach { field =>
-              docValues.addObject().put("field", field).put("format", "epoch_millis")
-              ()
-            }
-          }
-          if (includes.nonEmpty) {
-            val paths = root.putObject("_source").putArray("includes")
-            includes.foreach(path => paths.add(path))
-          }
-          JacksonConfig.objectMapper.writeValueAsString(root)
-        case _ => query
-      }
 }

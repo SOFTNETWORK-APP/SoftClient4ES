@@ -1163,7 +1163,7 @@ package object query {
     /** SCHEMA-7 (D5) -- the columns this ROW statement reads from their DOC VALUE rather than from
       * `_source`: the selected (or `*`'s) top-level columns mapped `constant_keyword`, whose value
       * is in the mapping and never in a document -- minus any name a computed item outputs, which
-      * the hit's `fields` already answers under it (the `instantColumns` precedent).
+      * the hit's `fields` already answers under it.
       *
       * 🔴 ONE predicate (#292): both bridges ask these as `docvalue_fields` beside the source
       * filter, and `HitReading.of` reads them from the hit's `fields`, never from `_source`. Empty
@@ -1266,10 +1266,23 @@ package object query {
       * A `def`, never a `lazy val`: rendering a statement is not idempotent (a second render of the
       * same object drops `SAFE_CAST`'s `try` -- MEASURED), so every caller builds its own copy, as
       * `createBaseQuery` always did.
+      *
+      * Each kept item leaves the bucket its first resolution attached (`GenericIdentifier.bucket`,
+      * `bucketFor`): a window row statement has no GROUP BY, so every such bucket is a window
+      * partition's, which the base statement does not have. An item computing a partition column
+      * (`CONCAT(pz, '') AS pz` beside `OVER (PARTITION BY pz)`) is then a script field of the base,
+      * as it is without the window. Only an item that carries a bucket is copied.
       */
     def withoutWindows: SingleSearch =
       this
-        .copy(select = select.copy(fields = select.fields.filterNot(_.identifier.hasWindow)))
+        .copy(select = select.copy(fields = select.fields.filterNot(_.identifier.hasWindow).map {
+          field =>
+            field.identifier match {
+              case g: GenericIdentifier if g.bucket.isDefined =>
+                field.copy(identifier = g.copy(bucket = None).withNullable(g.nullable))
+              case _ => field
+            }
+        }))
         .update()
 
     /** Response shape: true when the query returns DOCUMENT ROWS (plain, script-field or

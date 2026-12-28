@@ -117,11 +117,11 @@ class ScrollSlicingSpec
       * window computation now fails the stream instead of falling back to the rows alone.
       */
     override private[client] def executeWindowAggregations(
-      request: SingleSearch,
+      join: WindowJoin,
       aggRequest: SingleSearch,
       elasticQuery: ElasticQuery
-    )(implicit context: ConversionContext): ElasticResult[WindowCache] =
-      ElasticSuccess(WindowCache(ListMap.empty))
+    ): ElasticResult[WindowJoin.Caches] =
+      ElasticSuccess(join.emptyCaches)
 
     override private[client] def pitSearchAfter(
       elasticQuery: ElasticQuery,

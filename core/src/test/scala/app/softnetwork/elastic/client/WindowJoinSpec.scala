@@ -1,0 +1,525 @@
+/*
+ * Copyright 2025 SOFTNETWORK
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package app.softnetwork.elastic.client
+
+import app.softnetwork.elastic.client.result.{ElasticFailure, ElasticSuccess}
+import app.softnetwork.elastic.client.spi.ClientLogCapture
+import app.softnetwork.elastic.schema.Index
+import app.softnetwork.elastic.sql.parser.Parser
+import app.softnetwork.elastic.sql.query.SingleSearch
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.{
+  BooleanNode,
+  DoubleNode,
+  IntNode,
+  JsonNodeFactory,
+  LongNode,
+  NullNode,
+  TextNode
+}
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+import org.slf4j.{Logger, LoggerFactory}
+
+import scala.collection.immutable.ListMap
+import scala.jdk.CollectionConverters._
+
+/** TF-2a -- the join plan of a window-enriched statement (`WindowJoin`): what each partition level
+  * is read from (D2), the reader both sides share (D3), the hit `fields` entries the base asks and
+  * the row keys they feed (D4, D5), the cache of each partition path (D6) and the enrichment of a
+  * base row, a miss included (D7). Network-free (canned responses).
+  */
+class WindowJoinSpec extends AnyFlatSpec with Matchers {
+
+  private val version = "8.18.3"
+
+  private val json = new ObjectMapper()
+
+  private val schema =
+    Index(
+      "wj",
+      """{"wj": {"aliases": {}, "mappings": {"_meta": {"columns": {
+        |   "tags": {"data_type": "ARRAY<KEYWORD>"}}},
+        | "properties": {"id": {"type": "keyword"}, "n": {"type": "integer"},
+        |   "pz": {"type": "keyword"}, "pk": {"type": "keyword"}, "g": {"type": "keyword"},
+        |   "d": {"type": "date"}, "l": {"type": "long"}, "x": {"type": "double"},
+        |   "r": {"type": "float"}, "b": {"type": "boolean"}, "tags": {"type": "keyword"},
+        |   "kids": {"type": "nested", "properties": {"name": {"type": "keyword"}}}}},
+        | "settings": {"index": {"number_of_shards": "1"}}}}""".stripMargin
+    ).schema
+
+  private def statement(sql: String, typed: Boolean = true): SingleSearch = Parser(sql) match {
+    case Right(s: SingleSearch) => if (typed) s.update(Some(schema)) else s
+    case other                  => fail(s"[$sql] expected a SingleSearch, got $other")
+  }
+
+  /** The window aggregation request, as `SearchApi.buildWindowAggregationRequest` derives it. */
+  private def aggregationRequest(request: SingleSearch): SingleSearch =
+    request
+      .copy(
+        select = request.select.copy(fields = request.windowFields.map(_.update(request))),
+        groupBy = None,
+        orderBy = None,
+        limit = None
+      )
+      .update()
+
+  private def plan(
+    request: SingleSearch,
+    context: ConversionContext = NativeContext,
+    aggBody: String = "{}"
+  ): WindowJoin =
+    WindowJoin.of(request, aggregationRequest(request), aggBody, context, Some(version))
+
+  private def clientAggregations(single: SingleSearch): ListMap[String, ClientAggregation] =
+    ListMap(single.sqlAggregations.toSeq.map { case (k, v) =>
+      k -> sqlAggregationToClientAggregation(v)
+    }: _*)
+
+  private def outputs(single: SingleSearch): Seq[String] =
+    single.select.fieldsWithComputedAliases.map(_.outputName)
+
+  /** The caches `join` builds from the window aggregation response `response`. */
+  private def caches(
+    request: SingleSearch,
+    join: WindowJoin,
+    response: String,
+    rankings: (ListMap[String, Any], Seq[(String, _)]) => Map[String, Map[String, Long]] = (_, _) =>
+      Map.empty
+  ): WindowJoin.Caches = {
+    val aggRequest = aggregationRequest(request)
+    val aggregations = clientAggregations(aggRequest)
+    val (roots, global) =
+      ElasticConversion.parseAggregationRoots(
+        json.readTree(response),
+        aggRequest.fieldAliases,
+        aggregations
+      )(join.aggregationContext)
+    join.caches(roots, global, aggregations, (row, windows) => rankings(row, windows))
+  }
+
+  /** The base rows of the hits `hits` (each `{"_id": …, "_source": …, "fields": …}`). */
+  private def baseRows(
+    request: SingleSearch,
+    join: WindowJoin,
+    context: ConversionContext,
+    hits: String*
+  ): Seq[ListMap[String, Any]] = {
+    val base = request.withoutWindows
+    ElasticConversion
+      .parseResponse(
+        s"""{"hits": {"total": ${hits.size}, "hits": [${hits.mkString(",")}]}}""",
+        base.fieldAliases,
+        ListMap.empty,
+        outputs(base),
+        retainDocumentId = true
+      )(SchemaColumns.ofWindowBase(join, base, context, Some(version)))
+      .get
+  }
+
+  private val logger: Logger = LoggerFactory.getLogger(classOf[WindowJoinSpec])
+
+  private val client = new NopeClientApi {
+    override protected def logger: Logger = LoggerFactory.getLogger(classOf[WindowJoinSpec])
+  }
+
+  private val b1 = "SELECT id, n, SUM(n) OVER (PARTITION BY pz) AS s FROM wj"
+
+  private val b3 =
+    "SELECT id, n, pz, SUM(n) OVER (PARTITION BY pz) AS s, SUM(n) OVER (PARTITION BY pk) AS s2 " +
+    "FROM wj"
+
+  behavior of "the join plan's sources (D2)"
+
+  it should "leave uncovered a date_histogram, a nested level, a run without schema, a non-native context" in {
+    val trunc = plan(
+      statement("SELECT id, COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS c FROM wj")
+    )
+    trunc.levels.map(l => l.name -> l.source) shouldBe Seq("d" -> WindowJoin.Uncovered)
+    // ONE list for every reader of an uncovered level's `_source` path (#292)
+    trunc.uncovered.map(_.name) shouldBe Seq("d")
+    trunc.sourceColumns shouldBe Seq("d")
+    trunc.hitKeys.wire.isEmpty shouldBe true
+    // an ARRAY level is never planned: `validateResolved` refuses it first (TF-2d D5)
+    // a nested level: a PARTITION BY column of an UNNEST element (`identifier.nested`), which the
+    // bridges aggregate under a `nested` aggregation
+    val nested = statement(
+      "SELECT t.id, COUNT(*) OVER (PARTITION BY k.name) AS c FROM wj AS t JOIN UNNEST(t.kids) AS k"
+    )
+    nested.windowFunctions.flatMap(_.buckets).map(_.identifier.nested) shouldBe Seq(true)
+    plan(nested).levels.map(_.covered) shouldBe Seq(false)
+    // A-5: no schema, every level typed ANY; the body asked as is
+    val schemaless = plan(statement(b1, typed = false))
+    schemaless.levels.map(_.covered) shouldBe Seq(false)
+    schemaless.baseRequest(
+      """{"query":{"match_all":{}}}"""
+    ) shouldBe """{"query":{"match_all":{}}}"""
+    // A-6: outside NativeContext / DocumentContext, none
+    plan(statement(b1), EntityContext).levels.map(_.covered) shouldBe Seq(false)
+    // covered in the document plan
+    plan(statement(b1), DocumentContext()).levels.map(_.source) shouldBe
+    Seq(WindowJoin.DocValue("pz", date = false))
+  }
+
+  it should "read two partition keys under one name as 0.25.0 read them, and refuse two scripts of one name (R7)" in {
+    // two unaliased functions: both named "" (Elasticsearch refuses the name, as on main)
+    plan(
+      statement(
+        "SELECT id, COUNT(*) OVER (PARTITION BY UPPER(pk)) AS c, " +
+        "COUNT(*) OVER (PARTITION BY LOWER(g)) AS c2 FROM wj"
+      )
+    ).levels.map(_.covered) shouldBe Seq(false)
+    // R7: a scripted level whose name two different scripts hold in the translated body
+    val request =
+      statement("SELECT id, UPPER(pk) AS up, COUNT(*) OVER (PARTITION BY UPPER(pk)) AS c FROM wj")
+    val body =
+      """{"aggs": {"up": {"terms": {"script": {"source": "a"}}},
+        | "w": {"filter": {"match_all": {}}, "aggs": {"up": {"terms": {"script": {"source": "b"}}}}}}}""".stripMargin
+    the[IllegalStateException] thrownBy plan(request, aggBody = body) should have message
+    "Two window partitions named 'up' hold different scripts"
+    // ... which the statement answers as its failure, never a silent pairing
+    client.windowJoin(request, aggregationRequest(request), ElasticQuery(body, Seq("wj")))(
+      NativeContext
+    ) match {
+      case ElasticFailure(error) =>
+        error.message shouldBe "Two window partitions named 'up' hold different scripts"
+        error.operation shouldBe Some("search")
+      case other => fail(s"expected a failure, got $other")
+    }
+    // one script under one name, at two depths: one source
+    val same =
+      """{"aggs": {"up": {"terms": {"script": {"source": "a"}}},
+        | "w": {"filter": {"match_all": {}}, "aggs": {"up": {"terms": {"script": {"source": "a"}}}}}}}""".stripMargin
+    plan(request, aggBody = same).levels.map(_.source) shouldBe
+    Seq(WindowJoin.Script(json.readTree("""{"source": "a"}""")))
+    client.windowJoin(request, aggregationRequest(request), ElasticQuery(same, Seq("wj")))(
+      NativeContext
+    ) shouldBe a[ElasticSuccess[_]]
+  }
+
+  it should "pair an uncovered level a computed item names with no bucket (A-7)" in {
+    // a date_histogram level (an ARRAY level is refused before planning, TF-2d D5)
+    val sql =
+      "SELECT id, UPPER(id) AS d, COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS c FROM wj"
+    val request = statement(sql)
+    // the documented example: a statement every route accepts, never refused before the plan
+    request.validateResolved() shouldBe Right(())
+    val join = plan(request)
+    join.levels.map(_.unpairable) shouldBe Seq(true)
+    val ctx = SchemaColumns.ofWindowBase(join, request.withoutWindows, NativeContext, Some(version))
+    PartitionKeys.of(join.paths.head.levels, ctx, base = true).of(ListMap("d" -> "X")) shouldBe
+    ListMap("d" -> AggregateReading.Unread)
+    // not without a schema: the computed value is the key, as on main
+    plan(statement(sql, typed = false)).levels.map(_.unpairable) shouldBe Seq(false)
+    // nor a covered level: its key is its doc value
+    plan(
+      statement("SELECT id, UPPER(id) AS pz, SUM(n) OVER (PARTITION BY pz) AS s FROM wj")
+    ).levels.map(l => l.covered -> l.unpairable) shouldBe Seq(true -> false)
+  }
+
+  it should "fail on a list level an unvalidated statement brings, which validateResolved refuses (TF-2d D5)" in {
+    val sql = "SELECT id, tags, COUNT(*) OVER (PARTITION BY tags) AS c FROM wj"
+    val refusal =
+      "PARTITION BY tags is not supported: the column is declared ARRAY<KEYWORD>, and " +
+      "Elasticsearch partitions a document by each of its values where SQL partitions it by the " +
+      "whole list. Partition by a scalar column, or group the elements with GROUP BY tags."
+    val request = statement(sql)
+    request.validateResolved() shouldBe Left(refusal)
+    // planned anyway, the level would be typed KEYWORD and covered: an internal error instead
+    val internal =
+      "Internal error: the window level PARTITION BY tags reached the join plan; the statement " +
+      s"should have been refused before planning. $refusal"
+    the[IllegalStateException] thrownBy plan(request) should have message internal
+    // ... which the statement answers as its failure, never rows
+    client.windowJoin(request, aggregationRequest(request), ElasticQuery("{}", Seq("wj")))(
+      NativeContext
+    ) match {
+      case ElasticFailure(error) => error.message shouldBe internal
+      case other                 => fail(s"expected a failure, got $other")
+    }
+    // no schema, no declared list: accepted and planned alike, the level uncovered (A-5)
+    val schemaless = statement(sql, typed = false)
+    schemaless.validateResolved() shouldBe Right(())
+    plan(schemaless).levels.map(_.covered) shouldBe Seq(false)
+  }
+
+  behavior of "the hit entries of the base request (D4, D5)"
+
+  it should "map each asked entry to its levels' hidden keys, and a renamed item back to its name" in {
+    val join = plan(statement(b3))
+    val wire = join.hitKeys.wire
+    wire.keySet().asScala.toSet shouldBe Set("pz", "pk")
+    wire.get("pz").map(_.rowKey).toSeq shouldBe Seq(WindowJoin.partKey("pz"))
+    join.hitKeys.docValues.asScala.toSet shouldBe Set("pz", "pk")
+    join.hiddenKeys shouldBe Seq(WindowJoin.partKey("pz"), WindowJoin.partKey("pk"))
+    // E1: an item named as a requested doc value travels renamed and is read back under its name
+    val e1 =
+      statement("SELECT id, n, CONCAT(pz, '') AS pz, SUM(n) OVER (PARTITION BY pz) AS s FROM wj")
+    val e1Join = plan(e1)
+    SchemaColumns.ofWindowBase(e1Join, e1.withoutWindows, NativeContext, Some(version)) match {
+      case s: SchemaColumns =>
+        s.reading.renamed.get(WindowJoin.outKey("pz")) shouldBe "pz"
+        s.reading.windowKeys.get("pz").column shouldBe false
+      case other => fail(s"expected SchemaColumns, got $other")
+    }
+    val row = baseRows(
+      e1,
+      e1Join,
+      NativeContext,
+      s"""{"_id": "1", "_source": {"id": "w1", "n": 1},
+         | "fields": {"pz": ["a"], ${json.writeValueAsString(
+        WindowJoin.outKey("pz")
+      )}: ["a"]}}""".stripMargin
+    ).head
+    row("pz") shouldBe "a"
+    row(WindowJoin.partKey("pz")) shouldBe "a"
+    row.keySet should not contain WindowJoin.outKey("pz")
+  }
+
+  it should "feed one entry to every level it holds (fan-out)" in {
+    val request = statement(b1)
+    val base = request.withoutWindows
+    val reader = plan(request).levels.head.reader
+    val wire = new java.util.HashMap[String, Array[WindowJoin.Target]]()
+    wire.put(
+      "pz",
+      Array(
+        new WindowJoin.Target(WindowJoin.partKey("a"), reader),
+        new WindowJoin.Target(WindowJoin.partKey("b"), reader)
+      )
+    )
+    val dates = SetOperationValues.DateReading(Some(version))
+    val reading = HitReading.of(
+      base,
+      dates,
+      HitReading.multiValuedFor(base, dates.elasticVersion),
+      Set.empty,
+      Nil,
+      new WindowJoin.HitKeys(wire, java.util.Collections.singleton("pz"))
+    )
+    val row = ElasticConversion
+      .parseResponse(
+        """{"hits": {"total": 1, "hits": [{"_id": "1", "_source": {"id": "w1", "n": 1},
+          | "fields": {"pz": ["k"]}}]}}""".stripMargin,
+        base.fieldAliases,
+        ListMap.empty,
+        outputs(base),
+        retainDocumentId = true
+      )(SchemaColumns(reading, base.doubleKeyLevels)(ElementConversions.of(base, dates)))
+      .get
+      .head
+    row(WindowJoin.partKey("a")) shouldBe "k"
+    row(WindowJoin.partKey("b")) shouldBe "k"
+    // a doc value is no column: the generic arm does not put it over `_source`
+    row.keySet should not contain "pz"
+  }
+
+  it should "read one value as the key, none as NULL, several as no key" in {
+    val reader = plan(statement(b1)).levels.head.reader
+    val nodes = JsonNodeFactory.instance
+    WindowJoin.keyOf(null, reader) shouldBe (null: Any)
+    WindowJoin.keyOf(NullNode.getInstance, reader) shouldBe (null: Any)
+    WindowJoin.keyOf(nodes.arrayNode(), reader) shouldBe (null: Any)
+    WindowJoin.keyOf(nodes.arrayNode().addNull(), reader) shouldBe (null: Any)
+    WindowJoin.keyOf(nodes.arrayNode().add("a"), reader) shouldBe "a"
+    WindowJoin.keyOf(nodes.arrayNode().add("a").add("b"), reader) shouldBe AggregateReading.Unread
+    WindowJoin.keyOf(TextNode.valueOf("a"), reader) shouldBe "a"
+  }
+
+  behavior of "the reader both sides share (D3)"
+
+  private def readerOf(p: String): AggregateReading.KeyReader =
+    plan(statement(s"SELECT id, SUM(n) OVER (PARTITION BY $p) AS s FROM wj")).levels.head.reader
+
+  private def bucket(key: String, keyAsString: Option[String] = None) =
+    json.readTree(
+      s"""{"key": $key${keyAsString.fold("")(k =>
+        s""", "key_as_string": "$k""""
+      )}, "doc_count": 1}"""
+    )
+
+  it should "read a bucket key and its doc value as one value, per type" in {
+    // keyword: the text
+    readerOf("pk").value(TextNode.valueOf("a")) shouldBe "a"
+    readerOf("pk").read(bucket("\"a\""), doubleLevel = false) shouldBe "a"
+    // date: the epoch milliseconds' text, a date_nanos fraction left out; never `key_as_string`
+    readerOf("d").value(TextNode.valueOf("1706697000123.456")) shouldBe "1706697000123"
+    readerOf("d").read(bucket("1706697000123", Some("2024-01-31T10:30:00.123Z")), false) shouldBe
+    "1706697000123"
+    // boolean: `1` / `0` and the doc value's `true` / `false`
+    readerOf("b").value(BooleanNode.TRUE) shouldBe java.lang.Boolean.TRUE
+    readerOf("b").read(bucket("1", Some("true")), false) shouldBe java.lang.Boolean.TRUE
+    // whole numbers: an Integer, a Long
+    readerOf("n").value(IntNode.valueOf(7)) shouldBe Integer.valueOf(7)
+    readerOf("n").read(bucket("7"), false) shouldBe Integer.valueOf(7)
+    readerOf("l").value(LongNode.valueOf(10000000000L)) shouldBe java.lang.Long.valueOf(
+      10000000000L
+    )
+    readerOf("l").read(bucket("10000000000"), false) shouldBe java.lang.Long.valueOf(10000000000L)
+    // DOUBLE, REAL
+    readerOf("x").value(DoubleNode.valueOf(1.5)) shouldBe java.lang.Double.valueOf(1.5)
+    readerOf("x").read(bucket("1.5"), false) shouldBe java.lang.Double.valueOf(1.5)
+    readerOf("r").value(DoubleNode.valueOf(0.1)) shouldBe java.lang.Float.valueOf(0.1f)
+    readerOf("r").read(bucket("0.1"), false) shouldBe java.lang.Float.valueOf(0.1f)
+    // a value the typed reader cannot read: the key arm of `extractBucketKey`, on both sides
+    readerOf("n").value(TextNode.valueOf("abc")) shouldBe "abc"
+    readerOf("n").read(bucket("\"abc\""), false) shouldBe "abc"
+  }
+
+  behavior of "the caches and the enrichment (D6, D7)"
+
+  it should "hold one cache per partition path, the Global one included, and join each row on its path" in {
+    val i5 = statement(
+      "SELECT id, n, pz, SUM(n) OVER (PARTITION BY pz) AS s, SUM(n) OVER (PARTITION BY pk) AS s2, " +
+      "COUNT(*) OVER () AS c FROM wj"
+    )
+    val join = plan(i5)
+    join.paths.map(_.levels.map(_.name)).toSeq shouldBe Seq(Seq("pz"), Seq("pk"), Nil)
+    join.paths.map(_.outputs).toSeq shouldBe Seq(Seq("s"), Seq("s2"), Seq("c"))
+    val built = caches(
+      i5,
+      join,
+      """{"hits": {"total": {"value": 3, "relation": "eq"}, "hits": []}, "aggregations": {
+        | "pz": {"buckets": [{"key": "a", "doc_count": 2, "s": {"value": 3.0}},
+        |   {"key": "b", "doc_count": 1, "s": {"value": 4.0}}]},
+        | "pk": {"buckets": [{"key": "x", "doc_count": 3, "s2": {"value": 7.0}}]},
+        | "c": {"value": 3}}}""".stripMargin
+    )
+    // Σ: 2 + 1 + the Global partition
+    built.size shouldBe 4
+    val enrich = join.enricher(
+      built,
+      SchemaColumns.ofWindowBase(join, i5.withoutWindows, NativeContext, Some(version)),
+      logger
+    )
+    val row = enrich(
+      ListMap(
+        "id"                     -> "w1",
+        "_id"                    -> "1",
+        WindowJoin.partKey("pz") -> "b",
+        WindowJoin.partKey("pk") -> "x"
+      )
+    )
+    row.keySet should contain allOf ("s", "s2", "c")
+    row("s") should not be (null: Any)
+    row("s2") should not be (null: Any)
+    row("c") should not be (null: Any)
+  }
+
+  it should "leave a missing partition's outputs absent, its rankings NULL, and warn ONCE per statement" in {
+    val request = statement(
+      "SELECT id, n, SUM(n) OVER (PARTITION BY pz) AS s, " +
+      "ROW_NUMBER() OVER (PARTITION BY pz ORDER BY id) AS rn, " +
+      "SUM(n) OVER (PARTITION BY pk) AS s2 FROM wj"
+    )
+    val join = plan(request)
+    val built = caches(
+      request,
+      join,
+      """{"hits": {"total": {"value": 3, "relation": "eq"}, "hits": []}, "aggregations": {
+        | "pz": {"buckets": [{"key": "a", "doc_count": 2, "s": {"value": 3.0}}]},
+        | "pk": {"buckets": [{"key": "x", "doc_count": 3, "s2": {"value": 7.0}}]}}}""".stripMargin,
+      (_, windows) => windows.map { case (name, _) => name -> Map("1" -> 1L, "2" -> 2L) }.toMap
+    )
+    val ctx = SchemaColumns.ofWindowBase(join, request.withoutWindows, NativeContext, Some(version))
+    val captureLogger = LoggerFactory.getLogger(s"${ClientLogCapture.LoggerName}.WindowJoinSpec")
+    val (rows, events) = ClientLogCapture.capture {
+      val enrich = join.enricher(built, ctx, captureLogger)
+      Seq(
+        enrich(
+          ListMap("_id" -> "1", WindowJoin.partKey("pz") -> "a", WindowJoin.partKey("pk") -> "x")
+        ),
+        // a miss: a base key of an output's name is removed, the operand untouched
+        enrich(
+          ListMap(
+            "_id"                    -> "2",
+            "n"                      -> 5,
+            "s"                      -> "stale",
+            WindowJoin.partKey("pz") -> "zz",
+            WindowJoin.partKey("pk") -> "x"
+          )
+        ),
+        enrich(ListMap("_id" -> "3", WindowJoin.partKey("pz") -> null))
+      )
+    }
+    rows.head("rn") shouldBe 1L
+    rows.head.keySet should contain allOf ("s", "s2")
+    rows(1).keySet should not contain "s"
+    rows(1)("rn") shouldBe (null: Any)
+    rows(1)("n") shouldBe 5
+    rows(1).keySet should contain("s2")
+    rows(2).keySet should not contain "s"
+    val warnings = events.filter(e =>
+      e.level == "WARN" && e.message.startsWith("⚠️ No window values found for partition:")
+    )
+    warnings.size shouldBe 1
+    // a new statement warns again
+    val (_, again) = ClientLogCapture.capture {
+      plan(request).enricher(built, ctx, captureLogger)(ListMap("_id" -> "9"))
+    }
+    again.count(_.level == "WARN") shouldBe 1
+  }
+
+  it should "pair under EntityContext as 0.25.0 did (A-6)" in {
+    val request = statement(b1)
+    val join = plan(request, EntityContext)
+    val built = caches(
+      request,
+      join,
+      """{"hits": {"total": 1, "hits": []}, "aggregations": {
+        | "pz": {"buckets": [{"key": "a", "doc_count": 1, "s": {"value": 1.0}}]}}}""".stripMargin
+    )
+    val enrich = join.enricher(built, EntityContext, logger)
+    enrich(ListMap("_id" -> "1", "pz" -> "a")).keySet should contain("s")
+    enrich(ListMap("_id" -> "2", "pz" -> "b")).keySet should not contain "s"
+  }
+
+  behavior of "the window aggregation response, read per root (D6)"
+
+  it should "read each root tree on its own, and the root-level values once" in {
+    val request = statement(
+      "SELECT id, SUM(n) OVER (PARTITION BY pz) AS s, SUM(n) OVER (PARTITION BY pk) AS s2, " +
+      "COUNT(*) OVER () AS c FROM wj"
+    )
+    val aggRequest = aggregationRequest(request)
+    val join = plan(request)
+    val (roots, global) = ElasticConversion.parseAggregationRoots(
+      json.readTree(
+        """{"hits": {"total": {"value": 3, "relation": "eq"}, "hits": []}, "aggregations": {
+          | "pz": {"buckets": [{"key": "a", "doc_count": 2, "s": {"value": 3.0}},
+          |   {"key": "b", "doc_count": 1, "s": {"value": 4.0}}]},
+          | "pk": {"buckets": [{"key": "x", "doc_count": 3, "s2": {"value": 7.0}}]},
+          | "c": {"value": 3}}}""".stripMargin
+      ),
+      aggRequest.fieldAliases,
+      clientAggregations(aggRequest)
+    )(join.aggregationContext)
+    roots.keys.toSeq shouldBe Seq("pz", "pk")
+    roots("pz").size shouldBe 2
+    roots("pk").size shouldBe 1
+    roots.values.flatten.foreach(row => row.keySet should not contain "bucket_root")
+    // a root's rows hold its own levels only: no cross-join of the roots
+    roots("pz").foreach(row => row.keySet should not contain "pk")
+    global.keySet should contain("c")
+    global.keySet should not contain "bucket_root"
+    an[Exception] should be thrownBy ElasticConversion.parseAggregationRoots(
+      json.readTree("""{"error": {"reason": "boom"}}"""),
+      aggRequest.fieldAliases,
+      clientAggregations(aggRequest)
+    )(join.aggregationContext)
+  }
+}

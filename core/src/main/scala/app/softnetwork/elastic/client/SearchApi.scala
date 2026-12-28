@@ -1138,32 +1138,12 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     rowInvariants: ListMap[String, Any] = ListMap.empty,
     retainDocumentId: Boolean = false
   )(implicit context: ConversionContext): ElasticResult[ElasticResponse] = {
-    validateJson("search", elasticQuery.query) match {
-      case Some(error) =>
-        return ElasticResult.failure(
-          error.copy(
-            message = s"Invalid query: ${error.message}",
-            statusCode = Some(400),
-            index = Some(elasticQuery.indices.mkString(",")),
-            operation = Some("search")
-          )
-        )
-      case None => // continue
-    }
-
     val sql = elasticQuery.sql
     val query = elasticQuery.query
     val indices = elasticQuery.indices.mkString(",")
 
-    logger.info(
-      s"🔍 Searching with query \n$elasticQuery\nin indices '$indices'"
-    )
-
-    failedShardsAsFailure(executeSingleSearch(elasticQuery), Some(indices)) match {
-      case ElasticSuccess(Some(response)) =>
-        logger.info(
-          s"✅ Successfully executed search for query \n$elasticQuery\nin indices '$indices'"
-        )
+    searchTree(elasticQuery) match {
+      case ElasticSuccess(response) =>
         val aggs = toClientAggregations(aggregations)
         ElasticResult.fromTry(
           parseResponseTree(
@@ -1203,6 +1183,44 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
               )
             )
         }
+      case ElasticFailure(error) => ElasticResult.failure(error)
+    }
+
+  }
+
+  /** The response of ONE search, as Elasticsearch answers it: the body validated, a failed shard a
+    * failure (`failedShardsAsFailure`), each error mapped as every search maps it. The one
+    * execution of [[singleSearchInternal]] and of a window statement's aggregation search, which
+    * reads the response per root (TF-2a, D6).
+    */
+  private def searchTree(elasticQuery: ElasticQuery): ElasticResult[JsonNode] = {
+    validateJson("search", elasticQuery.query) match {
+      case Some(error) =>
+        return ElasticResult.failure(
+          error.copy(
+            message = s"Invalid query: ${error.message}",
+            statusCode = Some(400),
+            index = Some(elasticQuery.indices.mkString(",")),
+            operation = Some("search")
+          )
+        )
+      case None => // continue
+    }
+
+    val sql = elasticQuery.sql
+    val query = elasticQuery.query
+    val indices = elasticQuery.indices.mkString(",")
+
+    logger.info(
+      s"🔍 Searching with query \n$elasticQuery\nin indices '$indices'"
+    )
+
+    failedShardsAsFailure(executeSingleSearch(elasticQuery), Some(indices)) match {
+      case ElasticSuccess(Some(response)) =>
+        logger.info(
+          s"✅ Successfully executed search for query \n$elasticQuery\nin indices '$indices'"
+        )
+        ElasticResult.success(response)
       case ElasticSuccess(_) =>
         val error =
           ElasticError(
@@ -1224,7 +1242,6 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
           )
         )
     }
-
   }
 
   /** Multi-search with Elasticsearch queries.
@@ -2313,9 +2330,10 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
   /** Search with window function enrichment
     * {{{
     * Strategy:
-    *   1. Execute aggregation query to compute window values
-    *   2. Execute main query (without window functions)
-    *   3. Enrich results with window values
+    *   1. Translate the window aggregation, then build the statement's join plan (`WindowJoin`)
+    *   2. Execute the window aggregation: one cache per partition path
+    *   3. Execute the main query (without window functions), asking each partition key's source
+    *   4. Enrich results with window values
     * }}}
     */
   private[client] def searchWithWindowEnrichment(
@@ -2324,46 +2342,68 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
 
     logger.info(s"🪟 Detected ${request.windowFunctions.size} window functions")
 
-    // SCHEMA-2b (B7 a) -- the base rows read by their base query's plan, each PARTITION BY column
-    // carried by its type, so both sides of the join read a partition column by ONE rule
+    // TF-2a (D1) -- the window aggregation translated FIRST, as the scroll route does (a client
+    // module's refusal is raised by the translation), then the statement's ONE join plan, which
+    // the base reading and the cache reading both derive from
+    val (aggRequest, aggQuery) = windowAggregationQuery(request)
     val baseQuery = createBaseQuery(request)
-    val baseContext =
-      SchemaColumns.ofWindowBase(request, baseQuery, context, setOperationVersion)
 
-    for {
-      // Step 1: Execute window aggregations
-      windowCache <- executeWindowAggregations(request)
+    windowJoin(request, aggRequest, aggQuery).flatMap { join =>
+      // the base rows read by the plan: each partition key under its hidden key, each uncovered
+      // PARTITION BY column carried by its type
+      val baseContext = SchemaColumns.ofWindowBase(join, baseQuery, context, setOperationVersion)
 
-      // Step 2: Execute base query (without window functions)
-      baseResponse <- executeBaseQuery(baseQuery, windowBaseSourceIncludes(request, baseQuery))(
-        timestamp,
-        baseContext
-      )
+      for {
+        // Step 1: Execute window aggregations
+        caches <- executeWindowAggregations(join, aggRequest, aggQuery)
 
-      // Step 3: Enrich results
-      enrichedResponse <- enrichResponseWithWindowValues(
-        baseResponse,
-        windowCache,
-        request,
-        baseContext
-      )
+        // Step 2: Execute base query (without window functions)
+        baseResponse <- executeBaseQuery(
+          baseQuery,
+          join,
+          windowBaseSourceIncludes(join, baseQuery)
+        )(timestamp, baseContext)
 
-    } yield enrichedResponse.copy(schema = statementSchema(request))
+        // Step 3: Enrich results
+        enrichedResponse <- enrichResponseWithWindowValues(
+          baseResponse,
+          caches,
+          request,
+          join,
+          baseContext
+        )
+
+      } yield enrichedResponse.copy(schema = statementSchema(request))
+    }
   }
 
   // ========================================================================
   // WINDOW AGGREGATION EXECUTION
   // ========================================================================
 
-  /** Execute aggregation queries for all window functions Returns a cache of partition key ->
-    * window values
+  /** TF-2a (D1) -- the join plan of the window statement `request`, whose window aggregation is
+    * `aggRequest` translated to `aggQuery` ([[windowAggregationQuery]]), its rows read in the
+    * caller's context: built ONCE per statement, every route's. A plan that cannot be built (two
+    * scripted partitions of one name holding different scripts) fails the statement.
     */
-  protected def executeWindowAggregations(
-    request: SingleSearch
-  )(implicit timestamp: Long, context: ConversionContext): ElasticResult[WindowCache] = {
-    val (aggRequest, elasticQuery) = windowAggregationQuery(request)
-    executeWindowAggregations(request, aggRequest, elasticQuery)
-  }
+  private[client] def windowJoin(
+    request: SingleSearch,
+    aggRequest: SingleSearch,
+    aggQuery: ElasticQuery
+  )(implicit context: ConversionContext): ElasticResult[WindowJoin] =
+    Try(WindowJoin.of(request, aggRequest, aggQuery.query, context, setOperationVersion)) match {
+      case Success(join) => ElasticResult.success(join)
+      case Failure(e) =>
+        logger.error(s"❌ Failed to plan the window functions of \n${request.sql}: ${e.getMessage}")
+        ElasticResult.failure(
+          ElasticError(
+            message = e.getMessage,
+            cause = Some(e),
+            index = Some(aggQuery.indices.mkString(",")),
+            operation = Some("search")
+          )
+        )
+    }
 
   /** The window-aggregation request of `request` and its TRANSLATION to an Elasticsearch body.
     *
@@ -2385,36 +2425,52 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     (aggRequest, elasticQuery)
   }
 
-  /** Execute an already-translated window-aggregation request -- see [[windowAggregationQuery]]. */
+  /** Execute an already-translated window-aggregation request -- see [[windowAggregationQuery]] --
+    * into the cache of each partition path of `join` (TF-2a, D6): ONE search, read per root
+    * aggregation in the plan's aggregation reading (`ElasticConversion.parseAggregationRoots`),
+    * before the roots are cross-joined.
+    */
   private[client] def executeWindowAggregations(
-    request: SingleSearch,
+    join: WindowJoin,
     aggRequest: SingleSearch,
     elasticQuery: ElasticQuery
-  )(implicit context: ConversionContext): ElasticResult[WindowCache] = {
+  ): ElasticResult[WindowJoin.Caches] = {
 
     logger.info(
       s"🔍 Executing window aggregation query:\n${aggRequest.sql}"
     )
 
-    // SCHEMA-2b (B7 b, c) -- the window aggregation's own reading: its partition keys, metrics and
-    // top_hits values by type; a partition column paired by instant by its bucket's instant
-    val aggContext =
-      SchemaColumns.ofWindowAggregation(request, aggRequest, context, setOperationVersion)
+    val indices = elasticQuery.indices.mkString(",")
 
-    for {
-      // Use singleSearch to execute aggregation
-      aggResponse <- singleSearch(
-        elasticQuery,
-        aggRequest.fieldAliases,
-        aggRequest.sqlAggregations,
-        extractOutputFieldNames(aggRequest),
-        aggRequest.nestedHitsMappings
-      )(aggContext)
-
-      // Parse aggregation results into cache
-      cache <- parseWindowAggregationsToCache(aggResponse, request, aggContext)
-
-    } yield cache
+    searchTree(elasticQuery).flatMap { response =>
+      val aggregations = toClientAggregations(aggRequest.sqlAggregations)
+      ElasticResult.fromTry(
+        Try(
+          parseAggregationRoots(response, aggRequest.fieldAliases, aggregations)(
+            join.aggregationContext
+          )
+        )
+      ) match {
+        case ElasticSuccess((roots, global)) =>
+          val caches =
+            join.caches(
+              roots,
+              global,
+              aggregations,
+              (row, windows) => extractRankings(row, windows)
+            )
+          logger.info(s"✅ Parsed ${caches.size} window partitions")
+          ElasticResult.success(caches)
+        case ElasticFailure(error) =>
+          logger.error(
+            s"❌ Failed to parse window aggregation results for query \n${elasticQuery.sql
+              .getOrElse(elasticQuery.query)}\nin indices '$indices' -> ${error.message}"
+          )
+          ElasticResult.failure(
+            error.copy(operation = Some("search"), index = Some(indices))
+          )
+      }
+    }
   }
 
   /** Build aggregation request for window functions
@@ -2436,48 +2492,6 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
         limit = None // Need all buckets
       )
       .update()
-  }
-
-  /** Parse aggregation response into window cache Uses your existing
-    * ElasticConversion.parseResponse
-    */
-  private def parseWindowAggregationsToCache(
-    response: ElasticResponse,
-    request: SingleSearch,
-    context: ConversionContext
-  ): ElasticResult[WindowCache] = {
-
-    logger.info(
-      s"🔍 Parsing window aggregations to cache for query \n${response.sql.getOrElse(response.query)}"
-    )
-
-    val aggRows = response.results
-
-    logger.info(s"✅ Parsed ${aggRows.size} aggregation buckets")
-
-    // Ranking-style windows in the original request, paired with their
-    // SELECT-field alias (which is the key under which the top_hits
-    // sub-aggregation surfaces in the parsed agg row). Ranking windows have
-    // an empty positional identifier, so we can't recover the alias from
-    // the AST alone — pull it from the field that wraps them.
-    val rankingWindows: Seq[(String, RankingWindow)] =
-      request.windowFields.flatMap { f =>
-        f.identifier.windows.collect { case r: RankingWindow =>
-          f.outputName -> r
-        }
-      }
-
-    // SCHEMA-2b (B8) -- the cache side's partition keys, built once
-    val partitionKeys = PartitionKeys.of(request, context)
-
-    val cache = aggRows.map { row =>
-      val partitionKey = PartitionKey(partitionKeys.of(row))
-      val windowValues = extractWindowValues(row, response.aggregations)
-      val rankings = extractRankings(row, rankingWindows)
-      partitionKey -> windowValues.copy(rankings = rankings)
-    }
-
-    ElasticResult.success(WindowCache(ListMap(cache: _*)))
   }
 
   /** Read each ranking window's top_hits results from the parsed aggregation row, compute ordinals
@@ -2537,10 +2551,12 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
   // ========================================================================
 
   /** Execute the base query (the statement without its window functions, `createBaseQuery`), its
-    * rows read in `context` (`SchemaColumns.ofWindowBase`).
+    * rows read in `context` (`SchemaColumns.ofWindowBase`), its request asking what `join` reads
+    * (`WindowJoin.baseRequest`).
     */
   private def executeBaseQuery(
     baseQuery: SingleSearch,
+    join: WindowJoin,
     sourceIncludes: Seq[String]
   )(implicit timestamp: Long, context: ConversionContext): ElasticResult[ElasticResponse] = {
 
@@ -2555,7 +2571,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
           collection.immutable.Seq(baseQuery.sources: _*),
           sql = Some(baseQuery.sql)
         ),
-        context,
+        join,
         sourceIncludes
       ),
       baseQuery.fieldAliases,
@@ -2566,35 +2582,34 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     )
   }
 
-  /** The search of a window statement's base query (`base`, as translated), its rows read in
-    * `baseContext` (`SchemaColumns.ofWindowBase`): every route's ONE request (one-shot, async,
-    * scroll), which also asks the `epoch_millis` doc value of each partition column paired by
-    * instant (`PartitionKeys.instantColumns`) and, for a computed-only base, the `_source` of its
-    * partition columns (`sourceIncludes`, [[windowBaseSourceIncludes]]) -- in one parse; `base`
-    * itself when neither is. Built once per statement.
+  /** The search of a window statement's base query (`base`, as translated): every route's ONE
+    * request (one-shot, async, scroll), which also asks the source of each partition key its join
+    * plan covers -- a doc value, or a hidden script field -- and, for a computed-only base, the
+    * `_source` of its uncovered partition columns (`sourceIncludes`, [[windowBaseSourceIncludes]])
+    * -- in one parse (`WindowJoin.baseRequest`, TF-2a D4); `base` itself when neither is. Built
+    * once per statement.
     */
   private[client] def windowBaseQuery(
     base: ElasticQuery,
-    baseContext: ConversionContext,
+    join: WindowJoin,
     sourceIncludes: Seq[String] = Nil
   ): ElasticQuery = {
-    val fields = SchemaColumns.instantFields(baseContext)
-    if (fields.isEmpty && sourceIncludes.isEmpty) base
-    else base.copy(query = PartitionKeys.baseRequest(base.query, fields, sourceIncludes))
+    val query = join.baseRequest(base.query, sourceIncludes)
+    if (query eq base.query) base else base.copy(query = query)
   }
 
-  /** D4 -- the `_source` paths the base request of the window statement `request` asks: the
-    * PARTITION BY columns of a COMPUTED-ONLY base (`SingleSearch.sourceless`, the one predicate
-    * both bridges' source filter reads), which its rows read from `_source` (B10) and which a
-    * sourceless request would not fetch (`PartitionKeys.sourceColumns`). `Nil` for a base with a
-    * plain column, `*` or `_id` (its own includes, as on main: an unselected partition column stays
-    * NULL there, B10) and for a global window (`_source: false` kept).
+  /** D4 -- the `_source` paths the base request of a window statement asks: the PARTITION BY
+    * columns its join plan does not cover (`WindowJoin.sourceColumns`, TF-2a D9) of a COMPUTED-ONLY
+    * base (`SingleSearch.sourceless`, the one predicate both bridges' source filter reads), which
+    * its rows read from `_source` (B10) and which a sourceless request would not fetch. `Nil` for a
+    * base with a plain column, `*` or `_id` (its own includes, as on main) and where every
+    * partition is covered (`_source: false` kept).
     */
   private[client] def windowBaseSourceIncludes(
-    request: SingleSearch,
+    join: WindowJoin,
     baseQuery: SingleSearch
   ): Seq[String] =
-    if (baseQuery.sourceless) PartitionKeys.sourceColumns(request) else Nil
+    if (baseQuery.sourceless) join.sourceColumns else Nil
 
   /** Create base query by removing window functions from SELECT: `SingleSearch.withoutWindows`, the
     * ONE derivation the parse-time UNNEST rule judges too (`UnnestScope`), so the statement that is
@@ -2604,18 +2619,6 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     request: SingleSearch
   ): SingleSearch = request.withoutWindows
 
-  /** Extract window function values from aggregation row
-    */
-  private def extractWindowValues(
-    row: ListMap[String, Any],
-    aggregations: ListMap[String, ClientAggregation]
-  ): WindowValues = {
-
-    val values = extractAggregationValues(row, aggregations)
-
-    WindowValues(values)
-  }
-
   // ========================================================================
   // RESULT ENRICHMENT
   // ========================================================================
@@ -2624,24 +2627,23 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     */
   private def enrichResponseWithWindowValues(
     response: ElasticResponse,
-    cache: WindowCache,
+    caches: WindowJoin.Caches,
     request: SingleSearch,
+    join: WindowJoin,
     baseContext: ConversionContext
   ): ElasticResult[ElasticResponse] = {
 
     val baseRows = response.results
 
     // Built once for the whole result set — never per row (#229): the base side's partition keys
-    // (B8) and the final projection (B7 d)
-    val partitionKeys = PartitionKeys.of(request, baseContext)
-    val project = windowRowProjection(request, baseContext)
+    // (B8), within the plan's enrichment, and the final projection (B7 d)
+    val enrich = join.enricher(caches, baseContext, logger)
+    val project = windowRowProjection(request, join, baseContext)
 
     // Enrich each row with window values, then project it. The base rows carry their `_id` (see
     // singleSearchInternal with retainDocumentId = true) for the ordinal lookup — the projection
     // drops it unless the document-id column is enabled or `_id` is selected.
-    val enrichedRows = baseRows.map { row =>
-      project(enrichDocumentWithWindowValues(row, cache, request, partitionKeys))
-    }
+    val enrichedRows = baseRows.map(row => project(enrich(row)))
 
     ElasticResult.success(response.copy(results = enrichedRows))
   }
@@ -2650,15 +2652,18 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     * statement: under its schema, STRICT over the statement as written (D9), `_id` kept only where
     * the statement keeps it, so the partition columns its base rows carried are dropped after the
     * join, in the projection's one rebuild; elsewhere today's normalization, then `_id` stripped --
-    * and the doc values of the partition columns paired by instant, wherever the rows hold them.
+    * and the hidden partition keys of the join plan (`WindowJoin.hiddenKeys`, TF-2a D5), wherever
+    * the rows hold them.
     *
     * The rows a write stores (the document plan, `HitReading.document`) take the non-strict arm,
     * which keeps a dotted column's nested shape (`{"obj": {"a": 1}}`): it also drops the `_source`
-    * key of each PARTITION BY path the statement does not output ([[unselectedPartitionKeys]]; none
-    * under `*`), which a computed-only base fetches for the join and the strict arm drops.
+    * key of each uncovered PARTITION BY path the statement does not output
+    * ([[unselectedPartitionKeys]]; none under `*`), which a computed-only base fetches for the join
+    * and the strict arm drops.
     */
   private[client] def windowRowProjection(
     request: SingleSearch,
+    join: WindowJoin,
     baseContext: ConversionContext
   ): ListMap[String, Any] => ListMap[String, Any] = {
     val outputFields = extractOutputFieldNames(request)
@@ -2676,14 +2681,14 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
         )
       case _ =>
         val normalize = rowNormalizer(outputFields)(baseContext)
-        // the internal keys: the partition doc values paired by instant, the as-read keys and,
-        // in the document plan, the `_source` keys of the unselected partition paths (`*` outputs
-        // every key, so it drops none)
-        val dropped = SchemaColumns.instantRowKeys(baseContext) ++ (baseContext match {
+        // the internal keys: the hidden partition keys and, in the document plan, the `_source`
+        // keys of the unselected uncovered partition paths (`*` outputs every key, so it drops
+        // none)
+        val dropped = join.hiddenKeys ++ (baseContext match {
           case s: SchemaColumns
               if s.reading.document &&
                 !request.select.fieldsWithComputedAliases.exists(HitReading.isStar) =>
-            unselectedPartitionKeys(request, outputFields)
+            unselectedPartitionKeys(join, outputFields)
           case _ => Nil
         })
         if (dropped.isEmpty) {
@@ -2696,132 +2701,22 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     }
   }
 
-  /** The top-level `_source` keys a window statement's base rows may hold for its PARTITION BY
-    * paths -- each path `PartitionKeys.sourceColumns` names, the ONE list a computed-only base
-    * fetches ([[windowBaseSourceIncludes]]), so a partition naming none (`UPPER(g)`) brings no key
-    * -- that no output column of `request` is, nor lies under (`obj.b` keeps `obj`): what the rows
-    * a write stores drop, as the strict projection drops them for the query. Built once per
-    * statement; empty when every partition path is output.
+  /** The top-level `_source` keys a window statement's base rows may hold for its uncovered
+    * PARTITION BY paths -- each path `WindowJoin.sourceColumns` names, the ONE list a computed-only
+    * base fetches ([[windowBaseSourceIncludes]]), so a partition naming none (`UPPER(g)`) brings no
+    * key -- that no output column of the statement is, nor lies under (`obj.b` keeps `obj`): what
+    * the rows a write stores drop, as the strict projection drops them for the query. Built once
+    * per statement; empty when every such path is output.
     */
   private def unselectedPartitionKeys(
-    request: SingleSearch,
+    join: WindowJoin,
     outputFields: Seq[String]
   ): Seq[String] =
-    PartitionKeys
-      .sourceColumns(request)
+    join.sourceColumns
       .map(path => path.takeWhile(_ != '.'))
       .filter(_.nonEmpty)
       .distinct
       .filterNot(top => outputFields.exists(o => o == top || o.startsWith(top + ".")))
-
-  /** Enrich a single document with window values
-    */
-  protected def enrichDocumentWithWindowValues(
-    doc: ListMap[String, Any],
-    cache: WindowCache,
-    request: SingleSearch
-  ): ListMap[String, Any] =
-    enrichDocumentWithWindowValues(doc, cache, request, PartitionKeys.of(request, NativeContext))
-
-  /** [[enrichDocumentWithWindowValues]] over the base side's partition keys (SCHEMA-2b, B8), built
-    * once per statement.
-    */
-  private[client] def enrichDocumentWithWindowValues(
-    doc: ListMap[String, Any],
-    cache: WindowCache,
-    request: SingleSearch,
-    partitionKeys: PartitionKeys
-  ): ListMap[String, Any] = {
-
-    if (request.windowFunctions.isEmpty) {
-      return doc
-    }
-
-    // Build partition key from document
-    val partitionKey = PartitionKey(partitionKeys.of(doc))
-    val rowId = doc.get("_id").map(_.toString).getOrElse("")
-
-    val rankingAliases: Seq[String] =
-      request.windowFields.flatMap { f =>
-        f.identifier.windows.collect { case _: RankingWindow =>
-          f.outputName
-        }
-      }
-
-    // Lookup window values
-    cache.get(partitionKey) match {
-      case Some(windowValues) =>
-        // Aggregation-style windows: merge the per-partition scalars.
-        val withScalars = doc ++ windowValues.values
-
-        // Ranking-style windows: look up the ordinal by row _id and inject
-        // it under the SELECT-field alias. Rows that the top_hits sub-agg
-        // didn't return (e.g. when the LIMIT push-down kept only top-N per
-        // partition) receive null.
-        if (rankingAliases.isEmpty) withScalars
-        else {
-          val rankEntries = rankingAliases.map { name =>
-            val value = windowValues.rankings
-              .get(name)
-              .flatMap(_.get(rowId))
-              .map(Long.box(_): Any)
-              .orNull
-            name -> value
-          }
-          withScalars ++ ListMap(rankEntries: _*)
-        }
-
-      case None =>
-        logger.warn(s"⚠️ No window values found for partition: ${partitionKey.values}")
-
-        // Add null values for missing window functions. Aggregation-style
-        // windows key off their own alias/name; ranking windows have an empty
-        // positional identifier, so their null must be injected under the
-        // SELECT-field alias (mirrors the Some-branch).
-        val aggNulls = request.windowFunctions.collect {
-          case wf if !wf.isInstanceOf[RankingWindow] =>
-            wf.identifier.aliasOrName -> (null: Any)
-        }
-        val rankingNulls = rankingAliases.map(_ -> (null: Any))
-
-        doc ++ ListMap(aggNulls: _*) ++ ListMap(rankingNulls: _*)
-    }
-  }
-
-  // ========================================================================
-  // HELPER CASE CLASSES
-  // ========================================================================
-
-  /** Partition key for window function cache
-    */
-  protected case class PartitionKey(values: ListMap[String, Any]) {
-    override def hashCode(): Int = values.hashCode()
-    override def equals(obj: Any): Boolean = obj match {
-      case other: PartitionKey => values == other.values
-      case _                   => false
-    }
-  }
-
-  /** Window function values for a partition.
-    *
-    * `values` carries the existing per-partition scalars (aggregation-style windows:
-    * SUM/COUNT/MIN/MAX/AVG, plus FIRST_VALUE/LAST_VALUE/ARRAY_AGG).
-    *
-    * `rankings` carries the per-row ordinals computed Scala-side from each ranking window's
-    * top_hits sub-aggregation: a map `windowFunction.aliasOrName → (rowId → rank)`. The base-row
-    * enrichment step looks up the ordinal by `doc._id` for each ranking window.
-    */
-  protected case class WindowValues(
-    values: ListMap[String, Any],
-    rankings: Map[String, Map[String, Long]] = Map.empty
-  )
-
-  /** Cache of partition key -> window values
-    */
-  protected case class WindowCache(cache: ListMap[PartitionKey, WindowValues]) {
-    def get(key: PartitionKey): Option[WindowValues] = cache.get(key)
-    def size: Int = cache.size
-  }
 
   // ========================================================================
   // ROW COMPLETENESS — SCROLL ROUTING (issues #209 / #224): `RowRoute`

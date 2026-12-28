@@ -641,13 +641,11 @@ trait SchemaReadingSpec extends AnyFlatSpecLike with ElasticDockerTestKit with M
       case "scroll"      => answer(runOk(sql))._1
     }
 
-  /** The fixture's arithmetic: id -> (rn, s, f), `null` where the partition is not answered. */
+  /** The fixture's arithmetic: id -> (rn, s, f). */
   private type Oracle = Map[String, (Any, Any, Any)]
 
   private def answered(rn: Long, s: Long, f: Int): (Any, Any, Any) =
     (java.lang.Long.valueOf(rn), java.lang.Long.valueOf(s), Integer.valueOf(f))
-
-  private val none: (Any, Any, Any) = (null, null, null)
 
   // {w1, w2} share a partition and w3 has its own: n 1 + 2 = 3, and 4
   private val pairs: Oracle =
@@ -660,8 +658,9 @@ trait SchemaReadingSpec extends AnyFlatSpecLike with ElasticDockerTestKit with M
     "pt" -> pairs,
     "pb" -> pairs,
     "pn" -> pairs,
-    // only w1 is exactly a day (A-23): w2 (10:30) and w3 (14:00) answer as main does (NULL)
-    "pd" -> Map("w1" -> answered(1, 1, 1), "w2" -> none, "w3" -> none),
+    // TF-2a (D3): a covered date pairs by instant, as Elasticsearch buckets it -- w1 (the day),
+    // w2 (10:30) and w3 (14:00) are three instants, each its own partition (main: w2 / w3 NULL)
+    "pd" -> Map("w1" -> answered(1, 1, 1), "w2" -> answered(1, 2, 2), "w3" -> answered(1, 4, 4)),
     // w1 / w3 at 00:00 share the day; w2 at 10:30 pairs as on main (equal instants)
     "pe" -> Map("w1" -> answered(1, 5, 1), "w2" -> answered(1, 2, 2), "w3" -> answered(2, 5, 1))
   ) ++ (
@@ -692,13 +691,13 @@ trait SchemaReadingSpec extends AnyFlatSpecLike with ElasticDockerTestKit with M
     } assertOracle(route, windowSql(p), oracle, Seq("id", "n", p, "rn", "s", "f"))
   }
 
-  it should "answer an unselected partition column only where the whole document is fetched (B10)" in {
+  it should "answer an unselected partition column, its key read from its doc value (B10)" in {
     Seq("search", "searchAsync", "scroll").foreach { route =>
-      // its `_source` is not fetched: NULL, as on main (recorded, not fixed)
+      // TF-2a (D2): its `_source` is not fetched, its doc value is (main: NULL)
       assertOracle(
         route,
         windowSql("pu", selected = false),
-        Map("w1" -> none, "w2" -> none, "w3" -> none),
+        pairs,
         Seq("id", "n", "rn", "s", "f")
       )
     }

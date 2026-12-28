@@ -948,22 +948,27 @@ trait ScrollApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       sql = Some(baseQuery.sql)
     )
 
-    // SCHEMA-2b (B7 a) -- the base rows read by their base query's plan, each PARTITION BY column
-    // carried by its type
+    // asked only when a date or a doc value's format is read
+    lazy val version: Option[String] = this match {
+      case api: VersionApi => api.dateDialectVersion
+      case _               => None
+    }
+
+    // TF-2a (D1) -- the statement's ONE join plan, built on the calling thread: a plan that
+    // cannot be built fails the statement there, as a refused translation does
+    val join: WindowJoin = windowJoin(request, aggRequest, aggQuery) match {
+      case ElasticSuccess(plan)  => plan
+      case ElasticFailure(error) => throw error
+    }
+
+    // SCHEMA-2b (B7 a), TF-2a (D5) -- the base rows read by the plan: each partition key under
+    // its hidden key, each uncovered PARTITION BY column carried by its type
     val baseContext: ConversionContext =
-      SchemaColumns.ofWindowBase(
-        request,
-        baseQuery,
-        context,
-        this match {
-          case api: VersionApi => api.dateDialectVersion
-          case _               => None
-        }
-      )
+      SchemaColumns.ofWindowBase(join, baseQuery, context, version)
 
     // Execute window aggregations first
-    val windowCacheFuture: Future[ElasticResult[WindowCache]] =
-      Future(executeWindowAggregations(request, aggRequest, aggQuery))
+    val windowCacheFuture: Future[ElasticResult[WindowJoin.Caches]] =
+      Future(executeWindowAggregations(join, aggRequest, aggQuery))
 
     // Stream and enrich
     val outputFields = extractOutputFieldNames(request)
@@ -971,22 +976,23 @@ trait ScrollApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     // Determine if we should keep the document ID in the output
     val shouldKeepDocumentId = keepsDocumentId(outputFields)
 
-    // Built once per stream — never per row (#229): the base side's partition keys (B8), its
-    // request -- every route's one, asking the doc values of the partition columns paired by
-    // instant -- and the final projection, which drops `_id` unless it is kept (B7 d)
-    val partitionKeys = PartitionKeys.of(request, baseContext)
+    // Built once per stream — never per row (#229): the base request -- every route's one,
+    // asking the source of each covered partition key -- and the final projection, which drops
+    // `_id` unless it is kept (B7 d); the enrichment (the base side's partition keys, B8) once the
+    // caches are in
     val enrichedBaseQuery =
       windowBaseQuery(
         baseElasticQuery,
-        baseContext,
-        windowBaseSourceIncludes(request, baseQuery)
+        join,
+        windowBaseSourceIncludes(join, baseQuery)
       )
-    val project = windowRowProjection(request, baseContext)
+    val project = windowRowProjection(request, join, baseContext)
 
     Source
       .futureSource(
         windowCacheFuture.map {
-          case ElasticSuccess(cache) =>
+          case ElasticSuccess(caches) =>
+            val enrich = join.enricher(caches, baseContext, logger)
             scrollWithMetrics(
               enrichedBaseQuery,
               baseQuery.fieldAliases,
@@ -999,10 +1005,7 @@ trait ScrollApi extends ElasticClientHelpers with SchemaCacheTtlApi {
               baseQuery.nestedHitsMappings
             )(system, baseContext)
               .map { case (doc, metrics) =>
-                (
-                  project(enrichDocumentWithWindowValues(doc, cache, request, partitionKeys)),
-                  metrics
-                )
+                (project(enrich(doc)), metrics)
               }
 
           case ElasticFailure(error) =>

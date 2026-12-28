@@ -32,9 +32,9 @@ import scala.jdk.CollectionConverters._
   * `SchemaColumns.of` for the `DocumentContext` marker a write reads its SELECT in: each `_source`
   * key as stored -- text exact, dates typed: a keyword as its own text, a column mapped as a date,
   * at any depth, as 0.25.0 read it --, each computed value and aggregate by its type, a dotted
-  * column kept nested, a carried DATE partition paired by instant on both sides of the window join,
-  * and the `_source` keys of the unselected partition paths dropped by the window projection. One
-  * case per kind; network-free (canned responses).
+  * column kept nested, a DATE partition paired by instant on both sides of the window join (TF-2a:
+  * its doc value), and the `_source` keys of the unselected uncovered partition paths dropped by
+  * the window projection. One case per kind; network-free (canned responses).
   */
 class DocumentPlanSpec extends AnyFlatSpec with Matchers {
 
@@ -262,7 +262,7 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
     rows(single, page, native(single)).map(_("u"))
   }
 
-  // ---- the window join (D6) ------------------------------------------------------------------
+  // ---- the window join (D6; TF-2a) ------------------------------------------------------------
 
   /** The window aggregation request, as `SearchApi.buildWindowAggregationRequest` derives it. */
   private def aggregationRequest(request: SingleSearch): SingleSearch =
@@ -275,11 +275,16 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
       )
       .update()
 
-  private def baseContext(request: SingleSearch, context: ConversionContext): ConversionContext =
-    SchemaColumns.ofWindowBase(request, request.withoutWindows, context, Some(version))
+  /** The join plan of `request` read in `context` (no scripted level: no translated body read). */
+  private def plan(request: SingleSearch, context: ConversionContext): WindowJoin =
+    WindowJoin.of(request, aggregationRequest(request), "{}", context, Some(version))
+
+  private def baseContext(request: SingleSearch, join: WindowJoin, context: ConversionContext) =
+    SchemaColumns.ofWindowBase(join, request.withoutWindows, context, Some(version))
 
   private def baseRow(
     request: SingleSearch,
+    join: WindowJoin,
     source: String,
     context: ConversionContext,
     fields: Option[String] = None
@@ -293,41 +298,40 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
         ListMap.empty,
         outputs(base),
         retainDocumentId = true
-      )(baseContext(request, context))
+      )(baseContext(request, join, context))
       .get
       .head
   }
 
   private def cacheKey(
     request: SingleSearch,
+    join: WindowJoin,
     p: String,
-    bucket: String,
-    context: ConversionContext
+    bucket: String
   ): ListMap[String, Any] = {
     val aggRequest = aggregationRequest(request)
-    val ctx = SchemaColumns.ofWindowAggregation(request, aggRequest, context, Some(version))
-    val row = ElasticConversion
-      .parseResponse(
-        s"""{"hits": {"total": 1, "hits": []}, "aggregations": {"$p": {"buckets": [$bucket]}}}""",
-        aggRequest.fieldAliases,
-        ListMap(aggRequest.sqlAggregations.toSeq.map { case (k, v) =>
-          k -> sqlAggregationToClientAggregation(v)
-        }: _*),
-        outputs(aggRequest)
-      )(ctx)
-      .get
-      .head
-    PartitionKeys.of(request, ctx).of(row)
+    val (roots, _) = ElasticConversion.parseAggregationRoots(
+      json(
+        s"""{"hits": {"total": 1, "hits": []}, "aggregations": {"$p": {"buckets": [$bucket]}}}"""
+      ),
+      aggRequest.fieldAliases,
+      ListMap(aggRequest.sqlAggregations.toSeq.map { case (k, v) =>
+        k -> sqlAggregationToClientAggregation(v)
+      }: _*)
+    )(join.aggregationContext)
+    PartitionKeys
+      .of(join.paths.head.levels, join.aggregationContext, base = false)
+      .of(roots(p).head)
   }
 
-  it should "pair a carried DATE partition by instant, keep its stored text, drop the doc value" in {
-    val dates = SetOperationValues.DateReading(Some(version))
+  it should "pair a DATE partition by instant, keep its stored text, drop the hidden key" in {
     val request =
       statement("SELECT LOWER(id) AS rid, d, SUM(n) OVER (PARTITION BY d) AS sd FROM tf1a_dp")
-    // ONE decision, both sides: every plain date partition is paired by instant in the plan
-    PartitionKeys.instantColumns(request, dates, document = true) shouldBe Set("d")
-    val ctx = baseContext(request, DocumentContext())
-    SchemaColumns.instantFields(ctx) shouldBe Seq("d")
+    // ONE decision, both sides: a plain date level is read from its `epoch_millis` doc value
+    val join = plan(request, DocumentContext())
+    join.levels.map(_.source) shouldBe Seq(WindowJoin.DocValue("d", date = true))
+    join.uncovered shouldBe empty
+    val ctx = baseContext(request, join, DocumentContext())
     ctx match {
       case s: SchemaColumns =>
         s.reading.document shouldBe true
@@ -337,6 +341,7 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
     }
     val row = baseRow(
       request,
+      join,
       """{"id": "R1", "n": 1, "d": "2025-01-06"}""",
       DocumentContext(),
       fields = Some("""{"d": ["1736121600000"]}""")
@@ -344,87 +349,127 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
     // no `exact` reader: the write stores the stored text (W20f), not `2025-01-06T00:00:00Z`
     written(row).get("d") shouldBe TextNode.valueOf("2025-01-06")
     row("d") shouldBe v025("2025-01-06")
-    row(PartitionKeys.instantKey("d")) shouldBe "1736121600000"
+    row(WindowJoin.partKey("d")) shouldBe "1736121600000"
     // the cache side reads the bucket's instant: the same key
-    val base = PartitionKeys.of(request, ctx).of(row)
+    val base = PartitionKeys.of(join.paths.head.levels, ctx, base = true).of(row)
     val cache = cacheKey(
       request,
+      join,
       "d",
       """{"key": 1736121600000, "key_as_string": "2025-01-06", "doc_count": 1,
-        | "sd": {"value": 1.0}}""".stripMargin,
-      DocumentContext()
+        | "sd": {"value": 1.0}}""".stripMargin
     )
     base shouldBe cache
     base.hashCode shouldBe cache.hashCode
-    // the projection drops the doc value, keeps the stored text
-    val projected = client.windowRowProjection(request, ctx)(row + ("sd" -> 1L))
-    projected.contains(PartitionKeys.instantKey("d")) shouldBe false
+    // the projection drops the hidden key, keeps the stored text
+    val projected = client.windowRowProjection(request, join, ctx)(row + ("sd" -> 1L))
+    projected.contains(WindowJoin.partKey("d")) shouldBe false
     written(projected).get("d") shouldBe TextNode.valueOf("2025-01-06")
   }
 
-  it should "keep the typed reader of a carried KEYWORD partition" in {
-    val dates = SetOperationValues.DateReading(Some(version))
+  it should "read a KEYWORD partition from its doc value, the selected column keeping its reader" in {
     val request =
       statement("SELECT LOWER(id) AS rid, g, SUM(n) OVER (PARTITION BY g) AS sg FROM tf1a_dp")
-    PartitionKeys.instantColumns(request, dates, document = true) shouldBe empty
-    baseContext(request, DocumentContext()) match {
+    val join = plan(request, DocumentContext())
+    join.levels.map(_.source) shouldBe Seq(WindowJoin.DocValue("g", date = false))
+    // the selected `g` keeps the reading the document plan gives it without the window: a keyword
+    // written as its stored text (D-TF-16), no typed `_source` reader
+    val plain = document(statement("SELECT LOWER(id) AS rid, g FROM tf1a_dp"))
+    val ctx = baseContext(request, join, DocumentContext())
+    ctx match {
       case s: SchemaColumns =>
         s.reading.document shouldBe true
-        s.reading.source.containsKey("g") shouldBe true
-        s.reading.instants.isEmpty shouldBe true
+        s.reading.source.containsKey("g") shouldBe plain.reading.source.containsKey("g")
+        s.reading.windowKeys.containsKey("g") shouldBe true
       case other => fail(s"expected the document plan, got $other")
     }
+    // the doc value feeds the hidden key only (D5): a doc value that differs from the stored text
+    // (a normalizer's `ab` beside the stored `Ab`) never takes the selected column's place
+    val row = baseRow(
+      request,
+      join,
+      """{"id": "R1", "n": 1, "g": "Ab"}""",
+      DocumentContext(),
+      fields = Some("""{"g": ["ab"]}""")
+    )
+    row("g") shouldBe "Ab"
+    row(WindowJoin.partKey("g")) shouldBe "ab"
+    val projected = client.windowRowProjection(request, join, ctx)(row + ("sg" -> 1L))
+    projected.contains(WindowJoin.partKey("g")) shouldBe false
+    written(projected).get("g") shouldBe TextNode.valueOf("Ab")
   }
 
-  it should "drop the `_source` key of each unselected partition path, and keep a selected one" in {
+  it should "drop the `_source` key of each unselected uncovered partition path, and keep a selected one" in {
     val source = ListMap[String, Any](
       ElasticConversion.DocumentIdField -> "1",
       "rid"                             -> "r1",
       "n1"                              -> 2,
-      "g"                               -> "a",
-      "obj"                             -> Map("a" -> 1, "b" -> 6),
       "sg"                              -> 3L,
       "c"                               -> 1L
     )
-    def projected(sql: String): ListMap[String, Any] = {
+    def projected(sql: String, row: ListMap[String, Any]): ListMap[String, Any] = {
       val request = statement(sql)
-      client.windowRowProjection(request, baseContext(request, DocumentContext()))(source)
+      val join = plan(request, DocumentContext())
+      client.windowRowProjection(request, join, baseContext(request, join, DocumentContext()))(row)
     }
-    // W34: a computed-only base, `g` not selected
-    val w34 = projected(
+    // W34: a computed-only base, `g` not selected: its key is the doc value, under the hidden key
+    // the projection drops; the request asks no `_source` for it
+    val w34sql =
       "SELECT LOWER(id) AS rid, n + 1 AS n1, SUM(n) OVER (PARTITION BY g) AS sg FROM tf1a_dp"
-    )
+    val w34request = statement(w34sql)
+    client.windowBaseSourceIncludes(
+      plan(w34request, DocumentContext()),
+      w34request.withoutWindows
+    ) shouldBe empty
+    val w34 = projected(w34sql, source + (WindowJoin.partKey("g") -> "a"))
     w34.contains("g") shouldBe false
+    w34.contains(WindowJoin.partKey("g")) shouldBe false
     w34.contains(ElasticConversion.DocumentIdField) shouldBe false
     w34("rid") shouldBe "r1"
     // W34u: the column under a function. The base row holds the `_source` keys its computed-only
     // request fetches (`windowBaseSourceIncludes`), and the projection drops each one not output:
-    // both read `PartitionKeys.sourceColumns` (#292). `UPPER(g)` names no path there (its bucket
-    // is unnamed: Elasticsearch 8 refuses the query and the write alike, `Invalid aggregation name
+    // both read `WindowJoin.sourceColumns` (#292). `UPPER(g)` names no path there (its bucket is
+    // unnamed: Elasticsearch 8 refuses the query and the write alike, `Invalid aggregation name
     // []`), so its base fetches no `g` and the document holds the outputs only
     val w34u = statement(
       "SELECT LOWER(id) AS rid, COUNT(*) OVER (PARTITION BY UPPER(g)) AS c FROM tf1a_dp"
     )
+    val w34uJoin = plan(w34u, DocumentContext())
     val w34uRow = ListMap[String, Any](
       ElasticConversion.DocumentIdField -> "1",
       "rid"                             -> "r1",
       "c"                               -> 1L
     ) ++ client
-      .windowBaseSourceIncludes(w34u, w34u.withoutWindows)
+      .windowBaseSourceIncludes(w34uJoin, w34u.withoutWindows)
       .map(path => path.takeWhile(_ != '.') -> "a")
     client
-      .windowRowProjection(w34u, baseContext(w34u, DocumentContext()))(w34uRow)
+      .windowRowProjection(w34u, w34uJoin, baseContext(w34u, w34uJoin, DocumentContext()))(w34uRow)
       .keySet shouldBe Set("rid", "c")
-    // W34d: a path
-    projected(
-      "SELECT LOWER(id) AS rid, COUNT(*) OVER (PARTITION BY obj.a) AS c FROM tf1a_dp"
-    ).contains("obj") shouldBe false
+    // W34d: a path, covered by its doc value: no `obj` fetched, the hidden key dropped
+    val w34d = projected(
+      "SELECT LOWER(id) AS rid, COUNT(*) OVER (PARTITION BY obj.a) AS c FROM tf1a_dp",
+      source + (WindowJoin.partKey("obj.a") -> 1)
+    )
+    w34d.contains("obj") shouldBe false
+    w34d.contains(WindowJoin.partKey("obj.a")) shouldBe false
+    // an uncovered level (a `date_histogram`) is read from `_source`: its key fetched, then
+    // dropped when not output
+    val trunc =
+      "SELECT LOWER(id) AS rid, COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS c FROM tf1a_dp"
+    val truncRequest = statement(trunc)
+    client.windowBaseSourceIncludes(
+      plan(truncRequest, DocumentContext()),
+      truncRequest.withoutWindows
+    ) shouldBe Seq("d")
+    projected(trunc, source + ("d" -> "2025-01-06")).contains("d") shouldBe false
     // a selected `obj.b` keeps `obj`, a selected `g` keeps `g`
     projected(
-      "SELECT LOWER(id) AS rid, obj.b, COUNT(*) OVER (PARTITION BY obj.a) AS c FROM tf1a_dp"
+      "SELECT LOWER(id) AS rid, obj.b, COUNT(*) OVER (PARTITION BY obj.a) AS c FROM tf1a_dp",
+      source + ("obj" -> Map("a" -> 1, "b" -> 6))
     ).contains("obj") shouldBe true
     projected(
-      "SELECT LOWER(id) AS rid, g, SUM(n) OVER (PARTITION BY g) AS sg FROM tf1a_dp"
+      "SELECT LOWER(id) AS rid, g, SUM(n) OVER (PARTITION BY g) AS sg FROM tf1a_dp",
+      source + ("g" -> "a")
     ).contains("g") shouldBe true
   }
 }

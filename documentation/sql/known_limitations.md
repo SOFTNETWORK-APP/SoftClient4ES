@@ -630,28 +630,35 @@ not give yet:
 
 ## Windows: partitions that read NULL
 
-A window answers NULL on every row when a `PARTITION BY` column is one the `SELECT` list does not
-return (`MIN(n) OVER (PARTITION BY g)` without `g` in the `SELECT`) and the `SELECT` list holds a
-plain column but no `*`: every window of the statement then reads NULL, and so does the column each
-one aggregates (`n`) when the `SELECT` list returns it. With `*`, which fetches the whole document,
-or with no plain column at all (`SELECT UPPER(id) AS u, SUM(n) OVER (PARTITION BY g)`: its
-partition columns' `_source` is fetched, and nothing else), the partition column is read. Return the partition columns
-in the `SELECT` list. A `date` partition column whose format has a zone name, read as its stored
-text, is the exception: it is matched by its instant whether the `SELECT` list returns it or not,
-unless another window's partition column is not returned (*since `0.25.0`*: it read NULL). A
-returned `BOOLEAN`, `TIMESTAMP`, `BIGINT` or whole-day `DATE` partition column is answered
-(*since `0.25.0`*: a `BOOLEAN`, `TIMESTAMP` or whole-day `DATE` one read NULL, and so did a `BIGINT`
-one holding values the size of epoch milliseconds).
+A window statement joins each row to its partition's window values on what the partition's
+`terms` aggregation reads: a `PARTITION BY` column's doc value (a `date` by its instant, as
+Elasticsearch buckets it) and, for a function of a column named by a `SELECT` alias
+(`SELECT UPPER(pk) AS up, SUM(n) OVER (PARTITION BY UPPER(pk))`), the function's own script. So a
+partition column the `SELECT` list does not return is answered, whatever else the list holds, and
+so is the column each window aggregates; a computed item of the `SELECT` list that takes the
+partition column's name (`CONCAT(pz, '') AS pz`) is answered too, the window partitioning by the
+column (*since `0.26.0`*: beside a plain column and without `*`, every window of the statement read
+NULL, and so did the column it aggregates; a computed item taking the partition's name read NULL).
+A `keyword` with a normalizer is partitioned by its normalized value, and a `DATE` value that is not
+a whole day by its instant, as Elasticsearch buckets them. A row that misses its partition reads
+NULL under the windows of that partition only, the row's other windows and the columns it returns
+keeping their values.
 
-These partitions still read NULL on every row, the window and the column it aggregates alike:
+These partitions still read NULL:
 
-- a zone-name `date` partition column returned under another name (`pz AS pz2`);
-- a partition column whose name a computed item of the `SELECT` list takes (`UPPER(g) AS g`), that
-  item reading NULL too;
-- a `date_nanos` partition column whose format has a zone name.
+- a row with no value of the partition column (a missing field, a `keyword` over its
+  `ignore_above`), or with several, reads NULL for the windows of that partition;
+- a field of an `UNNEST` element (`PARTITION BY k.name` over `JOIN UNNEST(t.kids) AS k`), on every
+  row;
+- a `PARTITION BY DATE_TRUNC(...)`, on a row whose date is not exactly, to the millisecond, the
+  first instant of its period in UTC (under `DATE_TRUNC(d, MONTH)`, a `d` of `2024-01-15` reads
+  NULL), and on every row when the column is not in the `SELECT` list or is declared `DATE`;
+- a `PARTITION BY DATE_TRUNC(...)` whose column's name a computed item of the `SELECT` list takes
+  (`UPPER(id) AS d` beside `PARTITION BY DATE_TRUNC(d, MONTH)`).
 
-And a row with no value of the partition column, or with several, reads NULL for the window and for
-the column it aggregates, whatever the other rows answer.
+Beside `JOIN UNNEST`, a window partitioned by a column of the parent document is computed over the
+parent documents, not over the rows the `UNNEST` produces: `COUNT(*) OVER (PARTITION BY t.g)` over
+`idx AS t JOIN UNNEST(t.kids) AS k` counts a document with three elements once.
 
 ## Windows: partition keys that are refused, and `ARRAY_AGG`'s size
 
