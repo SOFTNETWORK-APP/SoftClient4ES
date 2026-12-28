@@ -974,6 +974,148 @@ package object schema {
       .filter(path => projection.find(path).isEmpty)
       .distinct
 
+  /** TF-2d (D6) -- the key of a MERGED table's `_meta` ([[mergedSchema]]) carrying what its members
+    * disagree on and the merged columns cannot say:
+    *   - [[MergedWindowKey]]: the smallest `index.max_inner_result_window` of the members (an unset
+    *     one counts as Elasticsearch's 100), written only when some member sets it -- the merged
+    *     table's `settings` stay empty ([[mergedInnerResultWindow]]);
+    *   - [[MergedMappingsKey]]: each field path whose members map it with different Elasticsearch
+    *     types (`Column.mappingType`), with those types ([[mixedMappings]]).
+    *
+    * Private to the process: [[Table.indexMappings]] and [[Table.sql]] drop it, so a `CREATE TABLE
+    * … AS SELECT … FROM <pattern>` never writes it into its target, nor does `SHOW CREATE TABLE`
+    * print it. Kept by `Table.update()` and `FieldCaps.table`, which keep every other `_meta` key.
+    */
+  private[elastic] val MergedKey: String = "merged_members"
+
+  /** [[MergedKey]]'s entry: the members' smallest `index.max_inner_result_window`. */
+  private val MergedWindowKey: String = NestedElements.MaxInnerResultWindowSetting
+
+  /** [[MergedKey]] 's entry: the field paths the members map with different types, each with ONE
+    * string of those types, sorted and joined by [[MergedTypesSeparator]] (`date,keyword`).
+    */
+  private val MergedMappingsKey: String = "mappings"
+
+  /** The separator of the types of one path in [[MergedMappingsKey]]: no Elasticsearch type name
+    * holds it. One `StringValue` per path, never a `StringValues`: each `StringValues` built
+    * materialises its `Values` context bound's `TypeTag`, on every schema load of the pattern.
+    */
+  private val MergedTypesSeparator: String = ","
+
+  /** TF-2d (D6) -- the Elasticsearch types whose `terms` keys are NUMBERS (a date's and a boolean's
+    * included): the members of an index pattern that map a field with types of this one family have
+    * partition keys Elasticsearch merges, across families it cannot. ONE closed set.
+    */
+  private[elastic] val NumberKeyedTypes: Set[String] = Set(
+    "byte",
+    "short",
+    "integer",
+    "long",
+    "unsigned_long",
+    "half_float",
+    "float",
+    "double",
+    "scaled_float",
+    "date",
+    "date_nanos",
+    "boolean"
+  )
+
+  /** TF-2d (D6) -- the family of the `terms` keys of a field Elasticsearch maps as `mappingType`:
+    * `number` ([[NumberKeyedTypes]]), `ip` (keyed by its 16-byte encoding) or `string` (any other
+    * type). A window level whose column the members of its source map in more than one family has
+    * no faithful partition key (`SingleSearch.partitionKeyRefusal`).
+    */
+  private[elastic] def keyFamily(mappingType: String): String =
+    if (NumberKeyedTypes.contains(mappingType)) "number"
+    else if (mappingType == "ip") "ip"
+    else "string"
+
+  /** TF-2d (D6) -- the Elasticsearch types the members of the merged `table` map the field `path`
+    * with, when they differ; empty for a field they agree on, for a single index and for any table
+    * [[mergedSchema]] did not build. One lookup in the table's parsed entry
+    * (`Table.mergedMappingTypes`, memoised on the immutable table).
+    */
+  private[elastic] def mixedMappings(table: Schema, path: String): Set[String] =
+    table.mergedMappingTypes.getOrElse(path, Set.empty)
+
+  /** TF-2d (D2, A-8) -- the smallest `index.max_inner_result_window` of the members of the merged
+    * `table` ([[MergedKey]]), when some member sets it; `None` for any other table.
+    */
+  private[elastic] def mergedInnerResultWindow(table: Schema): Option[Int] =
+    table.mergedWindow
+
+  /** The [[MergedKey]] entry of `mappings`' `_meta`, when it has one. */
+  private def mergedEntryOf(
+    mappings: ListMap[String, Value[_]]
+  ): Option[ListMap[String, Value[_]]] =
+    mappings.get("_meta") match {
+      case Some(ObjectValue(meta)) =>
+        meta.get(MergedKey) match {
+          case Some(ObjectValue(entry)) => Some(entry)
+          case _                        => None
+        }
+      case _ => None
+    }
+
+  /** [[mergedInnerResultWindow]], parsed from the table's `mappings` (`Table.mergedWindow`). */
+  private def mergedWindowOf(mappings: ListMap[String, Value[_]]): Option[Int] =
+    mergedEntryOf(mappings).flatMap(_.get(MergedWindowKey)).collect {
+      case IntValue(n) if n > 0 => n
+    }
+
+  /** [[mixedMappings]] of every path, parsed from the table's `mappings`
+    * (`Table.mergedMappingTypes`).
+    */
+  private def mergedMappingTypesOf(
+    mappings: ListMap[String, Value[_]]
+  ): Map[String, Set[String]] =
+    mergedEntryOf(mappings).flatMap(_.get(MergedMappingsKey)) match {
+      case Some(ObjectValue(paths)) =>
+        paths.iterator.collect { case (path, StringValue(types)) =>
+          path -> types.split(MergedTypesSeparator).toSet
+        }.toMap
+      case _ => Map.empty
+    }
+
+  /** `mappings` without the [[MergedKey]] entry of their `_meta`: what a table WRITES (its index
+    * mapping, its DDL). The same `mappings` when they carry none.
+    */
+  private def withoutMergedKey(mappings: ListMap[String, Value[_]]): ListMap[String, Value[_]] =
+    mappings.get("_meta") match {
+      case Some(ObjectValue(meta)) if meta.contains(MergedKey) =>
+        val without: Value[_] = ObjectValue(meta - MergedKey)
+        mappings + ("_meta" -> without)
+      case _ => mappings
+    }
+
+  /** `table` (a merged one, [[mergedSchema]]) carrying its members' [[MergedKey]] entry: `window`
+    * and `mixed`, each only when it holds something; `table` itself when neither does.
+    */
+  private def withMergedEntry(
+    table: Table,
+    window: Option[Int],
+    mixed: Seq[(String, Set[String])]
+  ): Table =
+    if (window.isEmpty && mixed.isEmpty) table
+    else {
+      // each path's types as one string (`MergedTypesSeparator`), the paths in one pass
+      val paths: ListMap[String, Value[_]] =
+        listMapOf[String, Value[_]](mixed.iterator.map { case (path, types) =>
+          path -> StringValue(types.toSeq.sorted.mkString(MergedTypesSeparator))
+        })
+      val entry: Seq[(String, Value[_])] =
+        window.toList.map(w => MergedWindowKey -> (IntValue(w): Value[_])) ++
+        (if (paths.isEmpty) Nil
+         else List(MergedMappingsKey -> (ObjectValue(paths): Value[_])))
+      val meta: ListMap[String, Value[_]] = table.mappings.get("_meta") match {
+        case Some(ObjectValue(value)) => value
+        case _                        => ListMap.empty
+      }
+      val withEntry: Value[_] = ObjectValue(meta + (MergedKey -> ObjectValue(ListMap(entry: _*))))
+      table.copy(mappings = table.mappings + ("_meta" -> withEntry))
+    }
+
   /** The schema an index PATTERN or a comma list (`FROM logs-*`) answers with, so it is typed as
     * the single index is: the union of its indices' columns, merged FIELD BY FIELD (the lead's
     * ruling of 2026-10-05) -- whether the schemas were read from the mappings or from `_field_caps`
@@ -1020,6 +1162,9 @@ package object schema {
     def sameMapping(a: Column, b: Column): Boolean =
       a.dataType == b.dataType && format(a) == format(b) && a.mappingType == b.mappingType
     val conflicts = scala.collection.mutable.LinkedHashMap.empty[String, Set[String]]
+    // TF-2d (D6) -- each path the members map with different Elasticsearch types, with those types:
+    // written by the disagreement branch only, so a field the members agree on pays nothing
+    val mixed = scala.collection.mutable.LinkedHashMap.empty[String, Set[String]]
     // the column the indices that disagree on a field give it, as the deciding index maps it; `None`
     // for a field left with no type
     def latticeColumn(columns: Seq[Column]): Option[Column] =
@@ -1075,7 +1220,10 @@ package object schema {
           val first = mapped.head
           val multiFields = merge(mapped.map(_.multiFields), s"$path.")
           if (mapped.tail.forall(sameMapping(first, _))) first.copy(multiFields = multiFields)
-          else
+          else {
+            // one pass over the members' columns, no copy of them: a type already seen adds nothing
+            val mappingTypes = mapped.foldLeft(Set.empty[String])(_ + _.mappingType)
+            if (mappingTypes.size > 1) mixed.put(path, mappingTypes)
             listed(mapped).orElse(latticeColumn(mapped)) match {
               case Some(decided) => decided.copy(multiFields = multiFields)
               case None =>
@@ -1086,6 +1234,7 @@ package object schema {
                   multiFields = multiFields
                 )
             }
+          }
         }
         .toList
     }
@@ -1093,7 +1242,17 @@ package object schema {
     val disagreements = conflicts.toSeq.map { case (path, types) =>
       s"'$path' (${types.filterNot(_ == SQLTypes.Any.typeId).toSeq.sorted.mkString(", ")})"
     }
-    (Table(name, columns = columns.sortBy(_.name)).update(), disagreements)
+    // TF-2d (D2, A-8) -- the members' smallest `index.max_inner_result_window`, an unset one
+    // counting as Elasticsearch's default, only when some member sets it
+    val windows = members.map(m => NestedElements.maxInnerResultWindow(Some(m._2)))
+    val window =
+      if (windows.exists(_.isDefined))
+        Some(windows.map(_.getOrElse(NestedElements.DefaultInnerHitsSize)).min)
+      else None
+    (
+      withMergedEntry(Table(name, columns = columns.sortBy(_.name)).update(), window, mixed.toSeq),
+      disagreements
+    )
   }
 
   /** Reject a computed column whose expression reads a column the table does not declare, or hands
@@ -3259,7 +3418,23 @@ package object schema {
         case _                        => ListMap.empty
       }
 
+    /** TF-2d (A-8) -- `NestedElements.maxInnerResultWindow` of this table, read once: the table is
+      * immutable, and an `ARRAY_AGG`, an UNNEST and the window-LIMIT rule each ask it per
+      * statement.
+      */
+    private[elastic] lazy val innerResultWindow: Option[Int] =
+      NestedElements.innerResultWindowOf(this)
+
+    /** TF-2d (D2) -- `mergedInnerResultWindow` of this table, parsed once. */
+    private[elastic] lazy val mergedWindow: Option[Int] = mergedWindowOf(mappings)
+
+    /** TF-2d (D6) -- `mixedMappings` of this table, every path, parsed once. */
+    private[elastic] lazy val mergedMappingTypes: Map[String, Set[String]] =
+      mergedMappingTypesOf(mappings)
+
     def sql: String = {
+      // TF-2d (D6) -- a merged table's members' entry never leaves the process
+      val mappings = withoutMergedKey(this.mappings)
       val opts =
         if (mappings.nonEmpty || settings.nonEmpty || aliases.nonEmpty) {
           val mappingOpts =
@@ -3993,7 +4168,9 @@ package object schema {
           "entries). A user who may not read the mapping reads these fields undeclared."
         )
       node.set("properties", fields)
-      updateNode(node, mappings)
+      // TF-2d (D6) -- a merged table's members' entry is never written into an index (a `CREATE
+      // TABLE … AS SELECT … FROM <pattern>` target would read it back, and be refused as a pattern)
+      updateNode(node, withoutMergedKey(mappings))
       node
     }
 

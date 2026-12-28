@@ -565,7 +565,8 @@ SELECT o.id, items.product FROM dql_orders o JOIN UNNEST(o.items) AS items LIMIT
 
 Without a `LIMIT`, an UNNEST projection, and a `WHERE` over an UNNEST element, return up to 100
 elements per parent, or up to the index's own `index.max_inner_result_window` when that setting is
-lower. A parent holding more elements is
+lower (over an index pattern, a list of indices or an alias over several indices, the lowest
+setting among them). A parent holding more elements is
 cut without an error: a 101-element parent returns 100 rows, its last element dropped.
 
 Not affected by this refusal: a WHERE condition whose function is applied directly to the UNNEST
@@ -647,12 +648,37 @@ These partitions still read NULL on every row, the window and the column it aggr
 - a zone-name `date` partition column returned under another name (`pz AS pz2`);
 - a partition column whose name a computed item of the `SELECT` list takes (`UPPER(g) AS g`), that
   item reading NULL too;
-- a `date_nanos` partition column whose format has a zone name;
-- a partition column an index pattern, a list of indices or an alias maps as a zone-name `date` in
-  one index and as a `keyword` in another.
+- a `date_nanos` partition column whose format has a zone name.
 
 And a row with no value of the partition column, or with several, reads NULL for the window and for
 the column it aggregates, whatever the other rows answer.
+
+## Windows: partition keys that are refused, and `ARRAY_AGG`'s size
+
+A window `PARTITION BY` Elasticsearch cannot partition as SQL does is refused with a 400 naming the
+column, before anything runs (`run`, `DESCRIBE` and `CREATE TABLE … AS SELECT` alike; earlier
+versions answered NULL windows, per-element counts or Elasticsearch's own error):
+
+- a column declared `ARRAY<X>`, or a field of a list of objects (`items.sku`): Elasticsearch puts
+  a document in the partition of each of its values, where SQL partitions it by the whole list.
+  Partition by a scalar column, or group the elements with `GROUP BY`. A column holding several
+  values that no declaration names is not refused: its rows read NULL (see above);
+- a column the indices of an index pattern, a list of indices or an alias over several indices map
+  in different families of keys — numbers, dates and booleans; `ip`; text and `keyword` — such as
+  a `date` in one index and a `keyword` in another, even when one of them holds no document or
+  the `WHERE` keeps none of its documents. Partition by another column, or query the indices
+  separately. A function over such a column (`PARTITION BY UPPER(pz)`) and a `GROUP BY` over it
+  are not refused yet: Elasticsearch may drop the keys of one family, or fail the statement with
+  its own error.
+
+`ARRAY_AGG` answers every value of its partition or group, or fails: without `LIMIT n` in its
+`OVER` clause it asks for the source's `index.max_inner_result_window` values (100 by default; the
+lowest of a pattern's indices), and a partition holding more fails the statement, naming the
+setting and `LIMIT n`. `LIMIT n` answers the first n values and runs from 1 to the same setting;
+outside that range the statement is refused before it runs. Over a source typed from `_field_caps`
+(a user who may not read the mapping) the setting is unknown: the statement asks for 100 values,
+and an index whose setting is lower fails at the first fetch with Elasticsearch's own error. See
+[ARRAY_AGG](functions_aggregate.md#function-array_agg).
 
 ## GROUP BY: the NULL group, and keys over UNNEST
 

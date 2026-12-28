@@ -222,4 +222,29 @@ trait UnnestInnerHitsSizeExecutionSpec
       }
     }
   }
+
+  /** TF-2d (A-11) -- over a PATTERN the size is its members' lowest `index.max_inner_result_window`
+    * (a member that sets none counts as 100), read from the merged schema core attaches: here 4, so
+    * each member answers `min(4, elements)` rows per parent, and the parent, in both indices, `2 ×
+    * min(4, elements)`. Asking for 100, Elasticsearch refused the whole statement.
+    */
+  it should "answer up to the lowest max_inner_result_window of a pattern's members per parent (U4p)" in {
+    for {
+      sql             <- statementsOver("unnest_inner_hits_*")
+      (venue, answer) <- Seq("client" -> viaClient(sql), "gateway" -> viaGateway(sql))
+    } withClue(s"[$sql] $venue ") {
+      val rows = answer.map(keys)
+      rows.left.map(_.message) shouldBe a[Right[_, _]]
+      parents.foreach { p =>
+        withClue(s"parent ${p.id}: ") {
+          val answered = rows.map(_.filter(_.startsWith(s"${p.id}|")))
+          val expected = math.min(lowWindow, p.items.size)
+          answered.map(_.size) shouldBe Right(2 * expected)
+          // each element at most once per member
+          answered.map(_.groupBy(identity).values.forall(_.size <= 2)) shouldBe Right(true)
+          answered.map(_.toSet.subsetOf(of(p.id).toSet)) shouldBe Right(true)
+        }
+      }
+    }
+  }
 }

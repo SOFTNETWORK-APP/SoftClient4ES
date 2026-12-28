@@ -851,12 +851,6 @@ trait ElasticConversion {
           if ((ignored ne null) && ignored.contains(key)) reading.onIgnored(key) else null
         val value = if (onIgnored ne null) onIgnored(e.getValue) else reader(e.getValue)
         entries += fieldAliases.getOrElse(key, key) -> value
-        // SCHEMA-6 (A-28) -- a selected ARRAY partition column's value as read, under the row key
-        // the window join reads
-        if (!reading.asReadKeys.isEmpty) {
-          val asReadKey = reading.asReadKeys.get(key)
-          if (asReadKey ne null) entries += asReadKey -> jsonNodeToAny(e.getValue, fieldAliases)
-        }
         // SCHEMA-17 (A-181): a path under a declared list of objects is collected whatever the
         // parent's value is -- one object holds a list of one value --, a point as one value
         if (!listPaths.isEmpty && (e.getValue.isArray || reading.collectsAlways)) {
@@ -2168,7 +2162,7 @@ trait ElasticConversion {
     aggsNode match {
       case n: ObjectNode =>
         var bucketRoot: Option[String] = None
-        var allTopHits: Seq[(String, Seq[JsonNode])] = Seq.empty
+        var allTopHits: Seq[(String, Seq[JsonNode], JsonNode)] = Seq.empty
         n.forEachEntry { (name, value) =>
           if (value.has("hits")) {
             val normalizedKey = normalizeAggregationKey(name)
@@ -2178,12 +2172,12 @@ trait ElasticConversion {
             } else {
               Seq.empty
             }
-            allTopHits ++= Seq(normalizedKey -> hits)
+            allTopHits ++= Seq((normalizedKey, hits, value))
           }
         }
 
         // Process each top_hits aggregation with their names
-        val row = allTopHits.map { case (topHitName, hits) =>
+        val row = allTopHits.map { case (topHitName, hits, topHitsNode) =>
           // Determine if it is a multivalued aggregation (array_agg, ...)
           val agg = aggregations.get(topHitName)
           val hasMultipleValues = agg match {
@@ -2196,6 +2190,10 @@ trait ElasticConversion {
           agg match {
             case Some(agg) =>
               bucketRoot = Some(agg.bucketRoot)
+              // TF-2d (D11, lead A-4) -- an ARRAY_AGG that answers every value of its partition or
+              // group fails when Elasticsearch returned fewer hits than the documents it holds: a
+              // truncated list is never answered. One count read, one compare, per node
+              if (agg.completeList) truncatedListRefusal(agg, topHitsNode, hits.size)
             case _ =>
           }
 
@@ -2290,6 +2288,27 @@ trait ElasticConversion {
     }
 
   }
+
+  /** TF-2d (D11, lead A-4) -- throws when the `top_hits` node `topHits` of the complete list `agg`
+    * (`ClientAggregation.completeList`) holds `returned` hits of more documents (`hits.total`: ES
+    * 6's number, ES 7+'s object, [[docCountOf]]): Elasticsearch returns at most the source's
+    * `index.max_inner_result_window` hits, so the list would be silently truncated. The remedy, an
+    * inline `LIMIT n`, answers its first n values. A node with no total is not judged.
+    */
+  private def truncatedListRefusal(agg: ClientAggregation, topHits: JsonNode, returned: Int): Unit =
+    docCountOf(topHits.path("hits"), "total") match {
+      case Some(total) if total > returned =>
+        throw new IllegalArgumentException(truncatedListMessage(agg.sourceField, total, returned))
+      case _ =>
+    }
+
+  /** TF-2d (D11) -- the message of a truncated `ARRAY_AGG(column)`: `total` values in one partition
+    * or group, `returned` of them answered.
+    */
+  private[client] def truncatedListMessage(column: String, total: Long, returned: Int): String =
+    s"ARRAY_AGG($column) has $total values in one partition or group, more than the $returned " +
+    "Elasticsearch returns (index.max_inner_result_window). Write LIMIT n inside its OVER clause " +
+    "to answer its first n values."
 
   /** Extract global metrics from aggregations (for hits + aggs case)
     */

@@ -610,9 +610,14 @@ is selected beside it (`SELECT obj.in, obj.in.q`).
 
 A column declared `ARRAY<X>` is used as an `X` wherever Elasticsearch works on each element —
 `WHERE arr = 5`, `arr > 5` and `arr IN (…)` match a document holding a matching element, a function
-reads one element, `GROUP BY arr` groups by element and `MIN(arr)` is the smallest element; a
-`PARTITION BY` over it is read as the earlier versions read it. `ARRAY_AGG(x)` answers
-`ARRAY<x's type>`.
+reads one element, `GROUP BY arr` groups by element and `MIN(arr)` is the smallest element.
+`ARRAY_AGG(x)` answers `ARRAY<x's type>`.
+
+A window `PARTITION BY` over a column declared `ARRAY<X>`, or over a field of a list of objects
+(`items.sku`, `object` or `nested` alike), is refused with a 400 that names the column:
+Elasticsearch puts a document in the partition of each of its values, where SQL partitions it by
+the whole list, so no answer would be SQL's. Partition by a scalar column, or group the elements
+with `GROUP BY` (earlier versions answered NULL windows, or counted each element apart).
 
 ## ORDER BY
 
@@ -2047,7 +2052,12 @@ Notes:
 
 - `PARTITION BY` defines the grouping key.
 - `ORDER BY` inside `OVER` defines the window ordering.
-- `LIMIT` inside `ARRAY_AGG` restricts the collected values.
+- `LIMIT n` inside the `OVER` clause of `ARRAY_AGG` answers the first n values, in the window's
+  `ORDER BY`; n runs from 1 to the source's `index.max_inner_result_window` (100 by default), and
+  a value outside that range is refused before the statement runs. Without it, `ARRAY_AGG` answers
+  every value of its partition, or fails when the partition holds more values than Elasticsearch
+  returns (see [ARRAY_AGG](functions_aggregate.md#function-array_agg)). The statement's own `LIMIT`
+  limits the rows, never the list.
 - `ARRAY_AGG(x)` is typed `ARRAY<x's type>` (*since `0.25.0`*; it was typed as `x`): `DESCRIBE`,
   the result schema and a `CREATE TABLE … AS SELECT` column (`_meta` `ARRAY<KEYWORD>`, mapped
   `keyword`) all read the list. Beside a scalar column in a set operation it is refused.

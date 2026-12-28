@@ -229,15 +229,23 @@ class ElementViewTwinSpec extends AnyFlatSpec with Matchers {
     first.select.fields.head.identifier.reportedType shouldBe SQLTypes.Array(SQLTypes.Int)
   }
 
-  it should "type a window PARTITION BY over an ARRAY<X> column as 0.24.0 read it (A-28)" in {
+  // TF-2d (D5, A-1, A-5) -- SCHEMA-6's A-28 read such a level as read (`ANY`): every window came
+  // back NULL. The statement is now refused before any reader runs, and every level, a window's
+  // too, is keyed by the element type Elasticsearch buckets
+  it should "refuse a window PARTITION BY over an ARRAY<X> column, keying every level by its element (R1)" in {
     val t = schema(SQLTypes.Array(SQLTypes.Int))
     val windowed = Parser("SELECT g, COUNT(*) OVER (PARTITION BY c) AS n FROM t") match {
       case Right(s: SingleSearch) => s.update(Some(t))
       case other                  => fail(s"$other")
     }
+    windowed.validateResolved() shouldBe Left(
+      "PARTITION BY c is not supported: the column is declared ARRAY<INT>, and Elasticsearch " +
+      "partitions a document by each of its values where SQL partitions it by the whole list. " +
+      "Partition by a scalar column, or group the elements with GROUP BY c."
+    )
     val level = windowed.windowFunctions.flatMap(_.buckets).head
-    MultiSearch.partitionType(level).sqlType shouldBe SQLTypes.Any
-    MultiSearch.levelType(windowed, level).sqlType shouldBe SQLTypes.Any
+    MultiSearch.partitionType(level).sqlType shouldBe SQLTypes.Int
+    MultiSearch.levelType(windowed, level).sqlType shouldBe SQLTypes.Int
     MultiSearch.bucketType(level).sqlType shouldBe SQLTypes.Int
     val grouped = Parser("SELECT c, COUNT(*) AS n FROM t GROUP BY c") match {
       case Right(s: SingleSearch) => s.update(Some(t))

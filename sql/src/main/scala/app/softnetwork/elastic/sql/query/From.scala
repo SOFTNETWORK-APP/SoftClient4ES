@@ -17,7 +17,7 @@
 package app.softnetwork.elastic.sql.query
 
 import app.softnetwork.elastic.sql.operator.{AND, EQ}
-import app.softnetwork.elastic.sql.schema.Schema
+import app.softnetwork.elastic.sql.schema.{mergedInnerResultWindow, Schema}
 import app.softnetwork.elastic.sql.{
   asString,
   renderName,
@@ -1125,7 +1125,8 @@ object NestedElements {
     * default for that setting, the most a nested `inner_hits` may return unless it is raised. Left
     * unset, `inner_hits` returns its own default of 3, and a five-element parent answered three
     * rows with HTTP 200. There is deliberately no truncation check (lead ruling): a parent holding
-    * more elements returns the first 100.
+    * more elements returns the first 100. Also the values an `ARRAY_AGG` asks for over a source
+    * that does not set the setting (TF-2d), and a ranking window's default `top_hits` size.
     */
   val DefaultInnerHitsSize: Int = 100
 
@@ -1138,15 +1139,34 @@ object NestedElements {
     * [[DefaultInnerHitsSize]], or the index's own `index.max_inner_result_window` when it is set
     * LOWER — Elasticsearch refuses an `inner_hits` block asking for more than that setting, so the
     * whole statement would fail. Read from the schema core attaches before rendering
-    * (`SearchApi.resolveWithSchema`, #306); with no schema, or no readable positive setting,
-    * [[DefaultInnerHitsSize]]. A higher setting is not followed.
+    * (`SearchApi.resolveWithSchema`, #306) through [[maxInnerResultWindow]] -- over an index
+    * pattern, the smallest setting of its members (TF-2d A-11) --; with no schema, or no readable
+    * positive setting, [[DefaultInnerHitsSize]]. A higher setting is not followed.
     */
   def innerHitsSize(schema: Option[Schema]): Int =
-    schema
-      .flatMap(_.settings.get(MaxInnerResultWindowSetting))
+    maxInnerResultWindow(schema).fold(DefaultInnerHitsSize)(math.min(DefaultInnerHitsSize, _))
+
+  /** TF-2d (A-8) -- THE read of the source's `index.max_inner_result_window`, uncapped (#292): the
+    * index's own setting (`Table.settings`, a positive number), else, over an index pattern or a
+    * comma list, the smallest its members set (`schema.mergedInnerResultWindow`: the members'
+    * settings never reach the merged table's). `None` with no schema, for a source no member of
+    * which sets it, and for a `_field_caps` source, whose settings are unknown.
+    *
+    * Its readers: an UNNEST's inner hits ([[innerHitsSize]], which follows only a LOWER setting,
+    * #406), an `ARRAY_AGG`'s default size (`ArrayAgg.defaultSize`, raised or lowered) and the
+    * ceiling of its inline LIMIT (`SingleSearch.validateResolved`). Read once per schema
+    * (`Table.innerResultWindow`, memoised on the immutable table).
+    */
+  def maxInnerResultWindow(schema: Option[Schema]): Option[Int] =
+    schema.flatMap(_.innerResultWindow)
+
+  /** [[maxInnerResultWindow]] of `table`, computed: what `Table.innerResultWindow` memoises. */
+  private[elastic] def innerResultWindowOf(table: Schema): Option[Int] =
+    table.settings
+      .get(MaxInnerResultWindowSetting)
       .flatMap(v => Try(String.valueOf(v.value).trim.toInt).toOption)
       .filter(_ > 0)
-      .fold(DefaultInnerHitsSize)(math.min(DefaultInnerHitsSize, _))
+      .orElse(mergedInnerResultWindow(table))
 
   /** Whether `schema` maps `path` (the full dotted path) as `nested`. Over an index pattern or list
     * the schema is the members' merge: a path one member maps keeps that member's type, and members

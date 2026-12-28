@@ -93,8 +93,6 @@ private[client] final class HitReading(
   private[client] val instants: java.util.HashMap[String, String],
   private[client] val listPaths: java.util.HashMap[String, Array[HitReading.ListPath]] =
     new java.util.HashMap[String, Array[HitReading.ListPath]](),
-  private[client] val asReadKeys: java.util.HashMap[String, String] =
-    new java.util.HashMap[String, String](),
   private[client] val document: Boolean = false,
   private[client] val storedText: Boolean = false
 ) {
@@ -817,8 +815,8 @@ private[client] object HitReading {
         )
     }
     // SCHEMA-2b (B7 a) -- each plain PARTITION BY column of the window statement: read by the type
-    // its key is read with (`MultiSearch.bucketType`), a DATE / TIME one exactly (A-23), and kept
-    val asReadKeys = new java.util.HashMap[String, String]()
+    // its key is read with (`MultiSearch.bucketType`), a DATE / TIME one exactly (A-23), and kept.
+    // TF-2d (D5, A-1) -- a column declared ARRAY is no such column: `validateResolved` refuses it
     val carriedKeys: Seq[String] =
       if (single.schema.isEmpty) Nil
       else
@@ -833,11 +831,6 @@ private[client] object HitReading {
             val t = MultiSearch.partitionType(b)
             t.sqlType match {
               case SQLTypes.Date | SQLTypes.Time => source.put(name, readers.exact(name, t))
-              // SCHEMA-6 (A-28) -- an `ARRAY` partition column is read as read, as 0.24.0 read it;
-              // selected, it keeps its own reader and its partition value is read as read under
-              // its own row key, the one the join reads (`PartitionKeys.of`)
-              case _ if MultiSearch.arrayLevel(b) && source.containsKey(name) =>
-                asReadKeys.put(name, PartitionKeys.asReadKey(name))
               case _ => if (!source.containsKey(name)) put(name, t, keepUnder(name))
             }
             Some(name)
@@ -888,8 +881,7 @@ private[client] object HitReading {
     // normalizer -- an UNNEST its WHERE filters per element included (`UnnestScope.rowExplosion`)
     val keep: Set[String] = Set(ElasticConversion.DocumentIdField) ++
       single.nestedHitsMappings.keySet ++ UnnestScope.rowExplosion(single).keySet ++ carriedKeys ++
-      instantKeys.values().toArray(new Array[String](0)) ++
-      asReadKeys.values().toArray(new Array[String](0))
+      instantKeys.values().toArray(new Array[String](0))
     // a flat dotted key folded under `*` (rare): its reader built once per path, on first use
     val flatCache = new java.util.concurrent.ConcurrentHashMap[String, JsonNode => Any]()
     val flatReaders: String => JsonNode => Any = path => {
@@ -916,7 +908,6 @@ private[client] object HitReading {
       flatReaders,
       instantKeys,
       listPaths,
-      asReadKeys,
       document,
       document && single.schema.isDefined
     )

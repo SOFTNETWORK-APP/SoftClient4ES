@@ -504,11 +504,6 @@ private[client] object PartitionKeys {
   def of(request: SingleSearch, context: ConversionContext): PartitionKeys = {
     val partitions = request.windowFunctions.flatMap(wf => wf.partitionBy.zip(wf.buckets))
     val names = partitions.map(_._1.aliasOrName).distinct.toArray
-    // SCHEMA-6 (A-28) -- the base side of a selected ARRAY partition column: its value as read
-    val asRead: java.util.HashMap[String, String] = context match {
-      case s: SchemaColumns => s.reading.asReadKeys
-      case _                => null
-    }
     val instants: java.util.HashMap[String, String] = context match {
       case s: SchemaColumns => s.reading.instants
       case _                => null
@@ -516,12 +511,11 @@ private[client] object PartitionKeys {
     // the base side of an instant column reads its doc value's key; the cache side, whose reading
     // holds no instant, reads the name, under which its key reader put the bucket's instant
     val rowKeys: Array[String] =
-      if (((instants eq null) || instants.isEmpty) && ((asRead eq null) || asRead.isEmpty)) names
+      if ((instants eq null) || instants.isEmpty) names
       else
         names.map { name =>
-          val key = if (instants eq null) null else instants.get(name)
-          val asReadKey = if ((key ne null) || (asRead eq null)) null else asRead.get(name)
-          if (key ne null) key else if (asReadKey ne null) asReadKey else name
+          val key = instants.get(name)
+          if (key ne null) key else name
         }
     val keyOf = new Array[Any => Any](names.length)
     if (context.isInstanceOf[SchemaColumns]) {
@@ -629,12 +623,6 @@ private[client] object PartitionKeys {
     * column's name, and dropped by the final projection.
     */
   private[client] def instantKey(name: String): String = "\u0000instant:" + name
-
-  /** SCHEMA-6 (A-28) -- the base row key a selected `ARRAY` partition column's value is read under
-    * AS READ (0.24.0's reading, the one its window aggregation key has), beside the column's typed
-    * value: led by a NUL, so no column's name, and dropped by the final projection.
-    */
-  private[client] def asReadKey(name: String): String = "\u0000asread:" + name
 
   /** The instant of a base row's `epoch_millis` doc value (a one-element array of its text): the
     * epoch milliseconds' decimal text, the spelling of [[AggregateReading]] 's instant key -- any

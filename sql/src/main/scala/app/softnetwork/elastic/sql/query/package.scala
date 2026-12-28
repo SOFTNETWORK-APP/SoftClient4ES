@@ -41,6 +41,8 @@ import app.softnetwork.elastic.sql.operator.{
 }
 import app.softnetwork.elastic.sql.operator.math.ArithmeticExpression
 import app.softnetwork.elastic.sql.schema.{
+  keyFamily,
+  mixedMappings,
   nestedArrayRefusal,
   sqlConfig,
   validateScriptReferences,
@@ -59,7 +61,7 @@ import app.softnetwork.elastic.sql.schema.{
 }
 import app.softnetwork.elastic.sql.function.{BinaryFunction, FunctionChain, FunctionUtils}
 import app.softnetwork.elastic.sql.function.cond.{functionsOf, Case, NumericReducer}
-import app.softnetwork.elastic.sql.function.aggregate.WindowFunction
+import app.softnetwork.elastic.sql.function.aggregate.{ArrayAgg, WindowFunction}
 import app.softnetwork.elastic.sql.function.time.DateDiff
 import app.softnetwork.elastic.sql.policy.{EnrichPolicy, EnrichPolicyType}
 import app.softnetwork.elastic.sql.serialization._
@@ -3005,6 +3007,10 @@ package object query {
       // resolved, and rule (b) could not see it (`temporalScriptLevelOf`).
       having.map(_.unrepresentable).getOrElse(Nil).headOption.map(u => Left(u.message)).getOrElse {
         typeErrors.headOption
+          // TF-2d (D4, R6) -- an ARRAY_AGG's inline LIMIT above what the source returns
+          .orElse(windowLimitRefusal)
+          // TF-2d (D5, D6; R1, R2) -- a window PARTITION BY level with no faithful key
+          .orElse(partitionKeyRefusal)
           .orElse(fractionalIntegerKeyComparison)
           .orElse(temporalScriptKeyFilter)
           .orElse(namelessKeyRouteRefusal)
@@ -3020,6 +3026,89 @@ package object query {
           .orElse(UnnestScope.elementConversionRefusal(this))
           .map(Left(_))
           .getOrElse(Right(()))
+      }
+
+    /** TF-2d (D4, R6; lead A-2, A-7, A-9) -- the first `ARRAY_AGG` whose inline `LIMIT n` asks for
+      * more values than Elasticsearch returns from this statement's source: its
+      * `index.max_inner_result_window` (`NestedElements.maxInnerResultWindow`, raised or lowered),
+      * else 100. Elasticsearch refuses such a `top_hits` at the first fetch.
+      *
+      * Only once the schema is attached -- the setting is the source's -- and never over a
+      * `_field_caps` source, whose settings are unknown (A-9): its first fetch decides. A
+      * statement's LIMIT is never a list's (D1), so it is never refused here.
+      */
+    private def windowLimitRefusal: Option[String] =
+      schema.filterNot(_.tableType == TableType.FieldCapabilities).flatMap { table =>
+        val ceiling = table.innerResultWindow.getOrElse(NestedElements.DefaultInnerHitsSize)
+        windowFunctions.iterator
+          .collect { case a: ArrayAgg => a }
+          .collectFirst { case a if a.limit.exists(_.limit > ceiling) => a -> a.limit.get.limit }
+          .map { case (a, n) =>
+            s"ARRAY_AGG(${a.identifier.sql}) OVER (… LIMIT $n) asks for more than $ceiling " +
+              s"values per partition, the most Elasticsearch returns for ${table.name} " +
+              s"(index.${NestedElements.MaxInnerResultWindowSetting})."
+          }
+      }
+
+    /** TF-2d (D4; lead A-3, A-10) -- an `ARRAY_AGG` whose inline `LIMIT n` asks for fewer than one
+      * value (`LIMIT 0`, `LIMIT -1`): refused when the statement is parsed, as no type decides it.
+      * A ranking window's LIMIT is not judged here (it answers its default).
+      */
+    private lazy val limitBelowOne: Either[String, Unit] =
+      windowFunctions.iterator
+        .collect { case a: ArrayAgg => a }
+        .collectFirst { case a if a.limit.exists(_.limit < 1) => a -> a.limit.get.limit } match {
+        case Some((a, n)) =>
+          Left(
+            s"ARRAY_AGG(${a.identifier.sql}) OVER (… LIMIT $n) must ask for at least 1 value per " +
+            "partition. Write LIMIT 1 or more, or remove the LIMIT."
+          )
+        case None => Right(())
+      }
+
+    /** TF-2d (D5, D6; R1, R2) -- the first window `PARTITION BY` level of this RESOLVED statement
+      * that has no faithful Elasticsearch partition key, as the 400 that names it:
+      *   - R1: its key is a list as projected -- a column declared `ARRAY`
+      *     (`MultiSearch.arrayLevel`) or a field under a list of objects
+      *     (`MultiSearch.listedPath`): Elasticsearch puts a document in the partition of each of
+      *     its values, where SQL partitions it by the whole list (`MultiSearch.listLevelRefusal`);
+      *   - R2: the indices of its source map its column in more than one family of `terms` keys
+      *     (`schema.keyFamily`: number, `ip`, string), which Elasticsearch does not merge into one
+      *     key (`schema.mixedMappings`, written by the merge of a pattern's members).
+      *
+      * Not judged: a GROUP BY level (A-27, element grouping), a function over the column (its key
+      * is the function's), an UNNEST element field (one element per row), and any statement with no
+      * schema attached (the lead's rule 4).
+      */
+    private[elastic] def partitionKeyRefusal: Option[String] =
+      schema.flatMap { table =>
+        windowFunctions.iterator
+          .flatMap(_.buckets)
+          .map(b => MultiSearch.listLevelRefusal(b).orElse(mixedLevelRefusal(table, b)))
+          .collectFirst { case Some(reason) => reason }
+      }
+
+    /** R2 ([[partitionKeyRefusal]]) on the window level `b` over `table`. */
+    private def mixedLevelRefusal(table: Schema, b: Bucket): Option[String] =
+      b.identifier match {
+        // a single index, or members that agree on every type, carry no mixed path: nothing read
+        case _ if table.mergedMappingTypes.isEmpty => None
+        case g: GenericIdentifier if g.functions.isEmpty && !g.nested =>
+          g.col.flatMap { c =>
+            val types = mixedMappings(table, MultiSearch.fullPath(c))
+            if (types.iterator.map(keyFamily).toSet.size > 1) {
+              val sorted = types.toSeq.sorted
+              val listed =
+                if (sorted.size == 1) sorted.head
+                else s"${sorted.init.mkString(", ")} and ${sorted.last}"
+              Some(
+                s"PARTITION BY ${g.sql} is not supported over '${table.name}': its indices map " +
+                s"the column as $listed, so Elasticsearch has no single partition key for it. " +
+                "Partition by another column, or query the indices separately."
+              )
+            } else None
+          }
+        case _ => None
       }
 
     /** Every TYPE refusal of this RESOLVED statement, by name, in clause order.
@@ -3108,6 +3197,8 @@ package object query {
         _ <- having.map(_.validate()).getOrElse(Right(()))
         _ <- orderBy.map(_.validate()).getOrElse(Right(()))
         _ <- limit.map(_.validate()).getOrElse(Right(()))
+        // TF-2d (A-3, A-10) -- an ARRAY_AGG's inline LIMIT below 1: no type decides it
+        _ <- limitBelowOne
         // Story IDENT-5 -- a function over an UNNEST column that Elasticsearch evaluates against a
         // document that does not hold the column (a SELECT script field, a WHERE leaf with no
         // nested carrier) answered HTTP 200 with the RAW value, a NULL or zero rows. Refused here,
@@ -4336,17 +4427,59 @@ package object query {
     private[elastic] def bucketType(b: Bucket): SetOperationType =
       identifierType(b.identifier, element = true)
 
-    /** SCHEMA-6 (A-28) -- the type of the key of a window's PARTITION BY level `b`, read by every
-      * window-level consumer: `ANY` (read as read, as 0.24.0 read every list) when `b`'s column is
-      * declared `ARRAY` -- Elasticsearch puts a several-valued document in several partitions and
-      * DuckDB in one, so core answers neither --, else [[bucketType]].
+    /** The type of the key of a window's PARTITION BY level `b`, read by every window-level
+      * consumer: [[bucketType]]. TF-2d (D5, A-1, A-5) -- a level whose column is declared `ARRAY`
+      * (SCHEMA-6 A-28 read it as read, `ANY`) is refused by `SingleSearch.validateResolved`
+      * ([[listLevelRefusal]]) before any reader runs, and with no schema attached no column is
+      * declared one.
       */
-    private[elastic] def partitionType(b: Bucket): SetOperationType =
-      if (arrayLevel(b)) SetOperationType(SQLTypes.Any) else bucketType(b)
+    private[elastic] def partitionType(b: Bucket): SetOperationType = bucketType(b)
 
-    /** Whether the column of the aggregation level `b` is declared `ARRAY` (SCHEMA-6 A-28). */
+    /** Whether the column of the aggregation level `b` is declared `ARRAY` (SCHEMA-6 A-28): R1's
+      * decision for a declared list ([[listLevelRefusal]]).
+      */
     private[elastic] def arrayLevel(b: Bucket): Boolean =
       declaredOperandType(b.identifier).isInstanceOf[SQLArray]
+
+    /** TF-2d (D5, R1; reverses SCHEMA-6 A-28) -- why the window PARTITION BY level `b` has no
+      * faithful Elasticsearch key, when its key is a LIST as projected: Elasticsearch puts a
+      * document in the partition of each of its values, where SQL partitions it by the whole list.
+      *   - a column declared `ARRAY` ([[arrayLevel]], refused by declaration, A-5);
+      *   - a field under a list of objects ([[listedPath]], `object` or `nested` alike, A-181),
+      *     which [[arrayLevel]] does not see. `None` for any other level. The 400 names the level
+      *     and its declaration.
+      */
+    private[elastic] def listLevelRefusal(b: Bucket): Option[String] = {
+      val id = b.identifier
+      // built only for a refused level
+      def partition = s"PARTITION BY ${id.sql} is not supported"
+      def why =
+        "and Elasticsearch partitions a document by each of its values where SQL partitions it " +
+        "by the whole list."
+      if (arrayLevel(b))
+        Some(
+          s"$partition: the column is declared ${declaredOperandType(id).typeId}, $why Partition " +
+          s"by a scalar column, or group the elements with GROUP BY ${id.sql}."
+        )
+      else if (listedPath(id)) {
+        val list = id match {
+          case g: GenericIdentifier => g.col.flatMap(listAncestorOf).map(fullPath)
+          case _                    => None
+        }
+        Some(
+          s"$partition: the column is a field of the list of objects ${list.getOrElse(id.sql)}, " +
+          s"$why Partition by a scalar column."
+        )
+      } else None
+    }
+
+    /** The nearest ancestor of `c` that is a list of objects (`Column.listOfObjects`). */
+    private def listAncestorOf(c: Column): Option[Column] =
+      c.struct.flatMap(p => if (p.listOfObjects) Some(p) else listAncestorOf(p))
+
+    /** The dotted path of `c` from its table's top level, through the ancestors `update` links. */
+    private[elastic] def fullPath(c: Column): String =
+      c.struct.fold(c.name)(p => s"${fullPath(p)}.${c.name}")
 
     /** The key type of the aggregation level `b` of `s`: a GROUP BY level's [[bucketType]], a
       * window level's [[partitionType]] (SCHEMA-6 A-28).

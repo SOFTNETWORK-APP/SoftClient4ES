@@ -3169,6 +3169,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       SelectStatement(topHits)
     val query = select.query
     println(query)
+    // TF-2d (D1) -- `employees`' top_hits asks for 100 values (the default
+    // `index.max_inner_result_window`), never the statement's LIMIT 1000, which Elasticsearch refused
     query shouldBe
     """{
         |  "query": {
@@ -3227,7 +3229,7 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |        },
         |        "employees": {
         |          "top_hits": {
-        |            "size": 1000,
+        |            "size": 100,
         |            "sort": [
         |              {
         |                "hire_date": {
