@@ -174,24 +174,32 @@ class HavingFunctionEmissionSpec extends AnyFlatSpec with Matchers {
   // ---------------------------------------------------------------------------------------------
 
   "COALESCE over an aggregate" should "emit a bucket_selector reading the published metric" in {
-    queryOf(group + "COALESCE(COUNT(*), 0) > 1") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
-      terms,
-      ""","aggs":{"c":{"value_count":{"field":"_index"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c"},""",
-      """"script":{"source":"(params.c != null ? params.c : 0) > 1"}}}}}}}"""
-    ).mkString
+    queryOf(group + "COALESCE(COUNT(*), 0) > 1") shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
+        terms,
+        ""","aggs":{"c":{"value_count":{"field":"_index"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c"},""",
+        """"script":{"source":"(params.c != null ? params.c : 0) > 1"}}}}}}}"""
+      ).mkString,
+      "status",
+      "status"
+    )
   }
 
   "GREATEST over an aggregate" should "emit a bucket_selector skipping a NULL argument" in {
     // `GREATEST(NULL, 0)` is 0 -- the docs, and WHERE: with a literal argument it is never NULL.
-    queryOf(group + "GREATEST(COUNT(*), 0) > 1") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
-      terms,
-      ""","aggs":{"c":{"value_count":{"field":"_index"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c"},""",
-      """"script":{"source":"(params.c == null ? 0 : Math.max(params.c, 0)) > 1"}}}}}}}"""
-    ).mkString
+    queryOf(group + "GREATEST(COUNT(*), 0) > 1") shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
+        terms,
+        ""","aggs":{"c":{"value_count":{"field":"_index"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c"},""",
+        """"script":{"source":"(params.c == null ? 0 : Math.max(params.c, 0)) > 1"}}}}}}}"""
+      ).mkString,
+      "status",
+      "status"
+    )
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -387,14 +395,20 @@ class HavingFunctionEmissionSpec extends AnyFlatSpec with Matchers {
   // ---------------------------------------------------------------------------------------------
 
   "an aggregate reached only through a HAVING function" should "create its aggregation" in {
-    queryOf("SELECT status FROM t GROUP BY status HAVING GREATEST(COUNT(*), 0) > 1") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
-      terms,
-      ""","aggs":{"count_all":{"value_count":{"field":"_index"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_all":"count_all"},""",
-      """"script":{"source":"(params.count_all == null ? 0 : """,
-      """Math.max(params.count_all, 0)) > 1"}}}}}}}"""
-    ).mkString
+    queryOf(
+      "SELECT status FROM t GROUP BY status HAVING GREATEST(COUNT(*), 0) > 1"
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
+        terms,
+        ""","aggs":{"count_all":{"value_count":{"field":"_index"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"count_all":"count_all"},""",
+        """"script":{"source":"(params.count_all == null ? 0 : """,
+        """Math.max(params.count_all, 0)) > 1"}}}}}}}"""
+      ).mkString,
+      "status",
+      "status"
+    )
   }
 
   it should "create it inside a NESTED relation too" in {
@@ -403,14 +417,18 @@ class HavingFunctionEmissionSpec extends AnyFlatSpec with Matchers {
     queryOf(
       "SELECT e.name FROM t JOIN UNNEST(t.emails) AS e GROUP BY e.name " +
       "HAVING GREATEST(COUNT(e.address), 0) > 1"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"e":{"nested":{"path":"emails"},""",
-      """"aggs":{"e.name":{"terms":{"field":"emails.name","size":65536,"min_doc_count":1},""",
-      """"aggs":{"count_e_address":{"value_count":{"field":"emails.address"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_e_address":"count_e_address"},""",
-      """"script":{"source":"(params.count_e_address == null ? 0 : """,
-      """Math.max(params.count_e_address, 0)) > 1"}}}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"e":{"nested":{"path":"emails"},""",
+        """"aggs":{"e.name":{"terms":{"field":"emails.name","size":65536,"min_doc_count":1},""",
+        """"aggs":{"count_e_address":{"value_count":{"field":"emails.address"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"count_e_address":"count_e_address"},""",
+        """"script":{"source":"(params.count_e_address == null ? 0 : """,
+        """Math.max(params.count_e_address, 0)) > 1"}}}}}}}}}"""
+      ).mkString,
+      "e.name",
+      "emails.name"
+    )
   }
 
   "an aggregate reached only through the RIGHT operand" should "create and guard its aggregation" in {
@@ -418,19 +436,23 @@ class HavingFunctionEmissionSpec extends AnyFlatSpec with Matchers {
     // no `max_x` aggregation existed -- so Elasticsearch ran `Math.abs(null)`.
     queryOf(
       "SELECT status, COUNT(*) AS c FROM t GROUP BY status HAVING COUNT(*) > GREATEST(MAX(x), 0)"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
-      terms,
-      ""","aggs":{"c":{"value_count":{"field":"_index"}},"max_x":{"max":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c","max_x":"max_x"},""",
-      """"script":{"source":"(params.c == null ? false : (params.c > (""",
-      """((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? 0 : Math.max(""",
-      """((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)), 0))))"}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
+        terms,
+        ""","aggs":{"c":{"value_count":{"field":"_index"}},"max_x":{"max":{"field":"x"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c","max_x":"max_x"},""",
+        """"script":{"source":"(params.c == null ? false : (params.c > (""",
+        """((def) (params.max_x == null""",
+        """ || Double.isNaN(params.max_x)""",
+        """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? 0 : Math.max(""",
+        """((def) (params.max_x == null""",
+        """ || Double.isNaN(params.max_x)""",
+        """ || Double.isInfinite(params.max_x) ? null : params.max_x)), 0))))"}}}}}}}"""
+      ).mkString,
+      "status",
+      "status"
+    )
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -577,7 +599,7 @@ class HavingFunctionEmissionSpec extends AnyFlatSpec with Matchers {
     ((Seq("a.*"), Seq("b", "x")))
   }
 
-  "a HAVING key IS NOT NULL" should "send no key filter: a level builds no NULL group" in {
+  "a HAVING key IS NOT NULL" should "send no key filter: the level's NULL group is dropped" in {
     keyLists(group + "status IS NOT NULL") shouldBe ((Nil, Nil))
     valuesOf(mapper.readTree(queryOf(group + "status IS NOT NULL")), "bucket_selector") shouldBe
     empty
@@ -589,23 +611,28 @@ class HavingFunctionEmissionSpec extends AnyFlatSpec with Matchers {
     valuesOf(withCount, "bucket_selector") should have size 1
   }
 
-  "a GROUP BY level" should "be emitted without a NULL group, as Bucket.hasNullBucket states" in {
-    // `HAVING <key> IS NOT NULL` is answered as TRUE on every group, with no key filter, because
-    // a level builds no bucket for a NULL key (`Bucket.hasNullBucket` = false). A fix that emits
-    // the NULL group (`missing` on the level) must flip that premise: this row fails first.
+  "a GROUP BY level" should "be emitted with its NULL group exactly where nullGroups keeps it" in {
+    // TF-2c (D6): `HAVING <key> IS NOT NULL` is answered as TRUE on every group, with no key
+    // filter, because the leaf drops the level's NULL group (`SingleSearch.nullGroupOf`): nothing
+    // is emitted for it. A level that keeps it is emitted with a keyed `filters` sibling (D1),
+    // never with a `missing` key on the level, which would merge it with "" or 0.
     Seq(
-      "SELECT status, COUNT(*) AS c FROM t GROUP BY status",
-      "SELECT UPPER(status) AS k, COUNT(*) AS c FROM t GROUP BY UPPER(status)",
-      "SELECT status, COUNT(*) AS c FROM t GROUP BY status HAVING status IS NOT NULL"
-    ).foreach { sql =>
+      "SELECT status, COUNT(*) AS c FROM t GROUP BY status"                           -> true,
+      "SELECT UPPER(status) AS k, COUNT(*) AS c FROM t GROUP BY UPPER(status)"        -> true,
+      "SELECT status, COUNT(*) AS c FROM t GROUP BY status HAVING status IS NOT NULL" -> false
+    ).foreach { case (sql, kept) =>
       withClue(sql) {
         val ss = Parser(sql) match {
           case Right(s: SingleSearch) => s
           case other                  => fail(s"expected a SingleSearch, got $other")
         }
-        val levels = valuesOf(mapper.readTree(queryOf(sql)), "terms")
+        val level = ss.buckets.head
+        ss.nullGroupOf(level) shouldBe (if (kept) NullGroup.Keep else NullGroup.Drop)
+        val body = mapper.readTree(queryOf(sql))
+        val levels = valuesOf(body, "terms")
         levels should not be empty
-        levels.foreach(_.has("missing") shouldBe ss.buckets.head.hasNullBucket)
+        levels.foreach(_.has("missing") shouldBe false)
+        body.path("aggs").has(NullGroup.siblingOf(level.name)) shouldBe kept
       }
     }
   }

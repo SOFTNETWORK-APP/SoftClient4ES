@@ -77,6 +77,14 @@ class JavaClientExtendedStatsEmissionSpec extends AnyWordSpec with Matchers {
 
   private val partition = """"terms":{"field":"id","size":65536,"min_doc_count":1}"""
 
+  /** TF-2c -- the NULL group of the `id` level, right after it: a keyed `filters` aggregation of
+    * the documents with no `id`, holding a copy of the level's sub-aggregations `aggs` (its name
+    * led by a NUL, escaped in the JSON body).
+    */
+  private def nullGroupOfId(aggs: String): String =
+    ",\"" + "\\" + "u0000null:id\":{\"filters\":{\"filters\":{\"null\":" +
+    """{"bool":{"must_not":[{"exists":{"field":"id"}}]}}""" + "}}" + ",\"aggs\":" + aggs + "}"
+
   /** The script of every ScriptedExtendedStatsAggregation marker in the aggregation tree. */
   private def markerScriptsOf(aggs: Iterable[AbstractAggregation]): Seq[String] =
     aggs.toSeq.flatMap {
@@ -90,20 +98,23 @@ class JavaClientExtendedStatsEmissionSpec extends AnyWordSpec with Matchers {
     "emit the script of STDDEV over a field-derived transform (plain bind) -- issue #222" in {
       emitted(plain("STDDEV", "YEAR(createdAt)")) shouldBe
       s"""{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{$partition,""" +
-      s""""aggs":{"s":{"extended_stats":{"field":"createdAt",$yearScript}}}}}}"""
+      s""""aggs":{"s":{"extended_stats":{"field":"createdAt",$yearScript}}}}""" +
+      nullGroupOfId(s"""{"s":{"extended_stats":{"field":"createdAt",$yearScript}}}""") + "}}"
     }
 
     "emit a pure script when the transform has no raw field behind it (ABS(salary))" in {
       // Before: `"extended_stats":{}` -- neither field nor script, rejected by Elasticsearch.
       emitted(plain("VARIANCE", "ABS(salary)")) shouldBe
       s"""{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{$partition,""" +
-      s""""aggs":{"s":{"extended_stats":{$absScript}}}}}}"""
+      s""""aggs":{"s":{"extended_stats":{$absScript}}}}""" +
+      nullGroupOfId(s"""{"s":{"extended_stats":{$absScript}}}""") + "}}"
     }
 
     "emit the script on the WINDOWED bind (under the partition bucket)" in {
       emitted(windowed("STDDEV", "YEAR(createdAt)")) shouldBe
       s"""{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{$partition,""" +
-      s""""aggs":{"s":{"extended_stats":{"field":"createdAt",$yearScript}}}}}}"""
+      s""""aggs":{"s":{"extended_stats":{"field":"createdAt",$yearScript}}}}""" +
+      nullGroupOfId(s"""{"s":{"extended_stats":{"field":"createdAt",$yearScript}}}""") + "}}"
     }
 
     "emit the script for EVERY family member, plain and windowed" in {
@@ -146,7 +157,9 @@ class JavaClientExtendedStatsEmissionSpec extends AnyWordSpec with Matchers {
           withClue(s"[$sql] ") {
             val request: ElasticSearchRequest = requestToElasticSearchRequest(single(sql))
             val vetted = markerScriptsOf(request.search.aggs)
-            vetted should have size 1
+            // the level's marker, and its copy in the level's NULL group (TF-2c)
+            vetted should have size 2
+            vetted.distinct should have size 1
             val rendered = mapper.readTree(emitted(sql)).findValues("script").asScala.flatMap { s =>
               Option(s.get("source")).map(_.asText())
             }

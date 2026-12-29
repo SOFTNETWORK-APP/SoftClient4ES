@@ -590,10 +590,12 @@ private[client] object AggregateReading {
   *   - The cache side reads every level under its name, the key its window aggregation's row holds.
   *   - The base side reads a level the join COVERS under its hidden key ([[WindowJoin.partKey]]):
   *     the value its doc value or script field gave through the level's reader, the reader of its
-  *     buckets. A base row with no such value has a NULL component, which pairs with no bucket.
+  *     buckets. A base row with no such value has a NULL component, which pairs with the level's
+  *     NULL partition (TF-2c: the cache reads it, `NullGroup.siblingOf`).
   *   - It reads an UNCOVERED level under its name, as 0.25.0 read it, a name the row lacks left
-  *     out; a `TIMESTAMP` / `TIME` value truncated to the millisecond under [[SchemaColumns]] (a
-  *     bucket's `key` is milliseconds, a `_source` may hold more).
+  *     out, a NULL value [[AggregateReading.Unread]] (TF-2c, A-10); a `TIMESTAMP` / `TIME` value
+  *     truncated to the millisecond under [[SchemaColumns]] (a bucket's `key` is milliseconds, a
+  *     `_source` may hold more).
   *   - An uncovered level a computed item of the base names (A-7) is [[AggregateReading.Unread]]:
   *     its base value is the item's, never the level's, so it pairs with no bucket.
   */
@@ -615,6 +617,10 @@ private[client] final class PartitionKeys(
         if (kind == PartitionKeys.Unpairable) builder += names(i) -> AggregateReading.Unread
         else
           row.get(rowKeys(i)) match {
+            // TF-2c (D7, A-10) -- an uncovered level's NULL on the base side is `_source`'s, not
+            // what its aggregation read: it pairs with no partition, the NULL one included
+            case Some(null) if kind == PartitionKeys.UncoveredBase =>
+              builder += names(i) -> AggregateReading.Unread
             case Some(v) =>
               val keyFunction = keyOf(i)
               builder += names(i) -> (if (keyFunction eq null) v else keyFunction(v))
@@ -640,6 +646,13 @@ private[client] object PartitionKeys {
 
   /** An uncovered level a computed item of the base names (A-7): pairs with no bucket. */
   private[client] final val Unpairable = 2
+
+  /** TF-2c (A-10) -- an uncovered level on the base side: read under its name, a name the row lacks
+    * left out, a NULL value [[AggregateReading.Unread]] -- the NULL partition the cache now holds
+    * is what the level's aggregation read, never what `_source` holds (absent yet indexed: a
+    * multi-field, `copy_to`, a runtime field; null yet indexed: `null_value`).
+    */
+  private[client] final val UncoveredBase = 3
 
   private val toMillis: Any => Any = {
     case z: ZonedDateTime => z.truncatedTo(ChronoUnit.MILLIS)
@@ -673,7 +686,7 @@ private[client] object PartitionKeys {
         kinds(i) = Covered
         rowKeys(i) = WindowJoin.partKey(name)
       } else {
-        kinds(i) = AsRead
+        kinds(i) = if (base) UncoveredBase else AsRead
         rowKeys(i) = name
         if (!level.covered && schemaColumns)
           MultiSearch.partitionType(level.bucket).sqlType match {

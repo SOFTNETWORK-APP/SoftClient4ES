@@ -747,7 +747,9 @@ trait WindowPartitionJoinSpec extends AnyFlatSpecLike with ElasticDockerTestKit 
       Map(
         "t1" -> Map("s" -> "9", "v" -> "1"),
         "t2" -> Map("s" -> "18", "v" -> "2"),
-        "t3" -> Map("s" -> null, "v" -> "4"),
+        // 'abcd', over `ignore_above`, has no doc value: t3 is in the NULL partition, alone, which
+        // the window answers since TF-2c (A-2) -- as DuckDB answers the partition of 'abcd' alone
+        "t3" -> Map("s" -> "4", "v" -> "4"),
         "t4" -> Map("s" -> "9", "v" -> "8"),
         "t5" -> Map("s" -> "18", "v" -> "16")
       )

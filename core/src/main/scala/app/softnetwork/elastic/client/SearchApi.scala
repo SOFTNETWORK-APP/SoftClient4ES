@@ -1154,8 +1154,8 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     val query = elasticQuery.query
     val indices = elasticQuery.indices.mkString(",")
 
-    searchTree(elasticQuery) match {
-      case ElasticSuccess(response) =>
+    searchTreeAsSent(elasticQuery) match {
+      case ElasticSuccess((sent, response)) =>
         val aggs = toClientAggregations(aggregations)
         parsedRows(
           parseResponseTree(
@@ -1176,7 +1176,8 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
             ElasticResult.success(
               ElasticResponse(
                 sql,
-                query,
+                // the body that answered: without its NULL groups after R-2c-1's one retry
+                sent.query,
                 success.value,
                 fieldAliases,
                 aggs,
@@ -1216,7 +1217,15 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     * execution of [[singleSearchInternal]] and of a window statement's aggregation search, which
     * reads the response per root (TF-2a, D6).
     */
-  private def searchTree(elasticQuery: ElasticQuery): ElasticResult[JsonNode] = {
+  private def searchTree(elasticQuery: ElasticQuery): ElasticResult[JsonNode] =
+    searchTreeAsSent(elasticQuery).map(_._2)
+
+  /** [[searchTree]], with the request that answered: `elasticQuery`, or the same request without
+    * its NULL groups after R-2c-1's one retry ([[executeSingleSearchOrWithoutNullGroups]]).
+    */
+  private def searchTreeAsSent(
+    elasticQuery: ElasticQuery
+  ): ElasticResult[(ElasticQuery, JsonNode)] = {
     validateJson("search", elasticQuery.query) match {
       case Some(error) =>
         return ElasticResult.failure(
@@ -1238,13 +1247,13 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
       s"🔍 Searching with query \n$elasticQuery\nin indices '$indices'"
     )
 
-    failedShardsAsFailure(executeSingleSearch(elasticQuery), Some(indices)) match {
-      case ElasticSuccess(Some(response)) =>
+    executeSingleSearchOrWithoutNullGroups(elasticQuery, indices) match {
+      case (sent, ElasticSuccess(Some(response))) =>
         logger.info(
-          s"✅ Successfully executed search for query \n$elasticQuery\nin indices '$indices'"
+          s"✅ Successfully executed search for query \n$sent\nin indices '$indices'"
         )
-        ElasticResult.success(response)
-      case ElasticSuccess(_) =>
+        ElasticResult.success((sent, response))
+      case (_, ElasticSuccess(_)) =>
         val error =
           ElasticError(
             message = s"Failed to execute search for query \n$elasticQuery\nin indices '$indices'",
@@ -1253,7 +1262,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
           )
         logger.error(s"❌ ${error.message}")
         ElasticResult.failure(error)
-      case ElasticFailure(error) =>
+      case (_, ElasticFailure(error)) =>
         logger.error(
           s"❌ Failed to execute search for query \n${sql
             .getOrElse(query)}\nin indices '$indices' -> ${error.message}"
@@ -1265,6 +1274,158 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
           )
         )
     }
+  }
+
+  /** TF-2c (R-2c-1) -- `elasticQuery` executed, with the request that answered it: `elasticQuery`
+    * itself, or -- when its body carries NULL groups ([[NullGroupBodies.carries]]) and
+    * Elasticsearch refuses it with `search.max_buckets` (`SubqueryResolver.mentionsTooManyBuckets`,
+    * the ONE predicate, #292) -- the same request without them, sent ONCE and answered as 0.25.0
+    * answers it, with one WARN naming the setting once it has answered ([[answeredWithout]]). Only
+    * that failure pays the second request.
+    */
+  private def executeSingleSearchOrWithoutNullGroups(
+    elasticQuery: ElasticQuery,
+    indices: String
+  ): (ElasticQuery, ElasticResult[Option[JsonNode]]) =
+    failedShardsAsFailure(executeSingleSearch(elasticQuery), Some(indices)) match {
+      case ElasticFailure(error) if refusedForItsNullGroups(elasticQuery.query, error) =>
+        val without = withoutNullGroups(elasticQuery)
+        answeredWithout(
+          without,
+          failedShardsAsFailure(executeSingleSearch(without), Some(indices)),
+          indices
+        )
+      case result => (elasticQuery, result)
+    }
+
+  /** The async twin of [[executeSingleSearchOrWithoutNullGroups]]. A client that fails the future
+    * rather than answering an `ElasticFailure` (#224) is read the same way; any other failed future
+    * is left to the caller's own recovery.
+    */
+  private def executeSingleSearchAsyncOrWithoutNullGroups(
+    elasticQuery: ElasticQuery,
+    indices: String
+  )(implicit ec: ExecutionContext): Future[(ElasticQuery, ElasticResult[Option[JsonNode]])] = {
+    def retry(): Future[(ElasticQuery, ElasticResult[Option[JsonNode]])] = {
+      val without = withoutNullGroups(elasticQuery)
+      executeSingleSearchAsync(without).map(r =>
+        answeredWithout(without, failedShardsAsFailure(r, Some(indices)), indices)
+      )
+    }
+    executeSingleSearchAsync(elasticQuery)
+      .map(failedShardsAsFailure(_, Some(indices)))
+      .transformWith {
+        case Success(ElasticFailure(error)) if refusedForItsNullGroups(elasticQuery.query, error) =>
+          retry()
+        case Success(result) => Future.successful((elasticQuery, result))
+        case Failure(t)
+            if refusedForItsNullGroups(
+              elasticQuery.query,
+              ElasticError(message = t.getMessage, cause = Some(t))
+            ) =>
+          retry()
+        case Failure(t) => Future.failed(t)
+      }
+  }
+
+  /** Did Elasticsearch refuse `body` for the buckets its NULL groups add (R-2c-1)? */
+  private def refusedForItsNullGroups(body: String, error: ElasticError): Boolean =
+    NullGroupBodies.carries(body) && SubqueryResolver.mentionsTooManyBuckets(error)
+
+  /** `elasticQuery` without its NULL groups: the request 0.25.0 sent. */
+  private def withoutNullGroups(elasticQuery: ElasticQuery): ElasticQuery =
+    elasticQuery.copy(query = NullGroupBodies.without(elasticQuery.query))
+
+  /** `sent` -- the request without its NULL groups -- with its `result`, and R-2c-1's ONE WARN once
+    * that request has ANSWERED (R0-5): a retry refused too answers the refusal, with no WARN
+    * claiming an answer. An `_msearch` item refused as a whole (`ShardFailures.itemErrors`) is no
+    * answer either.
+    */
+  private def answeredWithout[Q](
+    sent: Q,
+    result: ElasticResult[Option[JsonNode]],
+    indices: String
+  ): (Q, ElasticResult[Option[JsonNode]]) = {
+    result match {
+      case ElasticSuccess(Some(tree)) if ShardFailures.itemErrors(tree).isEmpty =>
+        logger.warn(NullGroupBodies.warning(indices))
+      case _ =>
+    }
+    (sent, result)
+  }
+
+  /** The multi-search twin of [[executeSingleSearchOrWithoutNullGroups]]: an `_msearch` a leg of
+    * which carries NULL groups, refused with `search.max_buckets`, is sent ONCE more, every leg
+    * without them. Elasticsearch refuses it as a whole (an `ElasticFailure`), or -- the usual case
+    * -- refuses one of its ITEMS inside an answered `_msearch`: the item's `error`, which
+    * `failedShardsAsFailure` does not read (`_shards` only) and the response parser would answer as
+    * `Elasticsearch errors in multi-search` ([[refusedForItsNullGroups]] reads both).
+    */
+  private def executeMultiSearchOrWithoutNullGroups(
+    elasticQueries: ElasticQueries
+  ): (ElasticQueries, ElasticResult[Option[JsonNode]]) = {
+    val indices = elasticQueries.queries.flatMap(_.indices).distinct.mkString(",")
+    val result = failedShardsAsFailure(executeMultiSearch(elasticQueries), Some(indices))
+    if (refusedForItsNullGroups(elasticQueries, result)) {
+      val without = withoutNullGroups(elasticQueries)
+      answeredWithout(
+        without,
+        failedShardsAsFailure(executeMultiSearch(without), Some(indices)),
+        indices
+      )
+    } else (elasticQueries, result)
+  }
+
+  /** The async twin of [[executeMultiSearchOrWithoutNullGroups]]. A client that fails the future
+    * rather than answering an `ElasticFailure` (#224) is read the same way; any other failed future
+    * is left to the caller's own recovery.
+    */
+  private def executeMultiSearchAsyncOrWithoutNullGroups(
+    elasticQueries: ElasticQueries
+  )(implicit ec: ExecutionContext): Future[(ElasticQueries, ElasticResult[Option[JsonNode]])] = {
+    val indices = elasticQueries.queries.flatMap(_.indices).distinct.mkString(",")
+    def retry(): Future[(ElasticQueries, ElasticResult[Option[JsonNode]])] = {
+      val without = withoutNullGroups(elasticQueries)
+      executeMultiSearchAsync(without).map(r =>
+        answeredWithout(without, failedShardsAsFailure(r, Some(indices)), indices)
+      )
+    }
+    executeMultiSearchAsync(elasticQueries)
+      .map(failedShardsAsFailure(_, Some(indices)))
+      .transformWith {
+        case Success(result) if refusedForItsNullGroups(elasticQueries, result) => retry()
+        case Success(result) => Future.successful((elasticQueries, result))
+        case Failure(t)
+            if refusedForItsNullGroups(
+              elasticQueries,
+              ElasticFailure(ElasticError(message = t.getMessage, cause = Some(t)))
+            ) =>
+          retry()
+        case Failure(t) => Future.failed(t)
+      }
+  }
+
+  /** Every leg of `elasticQueries` without its NULL groups: the `_msearch` 0.25.0 sent. */
+  private def withoutNullGroups(elasticQueries: ElasticQueries): ElasticQueries =
+    elasticQueries.copy(queries = elasticQueries.queries.map { q =>
+      if (NullGroupBodies.carries(q.query)) q.copy(query = NullGroupBodies.without(q.query)) else q
+    })
+
+  /** Did Elasticsearch refuse `elasticQueries` -- as a whole, or one of its items -- for the
+    * buckets the NULL groups of its legs add (R-2c-1)? The refusal first (an answered `_msearch`
+    * with no failed item costs one look at each item), then whether a leg carries NULL groups.
+    */
+  private def refusedForItsNullGroups(
+    elasticQueries: ElasticQueries,
+    result: ElasticResult[Option[JsonNode]]
+  ): Boolean = {
+    val refused = result match {
+      case ElasticFailure(error) => SubqueryResolver.mentionsTooManyBuckets(error)
+      case ElasticSuccess(Some(tree)) =>
+        ShardFailures.itemErrors(tree).exists(SubqueryResolver.mentionsTooManyBuckets)
+      case _ => false
+    }
+    refused && elasticQueries.queries.exists(q => NullGroupBodies.carries(q.query))
   }
 
   /** Multi-search with Elasticsearch queries.
@@ -1304,7 +1465,6 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
         )
     }
 
-    val query = elasticQueries.queries.map(_.query).mkString("\n")
     val sql = elasticQueries.sql.orElse(
       Option(elasticQueries.queries.flatMap(_.sql).mkString("\nUNION ALL\n"))
     )
@@ -1313,11 +1473,8 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
       s"🔍 Multi-searching with query \n$elasticQueries"
     )
 
-    failedShardsAsFailure(
-      executeMultiSearch(elasticQueries),
-      Some(elasticQueries.queries.flatMap(_.indices).distinct.mkString(","))
-    ) match {
-      case ElasticSuccess(Some(response)) =>
+    executeMultiSearchOrWithoutNullGroups(elasticQueries) match {
+      case (sent, ElasticSuccess(Some(response))) =>
         logger.info(
           s"✅ Successfully executed multi-search for query \n$elasticQueries"
         )
@@ -1341,7 +1498,8 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
             ElasticResult.success(
               ElasticResponse(
                 sql,
-                query,
+                // the bodies that answered: without their NULL groups after R-2c-1's one retry
+                sent.multiQuery,
                 success.value,
                 fieldAliases,
                 aggs
@@ -1357,7 +1515,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
               )
             )
         }
-      case ElasticSuccess(_) =>
+      case (_, ElasticSuccess(_)) =>
         val error =
           ElasticError(
             message = s"Failed to execute multi-search for query \n$elasticQueries",
@@ -1365,7 +1523,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
           )
         logger.error(s"❌ ${error.message}")
         ElasticResult.failure(error)
-      case ElasticFailure(error) =>
+      case (_, ElasticFailure(error)) =>
         logger.error(
           s"❌ Failed to execute multi-search for query \n$elasticQueries\n -> ${error.message}"
         )
@@ -1491,12 +1649,11 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     val sql = elasticQuery.sql
     val query = elasticQuery.query
     val indices = elasticQuery.indices.mkString(",")
-    executeSingleSearchAsync(elasticQuery)
-      .map(failedShardsAsFailure(_, Some(indices)))
+    executeSingleSearchAsyncOrWithoutNullGroups(elasticQuery, indices)
       .flatMap {
-        case ElasticSuccess(Some(response)) =>
+        case (sent, ElasticSuccess(Some(response))) =>
           logger.info(
-            s"✅ Successfully executed asynchronous search for query \n$elasticQuery\nin indices '$indices'"
+            s"✅ Successfully executed asynchronous search for query \n$sent\nin indices '$indices'"
           )
           val aggs = toClientAggregations(aggregations)
           parsedRows(
@@ -1518,7 +1675,8 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
                 ElasticResult.success(
                   ElasticResponse(
                     sql,
-                    query,
+                    // the body that answered: without its NULL groups after R-2c-1's one retry
+                    sent.query,
                     success.value,
                     fieldAliases,
                     aggs,
@@ -1540,7 +1698,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
                 )
               )
           }
-        case ElasticSuccess(_) =>
+        case (_, ElasticSuccess(_)) =>
           val error =
             ElasticError(
               message =
@@ -1550,7 +1708,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
             )
           logger.error(s"❌ ${error.message}")
           Future.successful(ElasticResult.failure(error))
-        case ElasticFailure(error) =>
+        case (_, ElasticFailure(error)) =>
           logger.error(
             s"❌ Failed to execute asynchronous search for query \n${sql
               .getOrElse(query)}\nin indices '$indices' -> ${error.message}"
@@ -1610,20 +1768,13 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     ec: ExecutionContext,
     context: ConversionContext
   ): Future[ElasticResult[ElasticResponse]] = {
-    val query = elasticQueries.queries.map(_.query).mkString("\n")
     val sql = elasticQueries.sql.orElse(
       Option(elasticQueries.queries.flatMap(_.sql).mkString("\nUNION ALL\n"))
     )
 
-    executeMultiSearchAsync(elasticQueries)
-      .map(
-        failedShardsAsFailure(
-          _,
-          Some(elasticQueries.queries.flatMap(_.indices).distinct.mkString(","))
-        )
-      )
+    executeMultiSearchAsyncOrWithoutNullGroups(elasticQueries)
       .flatMap {
-        case ElasticSuccess(Some(response)) =>
+        case (sent, ElasticSuccess(Some(response))) =>
           logger.info(
             s"✅ Successfully executed asynchronous multi-search for query \n$elasticQueries"
           )
@@ -1648,7 +1799,8 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
                 ElasticResult.success(
                   ElasticResponse(
                     sql,
-                    query,
+                    // the bodies that answered: without their NULL groups after R-2c-1's one retry
+                    sent.multiQuery,
                     success.value,
                     fieldAliases,
                     aggs
@@ -1667,7 +1819,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
                 )
               )
           }
-        case ElasticSuccess(_) =>
+        case (_, ElasticSuccess(_)) =>
           val error =
             ElasticError(
               message = s"Failed to execute asynchronous multi-search for query \n$elasticQueries",
@@ -1675,7 +1827,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
             )
           logger.error(s"❌ ${error.message}")
           Future.successful(ElasticResult.failure(error))
-        case ElasticFailure(error) =>
+        case (_, ElasticFailure(error)) =>
           logger.error(
             s"❌ Failed to execute asynchronous multi-search for query \n$elasticQueries\n -> ${error.message}"
           )
@@ -2760,11 +2912,15 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
 
   /** True when core works on the PARSED rows of `leg` before they are its answer, as it does for
     * the same statement on its own ([[searchResolved]]): the order, the skip and the cut of a GROUP
-    * BY's groups (`GroupedRowOrder`), or one row per element of an UNNEST its WHERE filters and no
-    * column reads (`UnnestScope.rowExplosion`). Such a leg is executed through the per-leg route,
-    * which applies them by construction: the one-shot `_msearch` parse applied neither, so a leg's
-    * `LIMIT 2 OFFSET 1` over its groups answered every group, and an UNNEST leg one row per parent
-    * plus the raw inner hits.
+    * BY's groups of SEVERAL levels (`GroupedRowOrder.ofSeveralLevels`), or one row per element of
+    * an UNNEST its WHERE filters and no column reads (`UnnestScope.rowExplosion`). Such a leg is
+    * executed through the per-leg route, which applies them by construction: the one-shot
+    * `_msearch` parse applied neither, so a leg's `LIMIT 2 OFFSET 1` over its groups answered every
+    * group, and an UNNEST leg one row per parent plus the raw inner hits.
+    *
+    * TF-2c (A-9): the order of ONE level -- its OFFSET, or the place of its NULL group under a
+    * LIMIT or an aggregate ORDER BY -- is applied by the one-shot parse itself
+    * (`LegProjection.order`), so such a leg keeps its `_msearch`.
     *
     * The columns a leg declares VARCHAR are no such work: they are how the rows are READ, and every
     * leg carries its own reading into the one-shot parse ([[unionAllLegProjections]]), so a `UNION
@@ -2772,7 +2928,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     * statement.
     */
   private def legNeedsRowWork(leg: SingleSearch): Boolean =
-    GroupedRowOrder.of(leg).isDefined ||
+    GroupedRowOrder.ofSeveralLevels(leg).isDefined ||
     UnnestScope.rowExplosion(leg).keySet != leg.nestedHitsMappings.keySet
 
   /** Story 22.6 — sequential per-leg execution of a `UNION ALL` whose legs cannot all be one-shot.
@@ -3053,12 +3209,19 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
         leg.fieldAliases,
         unionAllLegFieldNames(leg, outputFields),
         leg.nestedHitsMappings,
-        // the plan that built THIS leg's request -- never one made from the merged map
-        toClientAggregations(leg.sqlAggregations),
+        // the plan that built THIS leg's request -- never one made from the merged map -- read as
+        // the leg's own search reads it: an aggregate only its ORDER BY reads is read until its
+        // rows are sorted (TF-2c, A-9)
+        toClientAggregations(GroupedRowOrder.readAggregations(leg)),
         convert,
         // ...read as THIS leg reads its rows on its own: each value by its declared type
         Some(SchemaColumns.of(leg, context, setOperationVersion)),
-        rows
+        rows,
+        // ...and its groups ordered and cut as its own search orders them (TF-2c, A-9): the order
+        // of ONE level, or the cut of its NULL groups alone (`nullGroupCut`), which sorts and skips
+        // nothing -- a leg whose rows of several levels must be sorted or skipped takes the per-leg
+        // route (`legNeedsRowWork`)
+        GroupedRowOrder.of(leg)
       )
     }
   }
@@ -3115,8 +3278,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     */
   private def enrichMaxTermsCountError(error: ElasticError): ElasticError = {
     def mentionsTerms(message: String): Boolean =
-      message != null &&
-      (message.contains("max_terms_count") || message.contains("too_many_buckets"))
+      message != null && message.contains("max_terms_count")
     // The REST high-level clients (ES 6/7) surface the per-shard root cause as SUPPRESSED
     // exceptions on an "all shards failed" wrapper, so the scan walks both chains (bounded).
     def throwableMentionsTerms(t: Throwable, depth: Int = 10): Boolean =
@@ -3124,7 +3286,12 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
       (mentionsTerms(t.getMessage) ||
       t.getSuppressed.exists(x => throwableMentionsTerms(x, depth - 1)) ||
       throwableMentionsTerms(t.getCause, depth - 1))
-    if (mentionsTerms(error.message) || error.cause.exists(t => throwableMentionsTerms(t)))
+    // TF-2c (R-2c-1, #292) -- `search.max_buckets` by the ONE predicate the subquery resolver and
+    // the NULL-group retry ask
+    if (
+      mentionsTerms(error.message) || error.cause.exists(t => throwableMentionsTerms(t)) ||
+      SubqueryResolver.mentionsTooManyBuckets(error)
+    )
       error.copy(
         // 🔴 The scan is TEXTUAL and this helper now sits on EVERY search path, so the wording has
         // to fit BOTH causes: a plain high-cardinality `GROUP BY` is the commonest way to exceed

@@ -18,7 +18,7 @@ package app.softnetwork.elastic.client
 
 import app.softnetwork.elastic.schema.Index
 import app.softnetwork.elastic.sql.parser.Parser
-import app.softnetwork.elastic.sql.query.SingleSearch
+import app.softnetwork.elastic.sql.query.{NullGroup, SingleSearch}
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -335,9 +335,79 @@ class WindowPartitionKeySpec extends AnyFlatSpec with Matchers {
     val row = baseRow(rz, """{"id": "2", "n": 2, "pz": "2024-01-31 11:30 CET"}""", fields = instant)
     row("pz") shouldBe "2024-01-31 11:30 CET"
     row(WindowJoin.partKey("pz")) shouldBe "1706697000000"
-    // a document without the doc value (no `pz`) has a NULL component: it pairs with no bucket,
-    // as on main
-    baseKey(rz, """{"id": "4", "n": 8}""") shouldBe ListMap("pz" -> null)
+    // a document without the doc value (no `pz`) has a NULL component: TF-2c, it pairs with the
+    // NULL partition the window aggregation answers (`NullGroup.siblingOf`), as DuckDB's NULL
+    // partition holds it
+    val noValue = baseKey(rz, """{"id": "4", "n": 8}""")
+    noValue shouldBe ListMap("pz" -> null)
+    samePartition(noValue, nullPartitionKey(rz, "pz", """{"doc_count": 1, "s": {"value": 8.0}}"""))
+  }
+
+  /** The cache side of a level's NULL partition: the last row of its root, read as the window route
+    * reads it (TF-2c, F1: the NULL group in its level's root).
+    */
+  private def nullPartitionKey(
+    request: SingleSearch,
+    p: String,
+    bucket: String,
+    context: ConversionContext = NativeContext
+  ): ListMap[String, Any] = {
+    val j = plan(request, context)
+    val aggRequest = aggregationRequest(request)
+    val (roots, _) = ElasticConversion.parseAggregationRoots(
+      json.readTree(
+        s"""{"hits": {"total": 1, "hits": []}, "aggregations": {"$p": {"buckets": []},
+           | ${q(NullGroup.siblingOf(p))}: {"buckets": {"null": $bucket}}}}""".stripMargin
+      ),
+      aggRequest.fieldAliases,
+      clientAggregations(aggRequest)
+    )(j.aggregationContext)
+    roots.keys.toSeq shouldBe Seq(p)
+    PartitionKeys.of(j.paths.head.levels, j.aggregationContext, base = false).of(roots(p).last)
+  }
+
+  it should "pair an UNCOVERED level's NULL with no partition, the NULL one included (TF-2c, A-10)" in {
+    // an uncovered level's base value is `_source`'s, whose NULL is not what the level's
+    // aggregation read (a multi-field, `copy_to`, `null_value`): Unread, as 0.25.0 paired it with
+    // no bucket; a value pairs as before; a name the row lacks is left out. The cache side keeps
+    // the NULL partition under NULL. A `date_histogram` level is uncovered without a schema (its
+    // field DATE_TRUNC with one is covered since TF-2e: the next case)
+    val untypedSql =
+      "SELECT id, n, COUNT(*) OVER (PARTITION BY DATE_TRUNC(pt, MONTH)) AS c FROM s2b_w"
+    val untypedTruncation = Parser(untypedSql) match {
+      case Right(s: SingleSearch) => s
+      case other                  => fail(s"[$untypedSql] expected a SingleSearch, got $other")
+    }
+    untypedTruncation.schema shouldBe None
+    Seq(
+      plan(windowStatement("pk1"), EntityContext),
+      plan(untypedTruncation)
+    ).foreach { join =>
+      val name = join.levels.head.name
+      withClue(s"$name ") {
+        join.levels.map(_.covered) shouldBe Seq(false)
+        val base = PartitionKeys.of(join.levels, EntityContext, base = true)
+        base.of(ListMap(name -> null)) shouldBe ListMap(name -> AggregateReading.Unread)
+        base.of(ListMap(name -> "a")) shouldBe ListMap(name -> "a")
+        base.of(ListMap.empty[String, Any]) shouldBe ListMap.empty[String, Any]
+        PartitionKeys
+          .of(join.levels, EntityContext, base = false)
+          .of(ListMap(name -> null)) shouldBe
+        ListMap(name -> null)
+      }
+    }
+  }
+
+  it should "pair a covered date_histogram level's NULL with the NULL partition (TF-2c, TF-2e)" in {
+    // a field DATE_TRUNC with a schema, in a covering context, is covered (TF-2e): a document
+    // without the doc value has a NULL component, equal to the cache side's NULL partition key --
+    // the pair the uncovered level above never makes
+    val rt =
+      statement("SELECT id, n, SUM(n) OVER (PARTITION BY DATE_TRUNC(pt, MONTH)) AS s FROM s2b_w")
+    plan(rt).levels.map(l => l.name -> l.covered) shouldBe Seq("pt" -> true)
+    val noValue = baseKey(rt, """{"id": "4", "n": 8}""")
+    noValue shouldBe ListMap("pt" -> null)
+    samePartition(noValue, nullPartitionKey(rt, "pt", """{"doc_count": 1, "s": {"value": 8.0}}"""))
   }
 
   it should "pair a TIME of day (tm) by its instant" in {

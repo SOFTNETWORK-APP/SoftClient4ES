@@ -189,8 +189,14 @@ Determines:
   document)
 - The documents are the rows the SELECT answers when it is run on its own: a `GROUP BY`, an
   aggregate, a `LIMIT` and a window function with a `LIMIT` are read by the one search the query
-  issues, and a `LIMIT` above `max_result_window` (10,000) is paged instead of failing. Within a
-  row:
+  issues, and a `LIMIT` above `max_result_window` (10,000) is paged instead of failing. A `GROUP
+  BY`'s `NULL` group is one of those rows (*since `0.26.0`*): into a target with a PRIMARY KEY, a
+  `GROUP BY` or aggregate SELECT answering a row whose key column is `NULL` is refused with a 400
+  naming the column, before any document is written (a document id cannot be `NULL`); filter that
+  row out (`WHERE <key> IS NOT NULL`). A target whose document id keeps a `NULL` key apart
+  (`primary_key_null_aware = true` in its `SHOW CREATE TABLE`) stores that row instead, under an
+  id of its own, and every write into it (`VALUES`, `ON CONFLICT DO UPDATE`, `COPY INTO`)
+  addresses a row with a `NULL` key column by that id. Within a row:
   - a computed column, an aggregate and a `constant_keyword` column are written as JSON scalars,
     never as one-element arrays; a computed key column therefore gives the document id `r1`, not
     `{0=r1}` or `List(r1)`;

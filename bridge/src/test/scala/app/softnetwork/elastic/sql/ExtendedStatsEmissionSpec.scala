@@ -147,7 +147,9 @@ class ExtendedStatsEmissionSpec extends AnyFlatSpec with Matchers {
 
   "the marker" should "carry the field and the transform script for a field-derived transform" in {
     val markers = markersOf(requestOf(plain("STDDEV", "YEAR(createdAt)")).search)
-    markers should have size 1
+    // TF-2c: the level's marker and its NULL group's copy of it, the same marker
+    markers should have size 2
+    markers.distinct should have size 1
     val inner = markers.head.inner
     inner.name shouldBe "s"
     inner.field shouldBe Some("createdAt")
@@ -157,7 +159,8 @@ class ExtendedStatsEmissionSpec extends AnyFlatSpec with Matchers {
   it should "carry no field for a transform with no raw field behind it (ABS(salary))" in {
     // Before the fix this shape emitted `extended_stats: {}` -- which Elasticsearch rejects.
     val markers = markersOf(requestOf(plain("VARIANCE", "ABS(salary)")).search)
-    markers should have size 1
+    markers should have size 2
+    markers.distinct should have size 1
     markers.head.inner.field shouldBe None
     markers.head.inner.script.map(_.script) shouldBe Some(
       "def param1 = (doc['salary'].size() == 0 ? null : doc['salary'].value); " +
@@ -169,9 +172,11 @@ class ExtendedStatsEmissionSpec extends AnyFlatSpec with Matchers {
     val search = requestOf(windowed("STDDEV", "YEAR(createdAt)")).search
     // Root level carries the partition terms aggregation, not the marker...
     search.aggs.collect { case m: ScriptedExtendedStatsAggregation => m } shouldBe empty
-    // ...and the marker is exactly one level below it.
+    // ...and the marker is exactly one level below it: under the partition bucket and under its
+    // NULL group (TF-2c), the same marker.
     val markers = markersOf(search)
-    markers should have size 1
+    markers should have size 2
+    markers.distinct should have size 1
     markers.head.inner.field shouldBe Some("createdAt")
     markers.head.inner.script.map(_.script) shouldBe Some(yearScript)
   }
@@ -217,16 +222,24 @@ class ExtendedStatsEmissionSpec extends AnyFlatSpec with Matchers {
 
   "a raw-field extended_stats" should "emit exactly what it emitted before (plain bind)" in {
     requestOf(plain("STDDEV", "salary")).query shouldBe
-    """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""" +
-    """"terms":{"field":"id","size":65536,"min_doc_count":1},""" +
-    """"aggs":{"s":{"extended_stats":{"field":"salary"}}}}}}"""
+    NullGroupPins.withNullGroup(
+      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""" +
+      """"terms":{"field":"id","size":65536,"min_doc_count":1},""" +
+      """"aggs":{"s":{"extended_stats":{"field":"salary"}}}}}}""",
+      "id",
+      "id"
+    )
   }
 
   it should "emit exactly what it emitted before (windowed bind)" in {
     requestOf(windowed("STDDEV", "salary")).query shouldBe
-    """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""" +
-    """"terms":{"field":"id","size":65536,"min_doc_count":1},""" +
-    """"aggs":{"s":{"extended_stats":{"field":"salary"}}}}}}"""
+    NullGroupPins.withNullGroup(
+      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""" +
+      """"terms":{"field":"id","size":65536,"min_doc_count":1},""" +
+      """"aggs":{"s":{"extended_stats":{"field":"salary"}}}}}}""",
+      "id",
+      "id"
+    )
   }
 
   it should "emit exactly what it emitted before (sqlQueryToAggregations door)" in {
@@ -239,10 +252,14 @@ class ExtendedStatsEmissionSpec extends AnyFlatSpec with Matchers {
 
   it should "leave every OTHER scripted metric untouched (MAX(YEAR(x)) still emits its script)" in {
     requestOf("SELECT id, MAX(YEAR(createdAt)) AS m FROM t GROUP BY id").query shouldBe
-    """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""" +
-    """"terms":{"field":"id","size":65536,"min_doc_count":1},""" +
-    """"aggs":{"m":{"max":{"field":"createdAt","script":{"lang":"painless",""" +
-    s""""source":"$yearScript"}}}}}}}"""
+    NullGroupPins.withNullGroup(
+      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""" +
+      """"terms":{"field":"id","size":65536,"min_doc_count":1},""" +
+      """"aggs":{"m":{"max":{"field":"createdAt","script":{"lang":"painless",""" +
+      s""""source":"$yearScript"}}}}}}}""",
+      "id",
+      "id"
+    )
   }
 }
 

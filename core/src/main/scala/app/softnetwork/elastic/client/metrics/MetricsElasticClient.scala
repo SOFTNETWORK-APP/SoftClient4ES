@@ -1292,6 +1292,40 @@ class MetricsElasticClient(
     }
   }
 
+  /** TF-2c (Amendment 2) -- measured as [[bulkWithResult]], which a core body running on this
+    * wrapper (`bulkFromFile`, `insertCheckedByQuery`) called before it took a NULL-aware key.
+    */
+  override private[client] def bulkWithResultOf[D](
+    items: Source[D, NotUsed],
+    toDocument: D => String,
+    indexKey: Option[String],
+    idKey: Option[Set[String]],
+    suffixDateKey: Option[String],
+    suffixDatePattern: Option[String],
+    update: Option[Boolean],
+    delete: Option[Boolean],
+    parentIdKey: Option[String],
+    callbacks: BulkCallbacks,
+    nullAwareKey: Boolean
+  )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    measureAsync("bulkWithResult", Some(bulkOptions.defaultIndex)) {
+      delegate.bulkWithResultOf(
+        items,
+        toDocument,
+        indexKey,
+        idKey,
+        suffixDateKey,
+        suffixDatePattern,
+        update,
+        delete,
+        parentIdKey,
+        callbacks,
+        nullAwareKey
+      )
+    }
+  }
+
   override def bulkSource[D](
     items: Source[D, NotUsed],
     toDocument: D => String,

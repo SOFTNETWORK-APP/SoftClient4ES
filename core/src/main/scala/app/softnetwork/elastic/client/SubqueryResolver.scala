@@ -241,25 +241,25 @@ object SubqueryResolver {
         .map(Right(_): Either[ElasticError, SingleSearch])
         .getOrElse(bounded(inner, node))
       column = columnNameOf(statement)
-      rows      <- run(statement, execute, node)
-      collected <- collect(rows, column, node, strict = projection.isDefined)
+      response  <- respond(statement, execute, node)
+      collected <- collect(response.results, column, node, strict = projection.isDefined)
       values = collected._1
       hadNull = collected._2
-      // A terms aggregation NEVER yields a null key (documents without the field are skipped), so
-      // a null cell on mode P can only mean the column was not produced UNDER `column` — a naming
-      // defect between `Field.outputName` and the converter's bucket key. Loud, never MatchNone.
-      _ <-
-        if (projection.isDefined && hadNull)
-          Left(
-            bad(
-              s"Subquery ${node.sql}: the projected column '$column' was not produced by the " +
-              "aggregation (naming defect, report it)"
-            )
-          )
-        else Right(())
       _ <- if (values.size > MaxTerms) Left(tooMany(values.size, node)) else Right(())
-    } yield (values, hadNull, projection.isDefined)
+    } yield (values, hadNull, projection.exists(nullGroupUnread(_, response)))
   }
+
+  /** TF-2c (D13) -- does mode P's answer leave out whether the set holds a NULL? Its terms level
+    * answers the NULL group (`NullGroup.Keep`, both bridges' `withNullGroups`), read as a row whose
+    * cell is NULL, so the answer says it -- unless the body carried no NULL group (a key the bridge
+    * cannot test for NULL) or was answered without it (R-2c-1's one retry, `response.query` the
+    * body that answered). A level whose WHERE removes the NULL group (`NullGroup.Drop`) holds no
+    * NULL.
+    */
+  private def nullGroupUnread(statement: SingleSearch, response: ElasticResponse): Boolean =
+    statement.groupBy.flatMap(_.buckets.headOption).exists { level =>
+      statement.nullGroupOf(level) == NullGroup.Keep && !NullGroupBodies.carries(response.query)
+    }
 
   private def resolveIn(
     node: InSubquery,
@@ -271,13 +271,13 @@ object SubqueryResolver {
       resolved <- valueSet(inner, node, execute, columnType)
       values = resolved._1
       hadNull = resolved._2
-      modePUsed = resolved._3
+      nullUnread = resolved._3
       // ANSI NULL rule (PD-5): a NULL among the inner values is invisible to `IN` (no row can equal
-      // it) and makes `NOT IN` UNKNOWN for EVERY row — zero rows. Mode P cannot see NULLs (terms
-      // aggregations skip missing values), so `NOT IN` probes for one explicitly.
+      // it) and makes `NOT IN` UNKNOWN for EVERY row — zero rows. Mode P reads a NULL as its terms
+      // level's NULL group (TF-2c); where that group was not read, `NOT IN` probes for one.
       nullSeen <-
         if (node.maybeNot.isEmpty || hadNull) Right(hadNull)
-        else if (modePUsed) nullProbe(inner, execute, node)
+        else if (nullUnread) nullProbe(inner, execute, node)
         else Right(false)
     } yield
       if (node.maybeNot.isDefined && nullSeen) MatchNoneCriteria()
@@ -403,18 +403,18 @@ object SubqueryResolver {
       resolved <- valueSet(inner, node, execute, columnType)
       values = resolved._1
       hadNull = resolved._2
-      modePUsed = resolved._3
+      nullUnread = resolved._3
       // Which forms need to KNOW whether the inner set carries a NULL:
       //   - every `ALL` form — a NULL makes the universal UNKNOWN for every row;
       //   - 🔴 every NEGATED form, `ANY` included. `NOT (x > ANY S)` is NOT `NOT (x > min S)` once S
       //     holds a NULL: with `S = {1, NULL}` and `x = 0` the inner is `FALSE OR UNKNOWN` =
       //     UNKNOWN, so its negation is UNKNOWN and no row matches — while `must_not(range gt 1)`
       //     would RETURN that row. A plain (un-negated) `ANY` genuinely ignores inner NULLs.
-      // Mode P cannot see a NULL (terms aggregations skip missing values), so it probes — exactly
-      // as `NOT IN` does, through the SAME helper.
+      // Where mode P did not read its NULL group (TF-2c), it probes — exactly as `NOT IN` does,
+      // through the SAME helper.
       nullSeen <-
         if (!(node.universal || node.maybeNot.isDefined) || hadNull) Right(hadNull)
-        else if (modePUsed) nullProbe(inner, execute, node)
+        else if (nullUnread) nullProbe(inner, execute, node)
         else Right(false)
       reduced <- reduceQuantified(node, values, nullSeen)
     } yield reduced
@@ -560,20 +560,38 @@ object SubqueryResolver {
     execute: Execute,
     node: SubqueryCriteria
   ): Either[ElasticError, Seq[ListMap[String, Any]]] =
+    respond(s, execute, node).map(_.results)
+
+  private def respond(
+    s: SingleSearch,
+    execute: Execute,
+    node: SubqueryCriteria
+  ): Either[ElasticError, ElasticResponse] =
     execute(s) match {
-      case ElasticSuccess(response) => Right(response.results)
+      case ElasticSuccess(response) => Right(response)
       // #184 — the inner failure keeps ITS status and cause; only the message says where it
-      // happened. Mode P's ES-side overflow on >= 7.10 is a `too_many_buckets_exception`, which is
-      // the SAME bound the resolver's own count check enforces, so the analyst sees ONE message
-      // whichever side hit it first.
+      // happened. Mode P's ES-side overflow is a `too_many_buckets_exception`: the cluster's
+      // `search.max_buckets`, the resolver's own count check's bound on a default cluster (>= 7.10)
+      // and a lower one where the setting is lowered, so its message names the setting and the
+      // limit Elasticsearch states, never a count of values (TF-2c).
       case ElasticFailure(error) =>
         if (mentionsTooManyBuckets(error)) Left(tooManyFrom(error, node))
         else Left(error.copy(message = s"Subquery ${node.sql} failed: ${error.message}"))
     }
 
-  private def mentionsTooManyBuckets(error: ElasticError): Boolean = {
+  /** Is `error` Elasticsearch's `search.max_buckets` refusal? The ONE predicate every reader asks
+    * (#292): mode P's overflow here, the bound message of `SearchApi.enrichMaxTermsCountError`, and
+    * TF-2c's one retry without the NULL groups (`NullGroupBodies`). The exception's type
+    * (`too_many_buckets_exception`) or, where a client keeps only its reason -- MEASURED on
+    * Elasticsearch 8.18.3: `search_phase_execution_exception - ; Trying to create too many buckets.
+    * Must be less than or equal to: [N] ...` --, that reason; in the message or the cause chain.
+    */
+  private[client] def mentionsTooManyBuckets(error: ElasticError): Boolean = {
     def mentions(message: String): Boolean =
-      message != null && message.contains("too_many_buckets")
+      message != null &&
+      (message.contains("too_many_buckets") || message.contains(
+        "Trying to create too many buckets"
+      ))
     def walk(t: Throwable, depth: Int): Boolean =
       t != null && depth > 0 &&
       (mentions(t.getMessage) ||
@@ -655,8 +673,39 @@ object SubqueryResolver {
       "softclient4es-arrow-extensions)."
     )
 
-  private def tooManyFrom(error: ElasticError, node: SubqueryCriteria): ElasticError =
-    tooMany(MaxTerms + 1, node).copy(cause = error.cause)
+  /** Elasticsearch's `search.max_buckets` refused the subquery's buckets: the cluster's limit, as
+    * Elasticsearch states it, which may lie below [[MaxTerms]] -- never a count of values the
+    * resolver did not see.
+    */
+  private def tooManyFrom(error: ElasticError, node: SubqueryCriteria): ElasticError = {
+    val limit = maxBucketsOf(error).fold("")(n => s" ($n)")
+    bad(
+      s"Subquery ${node.sql} returned more distinct values than the cluster's search.max_buckets" +
+      s"$limit allows. Narrow the subquery, raise search.max_buckets (a subquery answers at most " +
+      s"$MaxTerms distinct values), or rewrite the statement as a JOIN (executed by the relational " +
+      "engine, softclient4es-arrow-extensions)."
+    ).copy(cause = error.cause)
+  }
+
+  private val MaxBucketsLimit = """less than or equal to: \[(\d+)\]""".r
+
+  /** The `search.max_buckets` limit a `too_many_buckets` refusal states ("Must be less than or
+    * equal to: [N]"), in its message or its cause chain, read as [[mentionsTooManyBuckets]] reads
+    * them.
+    */
+  private def maxBucketsOf(error: ElasticError): Option[String] = {
+    def in(message: String): Option[String] =
+      Option(message).flatMap(m => MaxBucketsLimit.findFirstMatchIn(m).map(_.group(1)))
+    def walk(t: Throwable, depth: Int): Option[String] =
+      if (t == null || depth <= 0) None
+      else
+        in(t.getMessage)
+          .orElse(t.getSuppressed.iterator.map(walk(_, depth - 1)).collectFirst { case Some(n) =>
+            n
+          })
+          .orElse(walk(t.getCause, depth - 1))
+    in(error.message).orElse(error.cause.flatMap(t => walk(t, 10)))
+  }
 
   private def bad(message: String): ElasticError =
     ElasticError(message = message, statusCode = Some(400), operation = Some("subquery"))

@@ -20,7 +20,7 @@ import app.softnetwork.elastic.client.result.{ElasticFailure, ElasticSuccess}
 import app.softnetwork.elastic.client.spi.ClientLogCapture
 import app.softnetwork.elastic.schema.Index
 import app.softnetwork.elastic.sql.parser.Parser
-import app.softnetwork.elastic.sql.query.SingleSearch
+import app.softnetwork.elastic.sql.query.{NullGroup, SingleSearch}
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.{
   BooleanNode,
@@ -680,5 +680,135 @@ class WindowJoinSpec extends AnyFlatSpec with Matchers {
       aggRequest.fieldAliases,
       clientAggregations(aggRequest)
     )(join.aggregationContext)
+  }
+
+  behavior of "the window aggregation response's NULL partitions (TF-2c, D4, F1)"
+
+  /** A JSON string literal: a NULL group's NUL escaped, as Elasticsearch answers its name. */
+  private def q(text: String): String = json.writeValueAsString(text)
+
+  private def number(v: Any): Double = v.toString.toDouble
+
+  private def nullBucket(level: String, bucket: String): String =
+    s"""${q(NullGroup.siblingOf(level))}: {"buckets": {"null": $bucket}}"""
+
+  it should "join a base row with no partition value to the NULL partition (one level)" in {
+    val request = statement(b1)
+    val join = plan(request)
+    val built = caches(
+      request,
+      join,
+      s"""{"hits": {"total": 3, "hits": []}, "aggregations": {
+         | ${nullBucket("pz", """{"doc_count": 1, "s": {"value": 8.0}}""")},
+         | "pz": {"buckets": [{"key": "a", "doc_count": 2, "s": {"value": 3.0}}]}}}""".stripMargin
+    )
+    // AC10j: one entry more than 0.25.0, the NULL partition's
+    built.size shouldBe 2
+    val enrich = join.enricher(
+      built,
+      SchemaColumns.ofWindowBase(join, request.withoutWindows, NativeContext, Some(version)),
+      logger
+    )
+    number(enrich(ListMap("_id" -> "1", WindowJoin.partKey("pz") -> null))("s")) shouldBe 8.0
+    number(enrich(ListMap("_id" -> "2", WindowJoin.partKey("pz") -> "a"))("s")) shouldBe 3.0
+  }
+
+  it should "join each base row to its partition of two levels, the guard's NULL partitions included" in {
+    val request = statement("SELECT id, n, SUM(n) OVER (PARTITION BY pz, pk) AS s FROM wj")
+    val join = plan(request)
+    join.paths.map(_.levels.map(_.name)).toSeq shouldBe Seq(Seq("pz", "pk"))
+    val built = caches(
+      request,
+      join,
+      s"""{"hits": {"total": 4, "hits": []}, "aggregations": {
+         | "pz": {"buckets": [{"key": "a", "doc_count": 1,
+         |   "pk": {"buckets": [{"key": "x", "doc_count": 1, "s": {"value": 1.0}}]}}]},
+         | ${q(NullGroup.guardOf("pz"))}: {"buckets": {"null": {"doc_count": 3,
+         |   "pz": {"buckets": [{"key": "a", "doc_count": 1, "pk": {"buckets": []},
+         |     ${nullBucket("pk", """{"doc_count": 1, "s": {"value": 2.0}}""")}}]},
+         |   ${nullBucket(
+        "pz",
+        s"""{"doc_count": 2,
+           |     "pk": {"buckets": [{"key": "x", "doc_count": 1, "s": {"value": 3.0}}]},
+           |     ${nullBucket("pk", """{"doc_count": 1, "s": {"value": 4.0}}""")}}""".stripMargin
+      )}}}}}}""".stripMargin
+    )
+    built.size shouldBe 4
+    val enrich = join.enricher(
+      built,
+      SchemaColumns.ofWindowBase(join, request.withoutWindows, NativeContext, Some(version)),
+      logger
+    )
+    def s(pz: Any, pk: Any): Double =
+      number(
+        enrich(
+          ListMap("_id" -> "1", WindowJoin.partKey("pz") -> pz, WindowJoin.partKey("pk") -> pk)
+        )("s")
+      )
+    s("a", "x") shouldBe 1.0
+    s("a", null) shouldBe 2.0
+    s(null, "x") shouldBe 3.0
+    s(null, null) shouldBe 4.0
+  }
+
+  it should "join a dateless base row to a covered date_histogram NULL partition (TF-2e)" in {
+    // TF-2e covers a field `date_histogram` level (a schema, a covering context): its NULL sibling
+    // is the NULL partition of the rows with no date, DuckDB's answer
+    val request =
+      statement("SELECT id, n, SUM(n) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS s FROM wj")
+    val response =
+      s"""{"hits": {"total": 3, "hits": []}, "aggregations": {
+         | "d": {"buckets": [{"key_as_string": "2024-02-01T00:00:00.000Z", "key": 1706745600000,
+         |   "doc_count": 2, "s": {"value": 3.0}}]},
+         | ${nullBucket("d", """{"doc_count": 1, "s": {"value": 8.0}}""")}}}""".stripMargin
+    val join = plan(request)
+    join.levels.map(l => l.name -> l.source) shouldBe
+    Seq("d" -> WindowJoin.DocValue("d", date = true))
+    val built = caches(request, join, response)
+    // AC10j: the NULL partition is one entry more
+    built.size shouldBe 2
+    val enrich = join.enricher(
+      built,
+      SchemaColumns.ofWindowBase(join, request.withoutWindows, NativeContext, Some(version)),
+      logger
+    )
+    number(enrich(ListMap("_id" -> "1", WindowJoin.partKey("d") -> null))("s")) shouldBe 8.0
+    number(enrich(ListMap("_id" -> "2", WindowJoin.partKey("d") -> "1706745600000"))("s")) shouldBe
+    3.0
+    // the counterfactual: the same level uncovered (A-6, outside a covering context) never pairs
+    // its NULL (A-10): the row with no date misses, its window output absent
+    val uncovered = plan(request, EntityContext)
+    uncovered.levels.map(_.covered) shouldBe Seq(false)
+    val missed =
+      uncovered.enricher(caches(request, uncovered, response), EntityContext, logger)(
+        ListMap("_id" -> "3", "d" -> null)
+      )
+    missed.keySet should not contain "s"
+  }
+
+  it should "plan a scripted level the guard copies: one script under its name (termsScripts, R7)" in {
+    val request = statement(
+      "SELECT id, pz, UPPER(pk) AS up, COUNT(*) OVER (PARTITION BY pz, UPPER(pk)) AS c FROM wj"
+    )
+    val script = """{"source": "doc['pk'].value.toUpperCase()", "lang": "painless"}"""
+    val nullTest = """{"source": "(doc['pk'].value.toUpperCase()) == null", "lang": "painless"}"""
+    val missing = """{"bool": {"must_not": [{"exists": {"field": "pz"}}]}}"""
+    def upWithNull: String =
+      s""""up": {"terms": {"script": $script}},
+         | ${q(NullGroup.siblingOf("up"))}: {"filters": {"filters": {"null":
+         |   {"script": {"script": $nullTest}}}}}""".stripMargin
+    val body =
+      s"""{"size": 0, "aggs": {
+         | "pz": {"terms": {"field": "pz"}, "aggs": {"up": {"terms": {"script": $script}}}},
+         | ${q(NullGroup.guardOf("pz"))}: {"filters": {"filters": {"null": {"bool": {"should": [
+         |   $missing, {"script": {"script": $nullTest}}], "minimum_should_match": 1}}}},
+         |  "aggs": {"pz": {"terms": {"field": "pz"}, "aggs": {$upWithNull}},
+         |   ${q(NullGroup.siblingOf("pz"))}: {"filters": {"filters": {"null": $missing}},
+         |     "aggs": {$upWithNull}}}}}}""".stripMargin
+    noException should be thrownBy plan(request, aggBody = body)
+    plan(request, aggBody = body).levels.map(l => l.name -> l.source) shouldBe Seq(
+      "pz" -> WindowJoin.DocValue("pz", date = false),
+      "up" -> WindowJoin.Script(json.readTree(script))
+    )
   }
 }

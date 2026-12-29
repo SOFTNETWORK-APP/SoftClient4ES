@@ -2430,7 +2430,8 @@ class ParserSpec extends AnyFlatSpec with Matchers {
                   cols,
                   false,
                   Some(false),
-                  "\\|\\|"
+                  "\\|\\|",
+                  false
                 )
               ) =>
             cols should contain("id")

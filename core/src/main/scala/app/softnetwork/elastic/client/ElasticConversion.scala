@@ -16,7 +16,13 @@
 
 package app.softnetwork.elastic.client
 
-import app.softnetwork.elastic.sql.query.{Desc, GroupedRowOrder, SQLAggregation, SingleSearch}
+import app.softnetwork.elastic.sql.query.{
+  Desc,
+  GroupedRowOrder,
+  NullGroup,
+  SQLAggregation,
+  SingleSearch
+}
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.json4s.{Extraction, Formats}
@@ -234,14 +240,42 @@ trait ElasticConversion {
               // ...and in the type the result gives each column (`SetOperationValues`)
               converters = leg0.flatMap(_.converters).orNull
             )(leg0.flatMap(_.context).getOrElse(context))
+            // TF-2c (A-9): the leg's groups ordered, skipped and cut as its own search does, by the
+            // names its rows now carry
+            val ordered = leg0.flatMap(_.order).fold(legRows) { order =>
+              val named = legOrderAsNamed(order, leg0.map(_.fields).getOrElse(fields), fields)
+              orderGroupedRows(legRows, named)(identity).map(withoutCarried(named))
+            }
             // SCHEMA-17 (A-165 N): rows matched by name, converted per name
-            byName.fold(legRows)(convert => legRows.map(convert))
+            byName.fold(ordered)(convert => ordered.map(convert))
           } else {
             Seq.empty
           }
         }
         allRows
       }
+    }
+
+  /** TF-2c (A-9) -- a `UNION ALL` leg's order by the names its rows carry once `jsonToRows` has
+    * renamed its column `i` to the first branch's (`outputFields`, issue #354): a column of the
+    * leg's projection by its new name -- its GROUP BY key columns too (A-14), by which its NULL
+    * group's row is told -- any other (an aggregate only the ORDER BY reads) as it is.
+    */
+  private def legOrderAsNamed(
+    order: GroupedRowOrder,
+    legFields: Seq[String],
+    outputFields: Seq[String]
+  ): GroupedRowOrder =
+    if (legFields.size != outputFields.size || legFields == outputFields) order
+    else {
+      val renamed = legFields.zip(outputFields).toMap
+      def as(column: String): String = renamed.getOrElse(column, column)
+      order.copy(
+        sortKeys = order.sortKeys.map { case (column, direction) => as(column) -> direction },
+        lowNulls = order.lowNulls.map(as),
+        carried = order.carried.map(as),
+        presorted = order.presorted.renamed(as)
+      )
     }
 
   /** Parse a single search response
@@ -314,40 +348,167 @@ trait ElasticConversion {
     * (`GroupedRowOrder.of`).
     *
     * NULL sorts where the same ORDER BY over one level puts it, as Elasticsearch orders a group
-    * with no value: below every value for a column of `GroupedRowOrder.lowNulls` (a `MAX`), above
-    * every value otherwise -- last ascending and first descending (a NULLS clause is refused under
-    * a GROUP BY). Two numbers compare as numbers whatever their class (a key may come back a Long,
-    * a metric a Double), two values of one comparable class by their order, anything else by its
-    * text. The sort is stable. The columns read only for the sort (`GroupedRowOrder.carried`) are
-    * left to [[withoutCarried]].
+    * with no value: below every value for a column of `GroupedRowOrder.lowNulls` (a `MAX`; TF-2c, a
+    * level key sorted DESC, so a level's NULL group is LAST under both directions, as DuckDB places
+    * it), above every value otherwise -- last ascending and first descending (a NULLS clause is
+    * refused under a GROUP BY). TF-2c (A-14): every NULL of a NULL group's row -- a row whose key
+    * is NULL at one of the key columns `GroupedRowOrder.presorted` names -- sorts LAST under both
+    * directions, as DuckDB places it ([[compareSortCells]]). Two numbers compare as numbers
+    * whatever their class (a key may come back a Long, a metric a Double), two values of one
+    * comparable class by their order, anything else by its text. The sort is stable. The columns
+    * read only for the sort (`GroupedRowOrder.carried`) are left to [[withoutCarried]].
+    *
+    * TF-2c (AC10f, A-14) -- the rows of ONE level (`Presorted.Placed`) keep the order Elasticsearch
+    * gives the level's buckets, and only the LAST row, the level's NULL group that the reader
+    * appends after them, is placed among them, by the same comparison: before the first row it
+    * sorts strictly before, found by bisection (the cells of about log2(n) rows read), past a block
+    * of rows with no value for the first sort key at either end, which Elasticsearch orders apart.
+    * It stays last under a key-first order, or when its first sort value is NULL. No row is sorted:
+    * where Elasticsearch orders the level as the ORDER BY, the answer is the full sort's.
     */
   def orderGroupedRows[T](items: Seq[T], order: GroupedRowOrder)(
     row: T => ListMap[String, Any]
-  ): Seq[T] = {
-    val sorted =
-      if (!order.sorts) items
-      else {
-        val keys = order.sortKeys.toArray
-        val low = keys.map { case (column, _) => order.lowNulls.contains(column) }
-        items.sortWith { (a, b) =>
-          val ra = row(a)
-          val rb = row(b)
+  ): Seq[T] =
+    if (!order.sorts) skippedAndCut(items, order)
+    else {
+      val columns = order.sortKeys.map(_._1).toArray
+      val desc = order.sortKeys.map(_._2 == Desc).toArray
+      val low = columns.map(order.lowNulls.contains)
+      val k = columns.length
+      // the key columns a NULL group's row is told by (A-14): none for an order built elsewhere
+      val levels: Array[String] = order.presorted match {
+        case GroupedRowOrder.Presorted.Placed(level) => Array(level)
+        case GroupedRowOrder.Presorted.Sorted(keys)  => keys.toArray
+        case GroupedRowOrder.Presorted.No            => Array.empty[String]
+      }
+      // the sort values of a row, read into the first k cells of `into`: a lookup in a row is
+      // linear in its columns, so a row is read once per pass and the comparisons read none. A
+      // NULL of a NULL group's row is read as `NullGroupNull`; whether the row is one is asked only
+      // when one of its sort values is NULL
+      def cellsOf(cells: ListMap[String, Any], into: Array[Any]): Array[Any] = {
+        var group = 0 // 1: a NULL group's row, -1: not, 0: not asked yet
+        var i = 0
+        while (i < k) {
+          val cell = unwrapCell(cells.getOrElse(columns(i), null))
+          into(i) =
+            if (cell.asInstanceOf[AnyRef] ne null) cell
+            else {
+              if (group == 0) group = if (inNullGroup(cells, levels)) 1 else -1
+              if (group > 0) ElasticConversion.NullGroupNull else null
+            }
+          i += 1
+        }
+        into
+      }
+      def read(item: T, into: Array[Any]): Array[Any] = cellsOf(row(item), into)
+      // ONE comparison, for the sort and the placement alike
+      val comparator = new java.util.Comparator[Array[Any]] {
+        override def compare(a: Array[Any], b: Array[Any]): Int = {
           var i = 0
           var c = 0
-          while (c == 0 && i < keys.length) {
-            val (column, direction) = keys(i)
-            c = compareGroupedValues(
-              unwrapCell(ra.getOrElse(column, null)),
-              unwrapCell(rb.getOrElse(column, null)),
-              low(i)
-            )
-            if (direction == Desc) c = -c
+          while (c == 0 && i < k) {
+            c = compareSortCells(a(i), b(i), low(i), desc(i))
             i += 1
           }
-          c < 0
+          c
         }
       }
-    val skipped = order.offset.fold(sorted)(m => sorted.drop(math.max(m, 0)))
+      order.presorted match {
+        case GroupedRowOrder.Presorted.Placed(level) =>
+          val rows = items.toIndexedSeq
+          val n = rows.size
+          // the last row's place: last when it is no NULL group's (a group like the others, as
+          // they come), under a key-first order, or when its first sort value is NULL
+          val place =
+            if (n < 2 || columns(0) == level) n - 1
+            else {
+              val lastCells = row(rows(n - 1))
+              if (!isNullKey(lastCells, level)) n - 1
+              else {
+                val last = cellsOf(lastCells, new Array[Any](k))
+                if (last(0).asInstanceOf[AnyRef] eq ElasticConversion.NullGroupNull) n - 1
+                else {
+                  // rows 0 .. n-2, but a block with no first sort value at ONE of their ends
+                  def firstIsNull(i: Int): Boolean =
+                    unwrapCell(row(rows(i)).getOrElse(columns(0), null))
+                      .asInstanceOf[AnyRef] eq null
+                  val headNull = firstIsNull(0)
+                  val tailNull = firstIsNull(n - 2)
+                  var from = 0
+                  var until = n - 1
+                  if (headNull != tailNull) {
+                    // the block's edge: the first row of the other kind, rows 1 .. n-2
+                    var lo = 1
+                    var hi = n - 2
+                    while (lo < hi) {
+                      val mid = (lo + hi) >>> 1
+                      if (firstIsNull(mid) == headNull) lo = mid + 1 else hi = mid
+                    }
+                    if (headNull) from = lo else until = lo
+                  }
+                  // the first row it sorts strictly before (the upper bound a stable sort keeps)
+                  val probe = new Array[Any](k)
+                  var lo = from
+                  var hi = until
+                  while (lo < hi) {
+                    val mid = (lo + hi) >>> 1
+                    if (comparator.compare(last, read(rows(mid), probe)) < 0) hi = mid
+                    else lo = mid + 1
+                  }
+                  lo
+                }
+              }
+            }
+          if (place >= n - 1) skippedAndCut(rows, order)
+          else withLastAt(rows, n, place, rows(n - 1), order)
+        case _ =>
+          // every row sorted, each row's sort values read ONCE, beside the row (one array per
+          // row). `Arrays.sort` over objects is a stable merge sort (TimSort), as `sortWith` was:
+          // the levels' own order (ties included) is kept wherever the ORDER BY does not reorder it
+          val decorated = new Array[Array[Any]](items.size)
+          val it = items.iterator
+          var n = 0
+          while (it.hasNext) {
+            val item = it.next()
+            val values = read(item, new Array[Any](k + 1))
+            values(k) = item
+            decorated(n) = values
+            n += 1
+          }
+          java.util.Arrays.sort(decorated, comparator)
+          skippedAndCut(decorated.iterator.map(_(k).asInstanceOf[T]).toVector, order)
+      }
+    }
+
+  /** The `n` rows of `rows` with the last, `lastRow`, moved to `place` (before the row at that
+    * index, `place < n - 1`), past the OFFSET of `order`, then cut to its LIMIT: one pass over the
+    * rows as they come, no cell read. Row i of the answer is `rows(i)` before the place, the last
+    * row at it, `rows(i - 1)` after it.
+    */
+  private def withLastAt[T](
+    rows: Seq[T],
+    n: Int,
+    place: Int,
+    lastRow: T,
+    order: GroupedRowOrder
+  ): Seq[T] = {
+    val from = math.min(n, order.offset.fold(0)(math.max(_, 0)))
+    val until = order.limit.fold(n)(l => math.min(n.toLong, from.toLong + math.max(l, 0)).toInt)
+    val placed = Vector.newBuilder[T]
+    placed.sizeHint(math.max(0, until - from))
+    val it = rows.iterator
+    var i = 0
+    while (i < until) {
+      val next = if (i == place) lastRow else it.next()
+      if (i >= from) placed += next
+      i += 1
+    }
+    placed.result()
+  }
+
+  /** `rows` past the OFFSET of `order`, then cut to its LIMIT. */
+  private def skippedAndCut[T](rows: Seq[T], order: GroupedRowOrder): Seq[T] = {
+    val skipped = order.offset.fold(rows)(m => rows.drop(math.max(m, 0)))
     order.limit.fold(skipped)(n => skipped.take(math.max(n, 0)))
   }
 
@@ -358,31 +519,76 @@ trait ElasticConversion {
     if (order.carried.isEmpty) row else row -- order.carried
 
   private def unwrapCell(value: Any): Any = value match {
-    case Seq(one) => one
-    case other    => other
+    // a number or a text, the cells of nearly every sort key, by a class test first (the `Seq`
+    // test is an interface one, slower when it fails)
+    case _: java.lang.Number | _: String => value
+    case Seq(one)                        => one
+    case other                           => other
   }
 
   /** NULL is greater than every value -- last ascending, first descending -- or, `lowNull`, lower
     * than every value.
     */
   private def compareGroupedValues(a: Any, b: Any, lowNull: Boolean): Int =
-    (a, b) match {
-      case (null, null) => 0
-      case (null, _)    => if (lowNull) -1 else 1
-      case (_, null)    => if (lowNull) 1 else -1
-      case (x: java.lang.Number, y: java.lang.Number) =>
-        (x, y) match {
-          case (
-                _: java.lang.Long | _: java.lang.Integer | _: java.lang.Short | _: java.lang.Byte,
-                _: java.lang.Long | _: java.lang.Integer | _: java.lang.Short | _: java.lang.Byte
-              ) =>
+    if (a.asInstanceOf[AnyRef] eq null) {
+      if (b.asInstanceOf[AnyRef] eq null) 0 else if (lowNull) -1 else 1
+    } else if (b.asInstanceOf[AnyRef] eq null) { if (lowNull) 1 else -1 }
+    else
+      a match {
+        // two doubles -- a metric's class -- compared as the next case compares them
+        case x: java.lang.Double if b.isInstanceOf[java.lang.Double] =>
+          java.lang.Double.compare(x.doubleValue(), b.asInstanceOf[java.lang.Double].doubleValue())
+        case x: java.lang.Number if b.isInstanceOf[java.lang.Number] =>
+          val y = b.asInstanceOf[java.lang.Number]
+          if (wholeNumber(x) && wholeNumber(y))
             java.lang.Long.compare(x.longValue(), y.longValue())
-          case _ => java.lang.Double.compare(x.doubleValue(), y.doubleValue())
-        }
-      case (x: Comparable[_], y) if x.getClass == y.getClass =>
-        x.asInstanceOf[Comparable[Any]].compareTo(y)
-      case _ => String.valueOf(a).compareTo(String.valueOf(b))
+          else java.lang.Double.compare(x.doubleValue(), y.doubleValue())
+        case x: Comparable[_] if x.getClass == b.getClass =>
+          x.asInstanceOf[Comparable[Any]].compareTo(b)
+        case _ => String.valueOf(a).compareTo(String.valueOf(b))
+      }
+
+  /** Does `cells` hold a NULL key at `level`: the row of that level's NULL group? */
+  private def isNullKey(cells: ListMap[String, Any], level: String): Boolean =
+    cells.get(level) match {
+      case Some(key) => key.asInstanceOf[AnyRef] eq null
+      case None      => false
     }
+
+  /** Is `cells` a NULL group's row: a NULL key at one of `levels`? */
+  private def inNullGroup(cells: ListMap[String, Any], levels: Array[String]): Boolean = {
+    var i = 0
+    while (i < levels.length && !isNullKey(cells, levels(i))) i += 1
+    i < levels.length
+  }
+
+  /** TF-2c (A-14) -- the ONE order of two sort values of a column (`a` first when negative), for
+    * the sort and the placement alike. A NULL of a NULL group's row
+    * (`ElasticConversion.NullGroupNull`) is after every value under both directions, as DuckDB
+    * places it, and ties with another NULL that ends last too; any other NULL keeps 0.25.0's place
+    * ([[compareGroupedValues]], then the direction), which is last when the direction keeps it
+    * above every value (ASC) or flips it from below (DESC, a column of `lowNulls`). A total
+    * preorder, as the stable sort requires: each value is first (a NULL that ends first), among the
+    * values (in their order) or last (a NULL that ends last).
+    */
+  private def compareSortCells(a: Any, b: Any, low: Boolean, desc: Boolean): Int = {
+    val groupNull = ElasticConversion.NullGroupNull
+    val aLast = a.asInstanceOf[AnyRef] eq groupNull
+    val bLast = b.asInstanceOf[AnyRef] eq groupNull
+    if (aLast) {
+      if (bLast || ((b.asInstanceOf[AnyRef] eq null) && low == desc)) 0 else 1
+    } else if (bLast) {
+      if ((a.asInstanceOf[AnyRef] eq null) && low == desc) 0 else -1
+    } else {
+      val c = compareGroupedValues(a, b, low)
+      if (desc) -c else c
+    }
+  }
+
+  private def wholeNumber(x: java.lang.Number): Boolean = x match {
+    case _: java.lang.Long | _: java.lang.Integer | _: java.lang.Short | _: java.lang.Byte => true
+    case _                                                                                 => false
+  }
 
   /** convert JsonNode to Rows
     */
@@ -1537,7 +1743,7 @@ trait ElasticConversion {
     * 0.24.0's.
     */
   private[client] def parseAggregationsWith(
-    aggsNode: JsonNode,
+    rawAggsNode: JsonNode,
     parentContext: ListMap[String, Any],
     fieldAliases: ListMap[String, String],
     aggregations: ListMap[String, ClientAggregation],
@@ -1546,16 +1752,28 @@ trait ElasticConversion {
     reading: AggregateReading
   ): Seq[ListMap[String, Any]] = {
 
-    if (aggsNode.isMissingNode || !aggsNode.isObject) {
+    if (rawAggsNode.isMissingNode || !rawAggsNode.isObject) {
       return Seq.empty
     }
 
+    // TF-2c (D4, AC10e) -- does a name of this object hold a NUL (a NULL group or a guard)? One
+    // character test per aggregation entry: an object with none -- every object of a response with
+    // no NULL group -- is read exactly as before, with no merge, prefix test or reordering
+    val nulNamed = holdsNulName(rawAggsNode)
+
+    // TF-2c (D4) -- a root guard's chain merged into the levels it copies, by key
+    val aggsNode = if (nulNamed) withNullGuardsMerged(rawAggsNode) else rawAggsNode
+
     // Find all buckets
-    val bucketAggs = aggsNode
+    val foundBucketAggs = aggsNode
       .properties()
       .asScala
       .flatMap { entry =>
-        val aggName = normalizeAggregationKey(entry.getKey)
+        val key = normalizeAggregationKey(entry.getKey)
+        // TF-2c (D4) -- a level's NULL group (`NullGroup.siblingOf`) is read as the level, its one
+        // bucket under the key NULL
+        val nullGroup = nulNamed && key.startsWith(NullGroup.SiblingPrefix)
+        val aggName = if (nullGroup) NullGroup.levelOf(key) else key
         val aggValue = entry.getValue
 
         // Détecter les agrégations avec buckets
@@ -1569,9 +1787,14 @@ trait ElasticConversion {
               buckets
                 .properties()
                 .asScala
+                // TF-2c (D4) -- an empty NULL group answers no row
+                .filterNot(bucketEntry =>
+                  nullGroup && docCountOf(bucketEntry.getValue, "doc_count").contains(0L)
+                )
                 .map { bucketEntry =>
                   val bucketNode = mapper.createObjectNode()
-                  bucketNode.put("key", bucketEntry.getKey)
+                  if (nullGroup) bucketNode.putNull("key")
+                  else bucketNode.put("key", bucketEntry.getKey)
                   bucketNode.setAll(
                     bucketEntry.getValue
                       .asInstanceOf[com.fasterxml.jackson.databind.node.ObjectNode]
@@ -1580,10 +1803,17 @@ trait ElasticConversion {
                 }
                 .toList
             }
-            (aggName, bucketsList, aggValue)
+            (aggName, bucketsList, aggValue, nullGroup)
           }
       }
       .toList
+
+    // TF-2c (D4) -- the NULL groups of one object after its levels' buckets: the NULL row last
+    // (the levels' own order kept on both sides)
+    val bucketAggs =
+      if (nulNamed && foundBucketAggs.exists(_._4))
+        foundBucketAggs.filterNot(_._4) ::: foundBucketAggs.filter(_._4)
+      else foundBucketAggs
 
     val wrapperAggs = aggsNode
       .properties()
@@ -1649,7 +1879,7 @@ trait ElasticConversion {
       }
     } else {
       // Handle each aggregation with buckets
-      bucketAggs.flatMap { case (aggName, buckets, _) =>
+      bucketAggs.flatMap { case (aggName, buckets, _, nullGroup) =>
         // SCHEMA-2b (B2) -- the level's key reader, looked up once per level
         val keyReader = reading.key(aggName)
         val doubleLevel = doubleKeys.contains(aggName)
@@ -1659,7 +1889,8 @@ trait ElasticConversion {
           val allTopHits = extractAllTopHitsWith(bucket, fieldAliases, aggregations, reading)
 
           val bucketKey =
-            if (keyReader eq null) extractBucketKey(bucket, doubleLevel)
+            if (nullGroup) null // TF-2c (D4): the SQL NULL, never the text "null"
+            else if (keyReader eq null) extractBucketKey(bucket, doubleLevel)
             else
               keyReader.read(bucket, doubleLevel) match {
                 case AggregateReading.Unread => extractBucketKey(bucket, doubleLevel)
@@ -1753,6 +1984,10 @@ trait ElasticConversion {
       var global: ListMap[String, Any] =
         extractMetricsWith(aggsNode, aggregations, rootDocCount, reading) ++
         extractAllTopHitsWith(aggsNode, fieldAliases, aggregations, reading)
+      // TF-2c (F1) -- a root level's NULL group and guard (`NullGroup.levelOf`, the ONE
+      // prefix-to-level function the reader reads them with) are parsed in ONE object with the
+      // level and keyed under it: the level's cache holds its NULL partition
+      val grouped = scala.collection.mutable.LinkedHashMap.empty[String, (ObjectNode, Boolean)]
       val it = aggsNode.properties().iterator()
       while (it.hasNext) {
         val entry = it.next()
@@ -1762,22 +1997,154 @@ trait ElasticConversion {
         val wrapper =
           !bucketed && value.has("doc_count") && !value.has("value") && hasSubAggregations(value)
         if (bucketed || wrapper) {
-          val root = mapper.createObjectNode()
+          val name = NullGroup.levelOf(normalizeAggregationKey(entry.getKey))
+          val (root, wrapped) =
+            grouped.getOrElseUpdate(name, (mapper.createObjectNode(), wrapper))
           root.replace(entry.getKey, value)
-          val rows = parseAggregationsWith(
-            root,
-            ListMap.empty,
-            fieldAliases,
-            aggregations,
-            rootDocCount,
-            doubleKeys,
-            reading
-          ).map(_ - "bucket_root")
-          roots += normalizeAggregationKey(entry.getKey) -> rows
-          if (wrapper) rows.headOption.foreach(row => global = global ++ row)
+          if (wrapper && !wrapped) grouped.update(name, (root, true))
         }
       }
+      grouped.foreach { case (name, (root, wrapper)) =>
+        val rows = parseAggregationsWith(
+          root,
+          ListMap.empty,
+          fieldAliases,
+          aggregations,
+          rootDocCount,
+          doubleKeys,
+          reading
+        ).map(_ - "bucket_root")
+        roots += name -> rows
+        if (wrapper) rows.headOption.foreach(row => global = global ++ row)
+      }
       (roots.result(), global - "bucket_root")
+    }
+  }
+
+  /** TF-2c (D4) -- `node`, an aggregations object, with each root guard (`NullGroup.guardOf`, the
+    * documents with a NULL key at a Keep level of a GROUP BY of several root levels) merged into
+    * the level it copies, by key: a bucket of a key the level holds joins its sub-levels (the NULL
+    * group a sub-level adds included; the level's own metrics, counted over every document of the
+    * key, kept), a bucket of another key is appended, and the guard's NULL group of the level is
+    * placed beside it. The reader then reads each NULL group after its level's buckets: the NULL
+    * row last in each parent, with no sort.
+    *
+    * `node` itself, untouched, when no name holds a NUL (one character test per aggregation entry);
+    * otherwise a new object, the response tree left as it is.
+    */
+  private[client] def withNullGuardsMerged(node: JsonNode): JsonNode = {
+    var guarded = false
+    val names = node.fieldNames()
+    while (!guarded && names.hasNext) {
+      val name = names.next()
+      guarded = name.indexOf('\u0000') >= 0 && isNullGuard(name)
+    }
+    if (!guarded) node
+    else {
+      val merged = mapper.createObjectNode()
+      val levels = node.properties().iterator()
+      while (levels.hasNext) {
+        val entry = levels.next()
+        if (!isNullGuard(entry.getKey)) merged.set[JsonNode](entry.getKey, entry.getValue)
+      }
+      val guards = node.properties().iterator()
+      while (guards.hasNext) {
+        val entry = guards.next()
+        if (isNullGuard(entry.getKey)) {
+          val buckets = entry.getValue.path("buckets")
+          val bucket =
+            if (buckets.isObject && buckets.size() > 0) buckets.elements().next()
+            else if (buckets.isArray && buckets.size() > 0) buckets.get(0)
+            else null
+          if (bucket != null && !docCountOf(bucket, "doc_count").contains(0L))
+            mergeNullGuard(merged, bucket)
+        }
+      }
+      merged
+    }
+  }
+
+  private def isNullGuard(name: String): Boolean =
+    normalizeAggregationKey(name).startsWith(NullGroup.GuardPrefix)
+
+  /** TF-2c (D4, AC10e) -- does a name of `node`, an aggregations object, hold a NUL: a NULL group
+    * or a guard, typed (`filters#...`) or not. One character test per aggregation entry.
+    */
+  private def holdsNulName(node: JsonNode): Boolean = {
+    var nul = false
+    val names = node.fieldNames()
+    while (!nul && names.hasNext) nul = names.next().indexOf('\u0000') >= 0
+    nul
+  }
+
+  private val BucketOwnFields: Set[String] =
+    Set("key", "key_as_string", "doc_count", "doc_count_error_upper_bound", "sum_other_doc_count")
+
+  /** The aggregations of a guard's bucket (or of one of its buckets) merged into `target`, a fresh
+    * object: a level both hold, by key ([[mergeNullGuardLevel]]); a level or a NULL group only the
+    * guard holds, added; anything else (metrics, a `nested` wrapper of a key `target` holds) left
+    * as `target` has it, counted over every document of the key.
+    */
+  private def mergeNullGuard(target: ObjectNode, guard: JsonNode): Unit = {
+    val entries = guard.properties().iterator()
+    while (entries.hasNext) {
+      val entry = entries.next()
+      if (!BucketOwnFields.contains(entry.getKey)) {
+        val name = normalizeAggregationKey(entry.getKey)
+        val value = entry.getValue
+        var held: String = null
+        val names = target.fieldNames()
+        while ((held eq null) && names.hasNext) {
+          val n = names.next()
+          if (normalizeAggregationKey(n) == name) held = n
+        }
+        if (held eq null) {
+          if (value.has("buckets")) target.set[JsonNode](entry.getKey, value)
+        } else {
+          val mine = target.get(held)
+          if (mine.path("buckets").isArray && value.path("buckets").isArray)
+            target.set[JsonNode](held, mergeNullGuardLevel(mine, value))
+        }
+      }
+    }
+  }
+
+  /** `level` (a level's aggregation in the main tree) with the buckets of its copy in a guard
+    * merged in, by key: a new object, `level` left as it is.
+    */
+  private def mergeNullGuardLevel(level: JsonNode, copy: JsonNode): JsonNode = {
+    val copied = copy.get("buckets")
+    if (copied.size() == 0) level
+    else {
+      val own = level.get("buckets")
+      val out = mapper.createObjectNode()
+      out.setAll[JsonNode](level.asInstanceOf[ObjectNode])
+      val buckets = mapper.createArrayNode()
+      val byKey = new java.util.HashMap[JsonNode, Integer]()
+      var i = 0
+      while (i < own.size()) {
+        val bucket = own.get(i)
+        buckets.add(bucket)
+        val key = bucket.get("key")
+        if (key != null) byKey.put(key, i)
+        i += 1
+      }
+      var j = 0
+      while (j < copied.size()) {
+        val bucket = copied.get(j)
+        val at = Option(bucket.get("key")).flatMap(k => Option(byKey.get(k)))
+        at match {
+          case Some(index) =>
+            val joined = mapper.createObjectNode()
+            joined.setAll[JsonNode](buckets.get(index.intValue()).asInstanceOf[ObjectNode])
+            mergeNullGuard(joined, bucket)
+            buckets.set(index.intValue(), joined)
+          case None => buckets.add(bucket)
+        }
+        j += 1
+      }
+      out.set[JsonNode]("buckets", buckets)
+      out
     }
   }
 
@@ -2606,6 +2973,11 @@ object ElasticConversion extends ElasticConversion {
           case _ => ListMap(head -> withPath(null, tail, value))
         }
     }
+
+  /** TF-2c (A-14) -- a NULL sort value of a NULL group's row, as `orderGroupedRows` reads it: after
+    * every value under both directions (`compareSortCells`).
+    */
+  private[client] object NullGroupNull
 
   /** The texts a response writes a non-finite double key as (`extractBucketKey`). */
   private[client] val NonFiniteKeys: Set[String] = Set("Infinity", "-Infinity", "NaN")

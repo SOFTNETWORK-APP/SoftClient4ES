@@ -518,27 +518,33 @@ trait SchemaReadingSpec extends AnyFlatSpecLike with ElasticDockerTestKit with M
     rowsOf(sql).map(r => r.getOrElse(key, null) -> r).toMap
 
   "Table A" should "give the aggregation rows' answers (AC3)" in {
+    // TF-2c: a3 holds no b, dc, big, n or k, and a2 no c_des -- each GROUP BY answers that
+    // document's NULL group, as DuckDB does; every other key keeps its class
     // 20a
     byKey(s"SELECT b, COUNT(*) AS c FROM $aggTable GROUP BY b", "b").keySet shouldBe
-    Set[Any](java.lang.Boolean.TRUE)
+    Set[Any](java.lang.Boolean.TRUE, null)
     // 20b: a custom-format date key from its epoch millis, at Z
     val dc = byKey(s"SELECT dc, COUNT(*) AS c FROM $aggTable GROUP BY dc", "dc").keySet
-    dc shouldBe Set[Any](utc(2024, 1, 31), utc(2024, 2, 1))
-    dc.foreach(v => v.asInstanceOf[ZonedDateTime].getZone shouldBe ZoneOffset.UTC)
+    dc shouldBe Set[Any](utc(2024, 1, 31), utc(2024, 2, 1), null)
+    dc.filter(_ != null).foreach(v => v.asInstanceOf[ZonedDateTime].getZone shouldBe ZoneOffset.UTC)
     // 20c: BIGINT always a Long
     val big = byKey(s"SELECT big, COUNT(*) AS c FROM $aggTable GROUP BY big", "big").keySet
-    big shouldBe Set[Any](java.lang.Long.valueOf(42L), java.lang.Long.valueOf(1706697000000L))
-    big.map(_.getClass.getName) shouldBe Set("java.lang.Long")
+    big shouldBe Set[Any](java.lang.Long.valueOf(42L), java.lang.Long.valueOf(1706697000000L), null)
+    big.filter(_ != null).map(_.getClass.getName) shouldBe Set("java.lang.Long")
     // 20d (A-25): 10:30 keeps main's reading (a counted residual), the whole day is a LocalDate
     val cDes = byKey(s"SELECT c_des, COUNT(*) AS c FROM $aggTable GROUP BY c_des", "c_des").keySet
     cDes should contain(LocalDate.of(2024, 1, 31))
-    cDes.filterNot(_ == LocalDate.of(2024, 1, 31)).map(_.getClass.getName) shouldBe
+    cDes.contains(null) shouldBe true
+    cDes
+      .filterNot(v => v == null || v == LocalDate.of(2024, 1, 31))
+      .map(_.getClass.getName) shouldBe
     Set("java.lang.String")
     // 20e / 20f
     byKey(s"SELECT n, COUNT(*) AS c FROM $aggTable GROUP BY n", "n").keySet shouldBe
-    Set[Any](Integer.valueOf(5), Integer.valueOf(10))
+    Set[Any](Integer.valueOf(5), Integer.valueOf(10), null)
     byKey(s"SELECT k, COUNT(*) AS c FROM $aggTable GROUP BY k", "k").keySet shouldBe Set[Any](
-      "10:30"
+      "10:30",
+      null
     )
     // 21a-21d
     val metrics = one(

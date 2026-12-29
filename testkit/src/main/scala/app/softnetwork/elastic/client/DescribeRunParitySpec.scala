@@ -621,10 +621,11 @@ trait DescribeRunParitySpec extends AnyFlatSpecLike with ElasticDockerTestKit wi
       }
     }
     // a GROUP BY key and a filter read each value: one INT bucket per value, the document holding
-    // it; an UNNEST element field stays one value
+    // it, and ONE NULL group, the documents with no value (`empty`, `none`: TF-2c); an UNNEST
+    // element field stays one value
     val grouped = s"SELECT obj.a AS a, COUNT(*) AS c FROM $s GROUP BY obj.a"
     described(grouped).columns.map(_.sqlType) shouldBe Seq(SQLTypes.Int, SQLTypes.BigInt)
-    rowsOf(run(grouped).get).map(_("a")).toSet shouldBe Set(1, 2, 3)
+    rowsOf(run(grouped).get).map(_("a")).toSet shouldBe Set(1, 2, 3, null)
     rowsOf(run(s"SELECT k FROM $s WHERE obj.a = 2").get).map(_("k")) shouldBe Seq("two")
     described(s"SELECT t.k, i.p FROM $s AS t JOIN UNNEST(t.items) AS i").columns
       .find(_.name == "i.p")

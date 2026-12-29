@@ -27,6 +27,7 @@ import app.softnetwork.elastic.sql.{
 import app.softnetwork.elastic.sql.`type`.{SQLTypeUtils, SQLTypes}
 import app.softnetwork.elastic.sql.schema.{
   Column,
+  CompositeKey,
   DateIndexNameProcessor,
   IngestPipelineType,
   IngestProcessor,
@@ -607,10 +608,19 @@ package object schema {
           if (primaryKey.isEmpty) {
             primaryKey = p.value.toList
           }
+          // TF-2c (D10) -- a NULL-aware key (a view's) is kept as it is: `Table.tableProcessors`
+          // takes it in place of the template one, so a reloaded view renders the same pipeline
+          if (p.nullAware) processors = processors :+ p
 
         case p: IngestProcessor => processors = processors :+ p
 
       }
+
+      // TF-2c (A-15) -- no pipeline read (`loadSchema`): the key `_meta` declares, by the ONE
+      // reader (#292)
+      if (defaultPipeline.isEmpty)
+        processors =
+          processors ++ CompositeKey.declaredNullAware(esMappings.options, primaryKey).toList
 
       // TF-4 (A-5): each alias body through the ONE builder that keeps the text "null"
       val aliases = esAliases.aliases.map(entry => entry._1 -> (aliasBody(entry._2.node): Value[_]))

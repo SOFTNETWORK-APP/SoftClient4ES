@@ -521,7 +521,12 @@ class GroupedAggregateValueSpec extends AnyFlatSpec with Matchers {
     GroupedRowOrder.of(
       statement("SELECT g1, k, COUNT(*) AS c FROM t GROUP BY g1, k ORDER BY g1, k")
     ) shouldBe None
+    // TF-2c (D5): one level whose NULL group is dropped answers its LIMIT itself...
+    GroupedRowOrder.of(
+      statement("SELECT g1, COUNT(*) AS c FROM t WHERE g1 IS NOT NULL GROUP BY g1 LIMIT 2")
+    ) shouldBe None
+    // ...one whose NULL group is kept answers it beside up to LIMIT buckets: the rows are cut
     GroupedRowOrder.of(statement("SELECT g1, COUNT(*) AS c FROM t GROUP BY g1 LIMIT 2")) shouldBe
-    None
+    Some(GroupedRowOrder(Nil, Some(2)))
   }
 }

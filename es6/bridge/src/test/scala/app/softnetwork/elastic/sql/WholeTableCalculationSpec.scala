@@ -96,8 +96,9 @@ class WholeTableCalculationSpec extends AnyFlatSpec with Matchers {
     // (it used to reach Elasticsearch, which refused it) -- never answered with a NULL calculation
     SelectStatement("SELECT id, MAX(n) - MIN(n) AS v FROM t").parseError.getOrElse("") should
     include("cannot be selected beside the aggregate")
-    // per group: the GROUP BY bucket is the parent, as before
-    names(bodyOf("SELECT g, MAX(n) - MIN(n) AS v FROM t GROUP BY g").get("aggs")) shouldBe Seq("g")
+    // per group: the GROUP BY bucket is the parent, as before, and its NULL group's (TF-2c)
+    names(bodyOf("SELECT g, MAX(n) - MIN(n) AS v FROM t GROUP BY g").get("aggs")) shouldBe
+    Seq("g", NullGroup.siblingOf("g")).sorted
     // a plain aggregate needs no parent
     names(bodyOf("SELECT MAX(n) AS m FROM t").get("aggs")) shouldBe Seq("m")
   }

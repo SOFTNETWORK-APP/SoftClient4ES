@@ -45,116 +45,149 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
   // ---------------------------------------------------------------------------------------------
 
   "a HAVING-only COUNT(field)" should "be named after the aggregate and resolve its buckets_path (issue #54)" in {
-    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) > 5") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x"},""",
-      """"script":{"source":"(params.count_x == null ? false : (params.count_x > 5))"}}}}}}}"""
-    ).mkString
+    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) > 5") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
+          """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x"},""",
+          """"script":{"source":"(params.count_x == null ? false : (params.count_x > 5))"}}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   "a HAVING that references a SELECT aggregate by its alias" should "filter on that aggregate (issue #54)" in {
     // `cnt` has no aggregate function of its own: the selector saw no metric and the whole HAVING
     // was dropped -- every group came back. The alias now resolves to the SELECT item's aggregate.
-    queryOf("SELECT id, COUNT(x) AS cnt FROM t GROUP BY id HAVING cnt > 5") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"cnt":{"value_count":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"cnt":"cnt"},""",
-      """"script":{"source":"(params.cnt == null ? false : (params.cnt > 5))"}}}}}}}"""
-    ).mkString
+    queryOf("SELECT id, COUNT(x) AS cnt FROM t GROUP BY id HAVING cnt > 5") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"cnt":{"value_count":{"field":"x"}},""",
+          """"having_filter":{"bucket_selector":{"buckets_path":{"cnt":"cnt"},""",
+          """"script":{"source":"(params.cnt == null ? false : (params.cnt > 5))"}}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   it should "resolve the alias of a transformed aggregate too (issue #54)" in {
     queryOf(
       "SELECT id, MAX(YEAR(createdAt)) AS y FROM t GROUP BY id HAVING y > 2020 AND COUNT(x) > 1"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"y":{"max":{"field":"createdAt","script":{"lang":"painless",""",
-      """"source":"def param1 = (doc['createdAt'].size() == 0 ? null : """,
-      """doc['createdAt'].value.toInstant().atZone(ZoneId.of('Z')).get(ChronoField.YEAR)); param1"}}},""",
-      """"count_x":{"value_count":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"y":"y","count_x":"count_x"},""",
-      """"script":{"source":"""",
-      """(((def) (params.y == null""",
-      """ || Double.isNaN(params.y)""",
-      """ || Double.isInfinite(params.y) ? null : params.y)) == null ? false : """,
-      """(((def) (params.y == null""",
-      """ || Double.isNaN(params.y)""",
-      """ || Double.isInfinite(params.y) ? null : params.y)) > 2020))""",
-      """ && """,
-      """(params.count_x == null ? false : (params.count_x > 1))"}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"y":{"max":{"field":"createdAt","script":{"lang":"painless",""",
+        """"source":"def param1 = (doc['createdAt'].size() == 0 ? null : """,
+        """doc['createdAt'].value.toInstant().atZone(ZoneId.of('Z')).get(ChronoField.YEAR)); param1"}}},""",
+        """"count_x":{"value_count":{"field":"x"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"y":"y","count_x":"count_x"},""",
+        """"script":{"source":"""",
+        """(((def) (params.y == null""",
+        """ || Double.isNaN(params.y)""",
+        """ || Double.isInfinite(params.y) ? null : params.y)) == null ? false : """,
+        """(((def) (params.y == null""",
+        """ || Double.isNaN(params.y)""",
+        """ || Double.isInfinite(params.y) ? null : params.y)) > 2020))""",
+        """ && """,
+        """(params.count_x == null ? false : (params.count_x > 1))"}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   "two aggregates over one field" should "stay two aggregations, both in buckets_path (issue #54)" in {
     // Both used to be named `x`; the second was dropped and every term compared the count.
-    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) > 5 AND MAX(x) > 3") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"count_x":{"value_count":{"field":"x"}},"max_x":{"max":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x","max_x":"max_x"},""",
-      """"script":{"source":"(params.count_x == null ? false : (params.count_x > 5)) && """,
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : """,
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) > 3))"}}}}}}}"""
-    ).mkString
+    queryOf(
+      "SELECT id FROM t GROUP BY id HAVING COUNT(x) > 5 AND MAX(x) > 3"
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"count_x":{"value_count":{"field":"x"}},"max_x":{"max":{"field":"x"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x","max_x":"max_x"},""",
+        """"script":{"source":"(params.count_x == null ? false : (params.count_x > 5)) && """,
+        """(((def) (params.max_x == null""",
+        """ || Double.isNaN(params.max_x)""",
+        """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : """,
+        """(((def) (params.max_x == null""",
+        """ || Double.isNaN(params.max_x)""",
+        """ || Double.isInfinite(params.max_x) ? null : params.max_x)) > 3))"}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   it should "keep an ORDER BY aggregate beside a HAVING aggregate over the same field (issue #54)" in {
     // `ORDER BY MIN(x)` used to vanish entirely -- no `order` key at all.
     queryOf(
       "SELECT id, COUNT(x) AS c FROM t GROUP BY id HAVING MAX(x) > 3 ORDER BY MIN(x) DESC"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      """"terms":{"field":"id","size":65536,"min_doc_count":1,"order":{"min_x":"desc"}},""",
-      """"aggs":{"c":{"value_count":{"field":"x"}},"max_x":{"max":{"field":"x"}},""",
-      """"min_x":{"min":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"max_x":"max_x"},""",
-      """"script":{"source":"""",
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : """,
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) > 3))"}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        """"terms":{"field":"id","size":65536,"min_doc_count":1,"order":{"min_x":"desc"}},""",
+        """"aggs":{"c":{"value_count":{"field":"x"}},"max_x":{"max":{"field":"x"}},""",
+        """"min_x":{"min":{"field":"x"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"max_x":"max_x"},""",
+        """"script":{"source":"""",
+        """(((def) (params.max_x == null""",
+        """ || Double.isNaN(params.max_x)""",
+        """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : """,
+        """(((def) (params.max_x == null""",
+        """ || Double.isNaN(params.max_x)""",
+        """ || Double.isInfinite(params.max_x) ? null : params.max_x)) > 3))"}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   it should "tell COUNT from COUNT(DISTINCT) (issue #54)" in {
     queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) > 5 AND COUNT(DISTINCT x) > 2") shouldBe
-    Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
-      """"count_distinct_x":{"cardinality":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x",""",
-      """"count_distinct_x":"count_distinct_x"},""",
-      """"script":{"source":"(params.count_x == null ? false : (params.count_x > 5)) && """,
-      """(params.count_distinct_x == null ? false : (params.count_distinct_x > 2))"}}}}}}}"""
-    ).mkString
+    NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
+        """"count_distinct_x":{"cardinality":{"field":"x"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x",""",
+        """"count_distinct_x":"count_distinct_x"},""",
+        """"script":{"source":"(params.count_x == null ? false : (params.count_x > 5)) && """,
+        """(params.count_distinct_x == null ? false : (params.count_distinct_x > 2))"}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   "a dotted field" should "never leak into a buckets_path key (issue #54)" in {
     // `params.profile.age` is a nested-property read Painless rejects.
-    queryOf("SELECT id FROM t GROUP BY id HAVING MAX(profile.age) > 30") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"max_profile_age":{"max":{"field":"profile.age"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"max_profile_age":"max_profile_age"},""",
-      """"script":{"source":"""",
-      """(((def) (params.max_profile_age == null""",
-      """ || Double.isNaN(params.max_profile_age)""",
-      """ || Double.isInfinite(params.max_profile_age) ? null : params.max_profile_age)) == null ? false : """,
-      """(((def) (params.max_profile_age == null""",
-      """ || Double.isNaN(params.max_profile_age)""",
-      """ || Double.isInfinite(params.max_profile_age) ? null : params.max_profile_age)) > 30))"}}}}}}}"""
-    ).mkString
+    queryOf("SELECT id FROM t GROUP BY id HAVING MAX(profile.age) > 30") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"max_profile_age":{"max":{"field":"profile.age"}},""",
+          """"having_filter":{"bucket_selector":{"buckets_path":{"max_profile_age":"max_profile_age"},""",
+          """"script":{"source":"""",
+          """(((def) (params.max_profile_age == null""",
+          """ || Double.isNaN(params.max_profile_age)""",
+          """ || Double.isInfinite(params.max_profile_age) ? null : params.max_profile_age)) == null ? false : """,
+          """(((def) (params.max_profile_age == null""",
+          """ || Double.isNaN(params.max_profile_age)""",
+          """ || Double.isInfinite(params.max_profile_age) ? null : params.max_profile_age)) > 30))"}}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   it should "let a HAVING inside a nested level keep its selector (issue #54)" in {
@@ -163,13 +196,17 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
     queryOf(
       """SELECT e.domain FROM customers c JOIN UNNEST(c.emails) AS e
         |GROUP BY e.domain HAVING COUNT(e.address) > 1""".stripMargin
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"e":{"nested":{"path":"emails"},""",
-      """"aggs":{"e.domain":{"terms":{"field":"emails.domain","size":65536,"min_doc_count":1},""",
-      """"aggs":{"count_e_address":{"value_count":{"field":"emails.address"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_e_address":"count_e_address"},""",
-      """"script":{"source":"(params.count_e_address == null ? false : (params.count_e_address > 1))"}}}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"e":{"nested":{"path":"emails"},""",
+        """"aggs":{"e.domain":{"terms":{"field":"emails.domain","size":65536,"min_doc_count":1},""",
+        """"aggs":{"count_e_address":{"value_count":{"field":"emails.address"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"count_e_address":"count_e_address"},""",
+        """"script":{"source":"(params.count_e_address == null ? false : (params.count_e_address > 1))"}}}}}}}}}"""
+      ).mkString,
+      "e.domain",
+      "emails.domain"
+    )
   }
 
   "a global metric of a direct nested child" should "resolve through its local name (AC 3)" in {
@@ -178,13 +215,17 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
       """SELECT c.id, COUNT(DISTINCT e.address) AS nb
         |FROM customers c JOIN UNNEST(c.emails) AS e
         |GROUP BY c.id HAVING COUNT(DISTINCT e.address) > 1""".stripMargin
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"having_filter":{"bucket_selector":{"buckets_path":{"nb":"e>nb"},""",
-      """"script":{"source":"(params.nb == null ? false : (params.nb > 1))"}}},""",
-      """"e":{"nested":{"path":"emails"},"aggs":{"nb":{"cardinality":{"field":"emails.address"}}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"having_filter":{"bucket_selector":{"buckets_path":{"nb":"e>nb"},""",
+        """"script":{"source":"(params.nb == null ? false : (params.nb > 1))"}}},""",
+        """"e":{"nested":{"path":"emails"},"aggs":{"nb":{"cardinality":{"field":"emails.address"}}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -199,12 +240,16 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
     // buckets, which the response reader never looks for inside a bucket -- NULL on every group.
     queryOf(
       "SELECT i.qty AS q, MIN(i.qty) AS m FROM orders o JOIN UNNEST(o.items) AS i GROUP BY i.qty"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"i":{"nested":{"path":"items"},""",
-      """"aggs":{""",
-      itemsQty,
-      ""","aggs":{"m":{"min":{"field":"items.qty"}}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"i":{"nested":{"path":"items"},""",
+        """"aggs":{""",
+        itemsQty,
+        ""","aggs":{"m":{"min":{"field":"items.qty"}}}}}}}}"""
+      ).mkString,
+      "q",
+      "items.qty"
+    )
   }
 
   it should "sit beside the HAVING selector that reads it" in {
@@ -212,29 +257,41 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
     queryOf(
       """SELECT i.qty AS q, MIN(i.qty) AS m FROM orders o JOIN UNNEST(o.items) AS i
         |GROUP BY i.qty HAVING MIN(i.qty) > 1""".stripMargin
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"i":{"nested":{"path":"items"},""",
-      """"aggs":{""",
-      itemsQty,
-      ""","aggs":{"m":{"min":{"field":"items.qty"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"m":"m"},"script":{"source":"""",
-      """(((def) (params.m == null || Double.isNaN(params.m) || Double.isInfinite(params.m) ? null : params.m))""",
-      """ == null ? false : """,
-      """(((def) (params.m == null || Double.isNaN(params.m) || Double.isInfinite(params.m) ? null : params.m))""",
-      """ > 1))"}}}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"i":{"nested":{"path":"items"},""",
+        """"aggs":{""",
+        itemsQty,
+        ""","aggs":{"m":{"min":{"field":"items.qty"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"m":"m"},"script":{"source":"""",
+        """(((def) (params.m == null || Double.isNaN(params.m) || Double.isInfinite(params.m) ? null : params.m))""",
+        """ == null ? false : """,
+        """(((def) (params.m == null || Double.isNaN(params.m) || Double.isInfinite(params.m) ? null : params.m))""",
+        """ > 1))"}}}}}}}}}"""
+      ).mkString,
+      "q",
+      "items.qty"
+    )
   }
 
   it should "be a sub-aggregation of the innermost bucket over two keys of the same array" in {
     queryOf(
       """SELECT i.sku AS k, i.qty AS q, MIN(i.qty) AS m FROM orders o JOIN UNNEST(o.items) AS i
         |GROUP BY i.sku, i.qty""".stripMargin
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"i":{"nested":{"path":"items"},""",
-      """"aggs":{"k":{"terms":{"field":"items.sku","size":65536,"min_doc_count":1},"aggs":{""",
-      itemsQty,
-      ""","aggs":{"m":{"min":{"field":"items.qty"}}}}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      NullGroupPins.withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"i":{"nested":{"path":"items"},""",
+          """"aggs":{"k":{"terms":{"field":"items.sku","size":65536,"min_doc_count":1},"aggs":{""",
+          itemsQty,
+          ""","aggs":{"m":{"min":{"field":"items.qty"}}}}}}}}}}"""
+        ).mkString,
+        "q",
+        "items.qty"
+      ),
+      "k",
+      "items.sku"
+    )
   }
 
   private def occurrences(text: String, part: String): Int =
@@ -250,8 +307,10 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
       """SELECT o.category AS c, i.qty AS q, MIN(i.qty) AS m FROM orders o JOIN UNNEST(o.items) AS i
         |GROUP BY o.category, i.qty""".stripMargin
     )
-    occurrences(query, """"m":{"min":{"field":"items.qty"}}""") shouldBe 1
-    occurrences(query, itemsQty) shouldBe 1
+    // TF-2c: once in the root level's tree and once in its NULL group's copy of it; in each, under
+    // the UNNEST level and under that level's NULL group
+    occurrences(query, """"m":{"min":{"field":"items.qty"}}""") shouldBe 4
+    occurrences(query, itemsQty) shouldBe 2
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -318,7 +377,8 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
     val query = mappedQueryOf(
       s"SELECT i.qty AS q, o.category AS c, MIN(i.qty) AS m $unnestOrders GROUP BY i.qty, o.category"
     )
-    occurrences(query, itemsQty + ""","aggs":{"m":{"min":{"field":"items.qty"}}}""") shouldBe 1
+    // TF-2c: in the root level's tree and in its NULL group's copy of it
+    occurrences(query, itemsQty + ""","aggs":{"m":{"min":{"field":"items.qty"}}}""") shouldBe 2
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -335,20 +395,24 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
     // -- a `doc[]` read where there is no document, the transform twice, a method on a nullable.
     queryOf(
       "SELECT id, COUNT(x) AS c FROM t GROUP BY id HAVING MAX(YEAR(createdAt)) > 2020"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"c":{"value_count":{"field":"x"}},""",
-      maxYearCreatedAt,
-      ""","having_filter":{"bucket_selector":{"buckets_path":{"max_year_createdat":"max_year_createdat"},""",
-      """"script":{"source":"""",
-      """(((def) (params.max_year_createdat == null""",
-      """ || Double.isNaN(params.max_year_createdat)""",
-      """ || Double.isInfinite(params.max_year_createdat) ? null : params.max_year_createdat)) == null ? false : """,
-      """(((def) (params.max_year_createdat == null""",
-      """ || Double.isNaN(params.max_year_createdat)""",
-      """ || Double.isInfinite(params.max_year_createdat) ? null : params.max_year_createdat)) > 2020))"}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"c":{"value_count":{"field":"x"}},""",
+        maxYearCreatedAt,
+        ""","having_filter":{"bucket_selector":{"buckets_path":{"max_year_createdat":"max_year_createdat"},""",
+        """"script":{"source":"""",
+        """(((def) (params.max_year_createdat == null""",
+        """ || Double.isNaN(params.max_year_createdat)""",
+        """ || Double.isInfinite(params.max_year_createdat) ? null : params.max_year_createdat)) == null ? false : """,
+        """(((def) (params.max_year_createdat == null""",
+        """ || Double.isNaN(params.max_year_createdat)""",
+        """ || Double.isInfinite(params.max_year_createdat) ? null : params.max_year_createdat)) > 2020))"}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   it should "compose under OR as one guarded expression per term (issue #223)" in {
@@ -356,125 +420,159 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
     // parsed as `left == null ? false : ((left > 2020) || params.c > 5)`: a null left swallowed B.
     queryOf(
       "SELECT id, COUNT(x) AS c FROM t GROUP BY id HAVING MAX(YEAR(createdAt)) > 2020 OR COUNT(x) > 5"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"c":{"value_count":{"field":"x"}},""",
-      maxYearCreatedAt,
-      ""","having_filter":{"bucket_selector":{"buckets_path":{"max_year_createdat":"max_year_createdat","c":"c"},""",
-      """"script":{"source":"""",
-      """(((def) (params.max_year_createdat == null""",
-      """ || Double.isNaN(params.max_year_createdat)""",
-      """ || Double.isInfinite(params.max_year_createdat) ? null : params.max_year_createdat)) == null ? false : """,
-      """(((def) (params.max_year_createdat == null""",
-      """ || Double.isNaN(params.max_year_createdat)""",
-      """ || Double.isInfinite(params.max_year_createdat) ? null : params.max_year_createdat)) > 2020))""",
-      """ || """,
-      """(params.c == null ? false : (params.c > 5))"}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"c":{"value_count":{"field":"x"}},""",
+        maxYearCreatedAt,
+        ""","having_filter":{"bucket_selector":{"buckets_path":{"max_year_createdat":"max_year_createdat","c":"c"},""",
+        """"script":{"source":"""",
+        """(((def) (params.max_year_createdat == null""",
+        """ || Double.isNaN(params.max_year_createdat)""",
+        """ || Double.isInfinite(params.max_year_createdat) ? null : params.max_year_createdat)) == null ? false : """,
+        """(((def) (params.max_year_createdat == null""",
+        """ || Double.isNaN(params.max_year_createdat)""",
+        """ || Double.isInfinite(params.max_year_createdat) ? null : params.max_year_createdat)) > 2020))""",
+        """ || """,
+        """(params.c == null ? false : (params.c > 5))"}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   it should "guard an aggregate on the right-hand side too (AC 4b)" in {
-    queryOf("SELECT id FROM t GROUP BY id HAVING MAX(a) > MIN(b)") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"max_a":{"max":{"field":"a"}},"min_b":{"min":{"field":"b"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"max_a":"max_a","min_b":"min_b"},""",
-      """"script":{"source":"""",
-      """(((def) (params.max_a == null""",
-      """ || Double.isNaN(params.max_a)""",
-      """ || Double.isInfinite(params.max_a) ? null : params.max_a)) == null""",
-      """ || ((def) (params.min_b == null""",
-      """ || Double.isNaN(params.min_b)""",
-      """ || Double.isInfinite(params.min_b) ? null : params.min_b)) == null ? false : """,
-      """(((def) (params.max_a == null""",
-      """ || Double.isNaN(params.max_a)""",
-      """ || Double.isInfinite(params.max_a) ? null : params.max_a)) > ((def) (params.min_b == null""",
-      """ || Double.isNaN(params.min_b)""",
-      """ || Double.isInfinite(params.min_b) ? null : params.min_b))))"}}}}}}}"""
-    ).mkString
+    queryOf("SELECT id FROM t GROUP BY id HAVING MAX(a) > MIN(b)") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"max_a":{"max":{"field":"a"}},"min_b":{"min":{"field":"b"}},""",
+          """"having_filter":{"bucket_selector":{"buckets_path":{"max_a":"max_a","min_b":"min_b"},""",
+          """"script":{"source":"""",
+          """(((def) (params.max_a == null""",
+          """ || Double.isNaN(params.max_a)""",
+          """ || Double.isInfinite(params.max_a) ? null : params.max_a)) == null""",
+          """ || ((def) (params.min_b == null""",
+          """ || Double.isNaN(params.min_b)""",
+          """ || Double.isInfinite(params.min_b) ? null : params.min_b)) == null ? false : """,
+          """(((def) (params.max_a == null""",
+          """ || Double.isNaN(params.max_a)""",
+          """ || Double.isInfinite(params.max_a) ? null : params.max_a)) > ((def) (params.min_b == null""",
+          """ || Double.isNaN(params.min_b)""",
+          """ || Double.isInfinite(params.min_b) ? null : params.min_b))))"}}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   it should "convert a temporal literal to epoch millis inside the guard (issue #223)" in {
     // The conversion used to be appended to the WHOLE predicate; guarded, it would land on the boolean.
     queryOf(
       "SELECT id FROM t GROUP BY id HAVING MAX(DATE_TRUNC(createdAt, DAY)) > now - interval 7 day"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"max_date_trunc_createdat_day":{"max":{"field":"createdAt","script":{"lang":"painless",""",
-      """"source":"def param1 = (doc['createdAt'].size() == 0 ? null : """,
-      """doc['createdAt'].value.toInstant().atZone(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS)); param1"}}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"max_date_trunc_createdat_day":"max_date_trunc_createdat_day"},""",
-      """"script":{"source":"""",
-      """(((def) (params.max_date_trunc_createdat_day == null""",
-      """ || Double.isNaN(params.max_date_trunc_createdat_day)""",
-      """ || Double.isInfinite(params.max_date_trunc_createdat_day) ? null : params.max_date_trunc_createdat_day)) == null ? false : """,
-      """(((def) """,
-      """(params.max_date_trunc_createdat_day == null""",
-      """ || Double.isNaN(params.max_date_trunc_createdat_day)""",
-      """ || Double.isInfinite(params.max_date_trunc_createdat_day) ? null : params.max_date_trunc_createdat_day)) > ZonedDateTime.ofInstant(Instant.ofEpochMilli(params.__now__), ZoneId.of('Z'))""",
-      """.minus(7, ChronoUnit.DAYS).toInstant().toEpochMilli()))","params":{"__now__":1767139200000}}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"max_date_trunc_createdat_day":{"max":{"field":"createdAt","script":{"lang":"painless",""",
+        """"source":"def param1 = (doc['createdAt'].size() == 0 ? null : """,
+        """doc['createdAt'].value.toInstant().atZone(ZoneId.of('Z')).truncatedTo(ChronoUnit.DAYS)); param1"}}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"max_date_trunc_createdat_day":"max_date_trunc_createdat_day"},""",
+        """"script":{"source":"""",
+        """(((def) (params.max_date_trunc_createdat_day == null""",
+        """ || Double.isNaN(params.max_date_trunc_createdat_day)""",
+        """ || Double.isInfinite(params.max_date_trunc_createdat_day) ? null : params.max_date_trunc_createdat_day)) == null ? false : """,
+        """(((def) """,
+        """(params.max_date_trunc_createdat_day == null""",
+        """ || Double.isNaN(params.max_date_trunc_createdat_day)""",
+        """ || Double.isInfinite(params.max_date_trunc_createdat_day) ? null : params.max_date_trunc_createdat_day)) > ZonedDateTime.ofInstant(Instant.ofEpochMilli(params.__now__), ZoneId.of('Z'))""",
+        """.minus(7, ChronoUnit.DAYS).toInstant().toEpochMilli()))","params":{"__now__":1767139200000}}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   "BETWEEN over an aggregate" should "read the guarded metric as two comparisons (AC 4b)" in {
     // The document form rendered the chained `1 <= p <= 5`, which Painless rejects.
-    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) BETWEEN 1 AND 5") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x"},""",
-      """"script":{"source":"(params.count_x == null ? false : (params.count_x >= 1 && params.count_x <= 5))"}}}}}}}"""
-    ).mkString
+    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) BETWEEN 1 AND 5") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
+          """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x"},""",
+          """"script":{"source":"(params.count_x == null ? false : (params.count_x >= 1 && params.count_x <= 5))"}}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   it should "keep its NOT (AC 4b)" in {
-    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) NOT BETWEEN 1 AND 5") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x"},""",
-      """"script":{"source":"(params.count_x == null ? false : !(params.count_x >= 1 && params.count_x <= 5))"}}}}}}}"""
-    ).mkString
+    queryOf(
+      "SELECT id FROM t GROUP BY id HAVING COUNT(x) NOT BETWEEN 1 AND 5"
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x"},""",
+        """"script":{"source":"(params.count_x == null ? false : !(params.count_x >= 1 && params.count_x <= 5))"}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   "IN over an aggregate" should "read the guarded metric through a list membership (AC 4b)" in {
-    queryOf("SELECT id FROM t GROUP BY id HAVING MAX(x) IN (1, 2)") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"max_x":{"max":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"max_x":"max_x"},""",
-      """"script":{"source":"""",
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : """,
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == 1""",
-      """ || ((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == 2))"}}}}}}}"""
-    ).mkString
+    queryOf("SELECT id FROM t GROUP BY id HAVING MAX(x) IN (1, 2)") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"max_x":{"max":{"field":"x"}},""",
+          """"having_filter":{"bucket_selector":{"buckets_path":{"max_x":"max_x"},""",
+          """"script":{"source":"""",
+          """(((def) (params.max_x == null""",
+          """ || Double.isNaN(params.max_x)""",
+          """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : """,
+          """(((def) (params.max_x == null""",
+          """ || Double.isNaN(params.max_x)""",
+          """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == 1""",
+          """ || ((def) (params.max_x == null""",
+          """ || Double.isNaN(params.max_x)""",
+          """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == 2))"}}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   it should "keep its NOT (AC 4b)" in {
-    queryOf("SELECT id FROM t GROUP BY id HAVING MAX(x) NOT IN (1, 2)") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"max_x":{"max":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"max_x":"max_x"},""",
-      """"script":{"source":"""",
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : !""",
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == 1""",
-      """ || ((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == 2))"}}}}}}}"""
-    ).mkString
+    queryOf("SELECT id FROM t GROUP BY id HAVING MAX(x) NOT IN (1, 2)") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"max_x":{"max":{"field":"x"}},""",
+          """"having_filter":{"bucket_selector":{"buckets_path":{"max_x":"max_x"},""",
+          """"script":{"source":"""",
+          """(((def) (params.max_x == null""",
+          """ || Double.isNaN(params.max_x)""",
+          """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : !""",
+          """(((def) (params.max_x == null""",
+          """ || Double.isNaN(params.max_x)""",
+          """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == 1""",
+          """ || ((def) (params.max_x == null""",
+          """ || Double.isNaN(params.max_x)""",
+          """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == 2))"}}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   // `COUNT(x) IN (…)` was REJECTED by the shared Expression.validate (BIGINT vs ARRAY<BIGINT>) until
@@ -483,77 +581,104 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
   // the same shape -- the S2-1 defect (Integer literals vs a boxed Double) was exactly a typing
   // mismatch that a parse-level pin cannot see.
   it should "emit the same guarded chain for a COUNT metric, newly accepted (T3-3)" in {
-    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) IN (1, 2)") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x"},""",
-      """"script":{"source":"(params.count_x == null ? false : (params.count_x == 1 || params.count_x == 2))"}}}}}}}"""
-    ).mkString
+    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) IN (1, 2)") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
+          """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x"},""",
+          """"script":{"source":"(params.count_x == null ? false : (params.count_x == 1 || params.count_x == 2))"}}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   it should "keep the NOT of a COUNT metric (T3-3)" in {
-    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) NOT IN (1, 2)") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x"},""",
-      """"script":{"source":"(params.count_x == null ? false : !(params.count_x == 1 || params.count_x == 2))"}}}}}}}"""
-    ).mkString
+    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) NOT IN (1, 2)") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"count_x":{"value_count":{"field":"x"}},""",
+          """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x"},""",
+          """"script":{"source":"(params.count_x == null ? false : !(params.count_x == 1 || params.count_x == 2))"}}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   "A AND NOT B" should "negate the RIGHT operand, inside its guard (R2-2)" in {
     // The selector used to prefix `!` to the LEFT operand -- the exact complement of what was asked.
     // The NOT is pushed into the right-hand comparison (`> 3` becomes `<= 3`) so a bucket whose
     // metric is missing still fails it, as SQL's three-valued NOT would.
-    queryOf("SELECT id FROM t GROUP BY id HAVING COUNT(x) > 5 AND NOT MAX(x) > 3") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"count_x":{"value_count":{"field":"x"}},"max_x":{"max":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x","max_x":"max_x"},""",
-      """"script":{"source":"((params.count_x == null ? false : (params.count_x > 5))) && """,
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : """,
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) <= 3))"}}}}}}}"""
-    ).mkString
+    queryOf(
+      "SELECT id FROM t GROUP BY id HAVING COUNT(x) > 5 AND NOT MAX(x) > 3"
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"count_x":{"value_count":{"field":"x"}},"max_x":{"max":{"field":"x"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"count_x":"count_x","max_x":"max_x"},""",
+        """"script":{"source":"((params.count_x == null ? false : (params.count_x > 5))) && """,
+        """(((def) (params.max_x == null""",
+        """ || Double.isNaN(params.max_x)""",
+        """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : """,
+        """(((def) (params.max_x == null""",
+        """ || Double.isNaN(params.max_x)""",
+        """ || Double.isInfinite(params.max_x) ? null : params.max_x)) <= 3))"}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   it should "negate a leading NOT the same way" in {
-    queryOf("SELECT id FROM t GROUP BY id HAVING NOT MAX(x) > 3") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"max_x":{"max":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"max_x":"max_x"},""",
-      """"script":{"source":"""",
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : """,
-      """(((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) <= 3))"}}}}}}}"""
-    ).mkString
+    queryOf("SELECT id FROM t GROUP BY id HAVING NOT MAX(x) > 3") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"max_x":{"max":{"field":"x"}},""",
+          """"having_filter":{"bucket_selector":{"buckets_path":{"max_x":"max_x"},""",
+          """"script":{"source":"""",
+          """(((def) (params.max_x == null""",
+          """ || Double.isNaN(params.max_x)""",
+          """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? false : """,
+          """(((def) (params.max_x == null""",
+          """ || Double.isNaN(params.max_x)""",
+          """ || Double.isInfinite(params.max_x) ? null : params.max_x)) <= 3))"}}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   "a HAVING that references a bucket_script by its alias" should "read the sibling pipeline aggregation (R2-1)" in {
     // `d` used to stay a bare identifier: no metric, `1 == 1`, no having_filter -- every group back.
-    queryOf("SELECT id, MAX(x) - MIN(x) AS d FROM t GROUP BY id HAVING d > 3") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"d":{"bucket_script":{"buckets_path":{"max_x":"max_x","min_x":"min_x"},""",
-      """"script":"params.max_x - params.min_x"}},""",
-      """"max_x":{"max":{"field":"x"}},"min_x":{"min":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"d":"d"},""",
-      """"script":{"source":"""",
-      """(((def) (params.d == null""",
-      """ || Double.isNaN(params.d)""",
-      """ || Double.isInfinite(params.d) ? null : params.d)) == null ? false : """,
-      """(((def) (params.d == null""",
-      """ || Double.isNaN(params.d)""",
-      """ || Double.isInfinite(params.d) ? null : params.d)) > 3))"}}}}}}}"""
-    ).mkString
+    queryOf(
+      "SELECT id, MAX(x) - MIN(x) AS d FROM t GROUP BY id HAVING d > 3"
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"d":{"bucket_script":{"buckets_path":{"max_x":"max_x","min_x":"min_x"},""",
+        """"script":"params.max_x - params.min_x"}},""",
+        """"max_x":{"max":{"field":"x"}},"min_x":{"min":{"field":"x"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"d":"d"},""",
+        """"script":{"source":"""",
+        """(((def) (params.d == null""",
+        """ || Double.isNaN(params.d)""",
+        """ || Double.isInfinite(params.d) ? null : params.d)) == null ? false : """,
+        """(((def) (params.d == null""",
+        """ || Double.isNaN(params.d)""",
+        """ || Double.isInfinite(params.d) ? null : params.d)) > 3))"}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   "a nested-level HAVING with now - interval" should "keep its condition (R2-6)" in {
@@ -562,21 +687,25 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
     queryOf(
       """SELECT e.domain FROM customers c JOIN UNNEST(c.emails) AS e
         |GROUP BY e.domain HAVING MAX(e.sent) > now - interval 7 day""".stripMargin
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"e":{"nested":{"path":"emails"},""",
-      """"aggs":{"e.domain":{"terms":{"field":"emails.domain","size":65536,"min_doc_count":1},""",
-      """"aggs":{"max_e_sent":{"max":{"field":"emails.sent"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"max_e_sent":"max_e_sent"},""",
-      """"script":{"source":"""",
-      """(((def) (params.max_e_sent == null""",
-      """ || Double.isNaN(params.max_e_sent)""",
-      """ || Double.isInfinite(params.max_e_sent) ? null : params.max_e_sent)) == null ? false : """,
-      """(((def) (params.max_e_sent == null""",
-      """ || Double.isNaN(params.max_e_sent)""",
-      """ || Double.isInfinite(params.max_e_sent) ? null : params.max_e_sent)) > """,
-      """ZonedDateTime.ofInstant(Instant.ofEpochMilli(params.__now__), ZoneId.of('Z')).minus(7, ChronoUnit.DAYS)""",
-      """.toInstant().toEpochMilli()))","params":{"__now__":1767139200000}}}}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"e":{"nested":{"path":"emails"},""",
+        """"aggs":{"e.domain":{"terms":{"field":"emails.domain","size":65536,"min_doc_count":1},""",
+        """"aggs":{"max_e_sent":{"max":{"field":"emails.sent"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"max_e_sent":"max_e_sent"},""",
+        """"script":{"source":"""",
+        """(((def) (params.max_e_sent == null""",
+        """ || Double.isNaN(params.max_e_sent)""",
+        """ || Double.isInfinite(params.max_e_sent) ? null : params.max_e_sent)) == null ? false : """,
+        """(((def) (params.max_e_sent == null""",
+        """ || Double.isNaN(params.max_e_sent)""",
+        """ || Double.isInfinite(params.max_e_sent) ? null : params.max_e_sent)) > """,
+        """ZonedDateTime.ofInstant(Instant.ofEpochMilli(params.__now__), ZoneId.of('Z')).minus(7, ChronoUnit.DAYS)""",
+        """.toInstant().toEpochMilli()))","params":{"__now__":1767139200000}}}}}}}}}}"""
+      ).mkString,
+      "e.domain",
+      "emails.domain"
+    )
   }
 
   "the validator" should "reject the shapes the pipeline cannot express, loudly" in {
@@ -602,13 +731,17 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
     // The sub-aggregation key and the `order` key were both `""`.
     queryOf(
       "SELECT id, COUNT(x) AS c FROM t GROUP BY id ORDER BY MAX(ABS(salary)) DESC"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      """"terms":{"field":"id","size":65536,"min_doc_count":1,"order":{"max_abs_salary":"desc"}},""",
-      """"aggs":{"c":{"value_count":{"field":"x"}},"max_abs_salary":{"max":{"script":{"lang":"painless",""",
-      """"source":"def param1 = (doc['salary'].size() == 0 ? null : doc['salary'].value); """,
-      """(param1 == null) ? null : Double.valueOf(Math.abs(param1))"}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        """"terms":{"field":"id","size":65536,"min_doc_count":1,"order":{"max_abs_salary":"desc"}},""",
+        """"aggs":{"c":{"value_count":{"field":"x"}},"max_abs_salary":{"max":{"script":{"lang":"painless",""",
+        """"source":"def param1 = (doc['salary'].size() == 0 ? null : doc['salary'].value); """,
+        """(param1 == null) ? null : Double.valueOf(Math.abs(param1))"}}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -617,23 +750,34 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
 
   "arithmetic over aggregates" should "create its operands and read them as params (issue #54)" in {
     // Was: no `max`/`min` at all, `buckets_path {"d":"d"}` (itself) and `params.x - params.x`.
-    queryOf("SELECT id, MAX(x) - MIN(x) AS d FROM t GROUP BY id") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"d":{"bucket_script":{"buckets_path":{"max_x":"max_x","min_x":"min_x"},""",
-      """"script":"params.max_x - params.min_x"}},""",
-      """"max_x":{"max":{"field":"x"}},"min_x":{"min":{"field":"x"}}}}}}"""
-    ).mkString
+    queryOf("SELECT id, MAX(x) - MIN(x) AS d FROM t GROUP BY id") shouldBe NullGroupPins
+      .withNullGroup(
+        Seq(
+          """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+          terms,
+          ""","aggs":{"d":{"bucket_script":{"buckets_path":{"max_x":"max_x","min_x":"min_x"},""",
+          """"script":"params.max_x - params.min_x"}},""",
+          """"max_x":{"max":{"field":"x"}},"min_x":{"min":{"field":"x"}}}}}}"""
+        ).mkString,
+        "id",
+        "id"
+      )
   }
 
   it should "reuse an operand that is also a SELECT item (issue #54)" in {
-    queryOf("SELECT id, MAX(x) AS m, MAX(x) - MIN(x) AS d FROM t GROUP BY id") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
-      terms,
-      ""","aggs":{"d":{"bucket_script":{"buckets_path":{"m":"m","min_x":"min_x"},""",
-      """"script":"params.m - params.min_x"}},"m":{"max":{"field":"x"}},""",
-      """"min_x":{"min":{"field":"x"}}}}}}"""
-    ).mkString
+    queryOf(
+      "SELECT id, MAX(x) AS m, MAX(x) - MIN(x) AS d FROM t GROUP BY id"
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"id":{""",
+        terms,
+        ""","aggs":{"d":{"bucket_script":{"buckets_path":{"m":"m","min_x":"min_x"},""",
+        """"script":"params.m - params.min_x"}},"m":{"max":{"field":"x"}},""",
+        """"min_x":{"min":{"field":"x"}}}}}}"""
+      ).mkString,
+      "id",
+      "id"
+    )
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -942,6 +1086,17 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
       .map(_.get("percents").elements().asScala.toSeq.map(_.asDouble()))
       .getOrElse(fail(s"not a percentiles aggregation: $node"))
 
+  /** TF-2c (D1) -- how many copies of a level's sub-aggregations `json` carries: the level's own,
+    * and one per NULL group beside a level (`NullGroup.siblingOf`).
+    */
+  private def copies(json: String): Int = {
+    def names(node: JsonNode): Seq[String] =
+      Option(node.get("aggs")).toSeq.flatMap(
+        _.fields().asScala.toSeq.flatMap(entry => entry.getKey +: names(entry.getValue))
+      )
+    1 + names(mapper.readTree(json)).count(NullGroup.isNullGroupName)
+  }
+
   /** The percents of every emitted `percentiles` aggregation, one entry per aggregation. */
   private def percentileNodes(json: String): Seq[Seq[Double]] =
     valuesOf(mapper.readTree(json), "percentiles").map(
@@ -993,13 +1148,17 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
     // resolution a search over one concrete index sends
     percentileShapes.foreach { case (sql, _) =>
       val (_, json) = bodiesAt(sql).last
-      withClue(s"[R2] $sql\n$json\n")(percentileNodes(json) should have size 1)
+      withClue(s"[R2] $sql\n$json\n") {
+        // one per copy of the level's sub-aggregations (TF-2c), the same one in each
+        percentileNodes(json) should have size copies(json).toLong
+        percentileNodes(json).distinct should have size 1
+      }
     }
     bodiesAt(s"${pair.replace(" FROM", s", ${px.format("0.99")} AS c FROM")} HAVING b > 1")
       .foreach { case (res, json) =>
         withClue(s"[$res] $json\n") {
-          percentileNodes(json) shouldBe Seq(Seq(50.0, 90.0, 99.0))
-          pipelineReads(json).map(_._1) shouldBe Seq("a[90.0]")
+          percentileNodes(json) shouldBe Seq.fill(copies(json))(Seq(50.0, 90.0, 99.0))
+          pipelineReads(json).map(_._1) shouldBe Seq.fill(copies(json))("a[90.0]")
         }
       }
   }
@@ -1014,8 +1173,8 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
       bodiesAt(sql).foreach { case (res, json) =>
         withClue(s"[$res] $sql\n$json\n") {
           val read = pipelineReads(json)
-          read.flatMap(_._3).sorted shouldBe Seq(50.0, 90.0)
-          percentileNodes(json) shouldBe Seq(Seq(50.0, 90.0))
+          read.flatMap(_._3).sorted shouldBe Seq(50.0, 90.0).flatMap(Seq.fill(copies(json))(_))
+          percentileNodes(json) shouldBe Seq.fill(copies(json))(Seq(50.0, 90.0))
         }
       }
     }
@@ -1025,12 +1184,17 @@ class AggregationNamingSpec extends AnyFlatSpec with Matchers {
     val p = "PERCENTILE_CONT(%s) WITHIN GROUP (ORDER BY e.size)"
     val select = s"SELECT e.domain, ${p.format("0.5")} AS a, ${p.format("0.9")} AS b " +
       "FROM customers c JOIN UNNEST(c.emails) AS e GROUP BY e.domain"
-    Seq(s"$select HAVING b > 1", s"$select ORDER BY b DESC").foreach { sql =>
-      val json = queryOf(sql)
-      withClue(s"$sql\n$json\n") {
-        pipelineReads(json).map(r => r._1 -> r._3) shouldBe Seq("a[90.0]" -> Some(90.0))
-        percentileNodes(json) shouldBe Seq(Seq(50.0, 90.0))
-      }
+    // a HAVING's `bucket_selector` is copied into the level's NULL group (TF-2c), as every
+    // sub-aggregation is; an ORDER BY key is the level's own `terms` order, which its NULL group --
+    // one bucket, nothing to order -- does not carry
+    Seq(s"$select HAVING b > 1" -> true, s"$select ORDER BY b DESC" -> false).foreach {
+      case (sql, copied) =>
+        val json = queryOf(sql)
+        withClue(s"$sql\n$json\n") {
+          pipelineReads(json).map(r => r._1 -> r._3) shouldBe
+          Seq.fill(if (copied) copies(json) else 1)("a[90.0]" -> Some(90.0))
+          percentileNodes(json) shouldBe Seq.fill(copies(json))(Seq(50.0, 90.0))
+        }
     }
   }
 

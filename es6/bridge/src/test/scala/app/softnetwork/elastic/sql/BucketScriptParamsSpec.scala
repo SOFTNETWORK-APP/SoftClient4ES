@@ -64,7 +64,9 @@ class BucketScriptParamsSpec extends AnyFlatSpec with Matchers {
     ).foreach { sql =>
       withClue(s"[$sql] ") {
         val scripts = bucketScripts(sql)
-        scripts should have size 1
+        // the group's calculation and its NULL group's copy of it (TF-2c), the same script
+        scripts should have size 2
+        scripts.distinct should have size 1
         val script = scripts.head.get("script")
         script.isObject shouldBe true
         script.get("source").asText() should include("params.__now__")
@@ -76,7 +78,8 @@ class BucketScriptParamsSpec extends AnyFlatSpec with Matchers {
 
   "a per-group calculation without the clock" should "be sent as it always was" in {
     val scripts = bucketScripts("SELECT g, MAX(d) - MIN(d) AS x FROM t GROUP BY g")
-    scripts should have size 1
+    scripts should have size 2
+    scripts.distinct should have size 1
     scripts.head.get("script").isTextual shouldBe true
   }
 }

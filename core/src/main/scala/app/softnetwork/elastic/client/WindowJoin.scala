@@ -349,7 +349,8 @@ private[client] object WindowJoin {
 
   /** The partition key of one hit `fields` entry (an array of values) through a covered level's
     * `reader` (D5): one value is read; none, or a JSON `null`, is a NULL component (no bucket at
-    * 0.25.0); several are [[AggregateReading.Unread]], which pairs with no bucket.
+    * 0.25.0; the level's NULL partition since TF-2c); several are [[AggregateReading.Unread]],
+    * which pairs with no bucket.
     */
   private[client] def keyOf(node: JsonNode, reader: AggregateReading.KeyReader): Any =
     if (node == null || node.isNull) null

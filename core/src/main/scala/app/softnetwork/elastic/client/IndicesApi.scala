@@ -17,8 +17,8 @@
 package app.softnetwork.elastic.client
 
 import akka.actor.ActorSystem
-import akka.stream.scaladsl.Source
-import app.softnetwork.elastic.client.bulk.{BulkOptions, BulkResult}
+import akka.stream.scaladsl.{Sink, Source}
+import app.softnetwork.elastic.client.bulk.{BulkCallbacks, BulkOptions, BulkResult}
 import app.softnetwork.elastic.client.result._
 import app.softnetwork.elastic.schema.Index
 import app.softnetwork.elastic.sql.PainlessContextType
@@ -1630,11 +1630,66 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
           )
       }
 
-  /** Shared post-parse path for both [[insertByQuery]] overloads. */
+  /** TF-2c (A-13) -- [[insertByQuery]] whose SELECT's rows were already read and their PRIMARY KEY
+    * checked ([[keyedAggregationDocuments]]): `documents` are bulked as they are, no second search.
+    * The population of a `CREATE TABLE ... AS SELECT` -- `insert`, the statement `TableExecutor`
+    * judged (TF-2d-F6), already parsed -- whose key it checked before any DDL; every other step is
+    * [[insertByQuery]] 's.
+    */
+  private[client] def insertCheckedByQuery(
+    index: String,
+    insert: Insert,
+    documents: Array[String]
+  )(implicit system: ActorSystem): Future[ElasticResult[DmlResult]] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    val result = for {
+      _   <- Future.fromTry(validateInsertIndex(index).toTry)
+      out <- runInsertByQuery(index, insert, refresh = true, checked = Some(documents))
+    } yield out
+    insertResultFinalize(index, result)
+  }
+
+  /** TF-2c (A-3, A-13) -- the rows `single` answers, written into `target` -- an AGGREGATION into a
+    * table with a PRIMARY KEY ([[IndicesApi.checksNullKeys]]) --, each converted to the document it
+    * is written as (`target`'s dates, `WriteDates.target`) and its key read there
+    * ([[IndicesApi.nullKeyOf]]): `Left(column)`, the first key column a row holds no value for (a
+    * GROUP BY's NULL group, which no document `_id` can hold), checked on every row before any is
+    * written -- the rows are ONE search's, in memory already. ONE function for both writes: `INSERT
+    * ... SELECT` runs it before its first bulk item, `CREATE TABLE ... AS SELECT` before any DDL,
+    * then bulks the documents it answers ([[insertCheckedByQuery]]).
+    */
+  private[client] def keyedAggregationDocuments(
+    single: SingleSearch,
+    target: Schema
+  )(implicit system: ActorSystem): Future[Either[String, Array[String]]] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    implicit val context: ConversionContext = DocumentContext(WriteDates.target(target))
+    val keys = target.primaryKey.toArray
+    scroll(single).runWith(Sink.seq).map { rows =>
+      val documents = new Array[String](rows.size)
+      val it = rows.iterator
+      var missing: Option[String] = None
+      var n = 0
+      while (missing.isEmpty && it.hasNext) {
+        // Even with `elastic.include-document-id` enabled, the id column must never be written
+        // into the target documents' _source.
+        val document: JsonNode = it.next()._1 - ElasticConversion.DocumentIdField
+        missing = IndicesApi.nullKeyOf(document, keys)
+        documents(n) = document.toString
+        n += 1
+      }
+      missing.toLeft(documents)
+    }
+  }
+
+  /** Shared post-parse path for both [[insertByQuery]] overloads -- and for
+    * [[insertCheckedByQuery]], whose `checked` documents replace the SELECT's search (A-13).
+    */
   private def runInsertByQuery(
     index: String,
     parsed: Insert,
-    refresh: Boolean
+    refresh: Boolean,
+    checked: Option[Array[String]] = None
   )(implicit system: ActorSystem): Future[BulkResult] = {
     implicit val ec: ExecutionContext = system.dispatcher
     for {
@@ -1804,62 +1859,97 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       suffixPattern = idx.partitionBy.flatMap(_.dateFormats.headOption)
 
       // 5. Build source of documents
-      source <- Future.fromTry((parsed.values match {
-
-        // INSERT … VALUES
-        case Right(_) =>
-          parsed.toJson match {
-            case Some(jsonNode) =>
-              val arrayNode = jsonNode.asInstanceOf[ArrayNode]
-              val docs: Seq[JsonNode] = arrayNode.elements().asScala.toSeq
-              Right(Source.fromIterator(() => docs.map(_.toString).toIterator))
-            case None =>
-              Left(
+      source <- parsed.values match {
+        // TF-2c (A-13) -- a CREATE TABLE ... AS SELECT's rows, read and their key checked before
+        // any DDL (`TableExecutor`): bulked as they are, no second search
+        case Left(_: SingleSearch) if checked.isDefined =>
+          val documents = checked.get
+          Future.successful(Source.fromIterator(() => documents.iterator))
+        // TF-2c (A-3) -- an AGGREGATION's rows into a target with a template PRIMARY KEY: its NULL
+        // group answers a row whose key is NULL, which the template `_id` cannot hold. Checked on
+        // every row before the first bulk item ([[keyedAggregationDocuments]]): refused with HTTP
+        // 400 naming the column, nothing written, as DuckDB refuses the statement
+        case Left(single: SingleSearch) if IndicesApi.checksNullKeys(single, idx) =>
+          keyedAggregationDocuments(single, idx).flatMap {
+            case Right(documents) =>
+              Future.successful(Source.fromIterator(() => documents.iterator))
+            case Left(column) =>
+              Future.failed(
                 ElasticError(
-                  message = "Invalid INSERT ... VALUES clause",
+                  message =
+                    s"INSERT INTO $index ... SELECT answers a row with no value for its primary " +
+                    s"key column '$column' (a GROUP BY answers one row for its NULL key): a " +
+                    "document key cannot be NULL, so nothing was written. Filter that row out " +
+                    "of the SELECT (WHERE ... IS NOT NULL).",
                   operation = Some("insertByQuery"),
                   index = Some(index),
                   statusCode = Some(400)
                 )
               )
           }
+        case values =>
+          Future.fromTry((values match {
 
-        // INSERT … AS SELECT
-        case Left(single: SingleSearch) =>
-          // SCHEMA-12 (D13): the rows become DOCUMENTS, written in main's shape -- the marker of
-          // the document plan: `scroll` reads the rows the query answers (`RowRoute`). TF-1e (D3):
-          // with the target's date tree, from the index loaded above (no request added), so a
-          // text is written as a date where the target indexes one
-          implicit val context: ConversionContext = DocumentContext(WriteDates.target(idx))
-          Right(
-            scroll(single).map { case (row, _) =>
-              // Even with `elastic.include-document-id` enabled, the id column must never be
-              // written into the target documents' _source.
-              val jsonNode: JsonNode = row - ElasticConversion.DocumentIdField
-              jsonNode.toString
-            }
-          )
+            // INSERT … VALUES
+            case Right(_) =>
+              parsed.toJson match {
+                case Some(jsonNode) =>
+                  val arrayNode = jsonNode.asInstanceOf[ArrayNode]
+                  val docs: Seq[JsonNode] = arrayNode.elements().asScala.toSeq
+                  Right(Source.fromIterator(() => docs.map(_.toString).toIterator))
+                case None =>
+                  Left(
+                    ElasticError(
+                      message = "Invalid INSERT ... VALUES clause",
+                      operation = Some("insertByQuery"),
+                      index = Some(index),
+                      statusCode = Some(400)
+                    )
+                  )
+              }
 
-        case Left(_) =>
-          Left(
-            ElasticError(
-              message = "INSERT AS SELECT requires a SELECT statement",
-              operation = Some("insertByQuery"),
-              index = Some(index),
-              statusCode = Some(400)
-            )
-          )
-      }).toTry)
+            // INSERT … AS SELECT
+            case Left(single: SingleSearch) =>
+              // SCHEMA-12 (D13): the rows become DOCUMENTS, written in main's shape -- the marker
+              // of the document plan: `scroll` reads the rows the query answers (`RowRoute`).
+              // TF-1e (D3): with the target's date tree, from the index loaded above (no request
+              // added), so a text is written as a date where the target indexes one
+              implicit val context: ConversionContext = DocumentContext(WriteDates.target(idx))
+              Right(
+                scroll(single).map { case (row, _) =>
+                  // Even with `elastic.include-document-id` enabled, the id column must never be
+                  // written into the target documents' _source.
+                  val jsonNode: JsonNode = row - ElasticConversion.DocumentIdField
+                  jsonNode.toString
+                }
+              )
 
-      // 6. Bulk insert
-      bulkResult <- bulkWithResult[String](
+            case Left(_) =>
+              Left(
+                ElasticError(
+                  message = "INSERT AS SELECT requires a SELECT statement",
+                  operation = Some("insertByQuery"),
+                  index = Some(index),
+                  statusCode = Some(400)
+                )
+              )
+          }).toTry)
+      }
+
+      // 6. Bulk insert -- TF-2c (Amendment 2): the `_id` of a NULL-aware key as its script
+      // writes it, so an upsert addresses the document its pipeline stored
+      bulkResult <- bulkWithResultOf[String](
         items = source,
         toDocument = identity,
         indexKey = Some(index),
         idKey = idKey,
         suffixDateKey = suffixKey,
         suffixDatePattern = suffixPattern,
-        update = Some(parsed.doUpdate)
+        update = Some(parsed.doUpdate),
+        delete = None,
+        parentIdKey = None,
+        callbacks = BulkCallbacks.default,
+        nullAwareKey = idx.nullAwareKey.isDefined
       )(BulkOptions(defaultIndex = index, disableRefresh = !refresh), system)
 
     } yield bulkResult
@@ -1920,16 +2010,23 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       suffixKey = idx.partitionBy.map(_.column)
       suffixPattern = idx.partitionBy.flatMap(_.dateFormats.headOption)
 
-      // 4. Bulk file copy
-      bulkResult <- bulkFromFile(
+      // 4. Bulk file copy -- TF-2c (Amendment 2): a NULL-aware key's `_id` (see `runInsertByQuery`)
+      bulkResult <- bulkFromFileOf(
         filePath = source,
-        format = fileFormat.getOrElse(Unknown),
         indexKey = Some(target),
         idKey = idKey,
         suffixDateKey = suffixKey,
         suffixDatePattern = suffixPattern,
         update = Some(doUpdate),
-        hadoopConf = Some(hadoopConf.getOrElse(file.HadoopConfigurationFactory.forPath(source)))
+        delete = None,
+        parentIdKey = None,
+        callbacks = BulkCallbacks.default,
+        bufferSize = 500,
+        validateJson = true,
+        skipInvalid = true,
+        format = fileFormat.getOrElse(Unknown),
+        hadoopConf = Some(hadoopConf.getOrElse(file.HadoopConfigurationFactory.forPath(source))),
+        nullAwareKey = idx.nullAwareKey.isDefined
       )(BulkOptions(defaultIndex = target), system)
 
     } yield bulkResult
@@ -2486,6 +2583,35 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
 }
 
 object IndicesApi {
+
+  /** TF-2c (A-3, A-13) -- THE condition under which the rows `single` writes into `target` are read
+    * and their key checked before any is written ([[IndicesApi#keyedAggregationDocuments]]): an
+    * AGGREGATION (its NULL group answers a row whose key is NULL) into a table with a PRIMARY KEY
+    * whose `_id` is the template's. Read by `INSERT ... SELECT` and by `CREATE TABLE ... AS SELECT`
+    * alike (#292); a SELECT of hits keeps main's streamed route.
+    *
+    * Amendment 2 -- a NULL-aware key (`Table.nullAwareKey`, the decision its pipeline reads) gives
+    * a NULL component an `_id` of its own, its script's, which `BulkApi` builds too
+    * (`CompositeKey.idOf`): such a target stores the NULL group's row, streamed as a SELECT's.
+    */
+  private[client] def checksNullKeys(single: SingleSearch, target: Schema): Boolean =
+    target.primaryKey.nonEmpty && !single.returnsRows && target.nullAwareKey.isEmpty
+
+  /** TF-2c (A-3) -- the first primary key column `document` holds no value for (NULL, or no such
+    * top-level field), read as `BulkApi` reads the key it builds the `_id` from (the document's
+    * top-level column, `CompositeKey`), or `None`. One field lookup per key column, on the document
+    * the row is written as: never a lookup in the row itself, which is linear in its columns.
+    */
+  private[client] def nullKeyOf(document: JsonNode, keys: Array[String]): Option[String] = {
+    var missing: Option[String] = None
+    var i = 0
+    while (missing.isEmpty && i < keys.length) {
+      val value = document.get(keys(i))
+      if (value == null || value.isNull) missing = Some(keys(i))
+      i += 1
+    }
+    missing
+  }
 
   /** A FROM expression that names several indices: a `*` wildcard or a comma list. */
   private[client] def isPattern(source: String): Boolean =

@@ -576,8 +576,10 @@ trait ComputedProjectionSpec extends AnyFlatSpecLike with ElasticDockerTestKit w
         val kept = rowsOf(
           s"SELECT $e AS k, COUNT(*) AS c FROM $table GROUP BY $e HAVING k IN (0, 2, 3, 30, 2024)"
         ).map(_("k")).toSet
-        val expected =
-          all.filter(v => Set(0, 2, 3, 30, 2024).map(BigDecimal(_)).contains(numeric(v))).toSet
+        // the NULL group (TF-2c) is in no list: `k IN (…)` is UNKNOWN there, the group dropped
+        val expected = all
+          .filter(v => v != null && Set(0, 2, 3, 30, 2024).map(BigDecimal(_)).contains(numeric(v)))
+          .toSet
         if (kept != expected) Seq(s"[GROUP BY $e HAVING k IN] $kept, not $expected") else Nil
       }.fold(error => Seq(s"[$e HAVING] ${error.getMessage}"), identity)
     }

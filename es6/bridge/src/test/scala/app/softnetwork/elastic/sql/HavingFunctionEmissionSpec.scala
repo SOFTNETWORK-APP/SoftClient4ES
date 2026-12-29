@@ -181,24 +181,32 @@ class HavingFunctionEmissionSpec extends AnyFlatSpec with Matchers {
   // ---------------------------------------------------------------------------------------------
 
   "COALESCE over an aggregate" should "emit a bucket_selector reading the published metric" in {
-    queryOf(group + "COALESCE(COUNT(*), 0) > 1") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
-      terms,
-      ""","aggs":{"c":{"value_count":{"field":"_index"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c"},""",
-      """"script":{"source":"(params.c != null ? params.c : 0) > 1"}}}}}}}"""
-    ).mkString
+    queryOf(group + "COALESCE(COUNT(*), 0) > 1") shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
+        terms,
+        ""","aggs":{"c":{"value_count":{"field":"_index"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c"},""",
+        """"script":{"source":"(params.c != null ? params.c : 0) > 1"}}}}}}}"""
+      ).mkString,
+      "status",
+      "status"
+    )
   }
 
   "GREATEST over an aggregate" should "emit a bucket_selector skipping a NULL argument" in {
     // `GREATEST(NULL, 0)` is 0 -- the docs, and WHERE: with a literal argument it is never NULL.
-    queryOf(group + "GREATEST(COUNT(*), 0) > 1") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
-      terms,
-      ""","aggs":{"c":{"value_count":{"field":"_index"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c"},""",
-      """"script":{"source":"(params.c == null ? 0 : Math.max(params.c, 0)) > 1"}}}}}}}"""
-    ).mkString
+    queryOf(group + "GREATEST(COUNT(*), 0) > 1") shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
+        terms,
+        ""","aggs":{"c":{"value_count":{"field":"_index"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c"},""",
+        """"script":{"source":"(params.c == null ? 0 : Math.max(params.c, 0)) > 1"}}}}}}}"""
+      ).mkString,
+      "status",
+      "status"
+    )
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -399,14 +407,20 @@ class HavingFunctionEmissionSpec extends AnyFlatSpec with Matchers {
   // ---------------------------------------------------------------------------------------------
 
   "an aggregate reached only through a HAVING function" should "create its aggregation" in {
-    queryOf("SELECT status FROM t GROUP BY status HAVING GREATEST(COUNT(*), 0) > 1") shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
-      terms,
-      ""","aggs":{"count_all":{"value_count":{"field":"_index"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_all":"count_all"},""",
-      """"script":{"source":"(params.count_all == null ? 0 : """,
-      """Math.max(params.count_all, 0)) > 1"}}}}}}}"""
-    ).mkString
+    queryOf(
+      "SELECT status FROM t GROUP BY status HAVING GREATEST(COUNT(*), 0) > 1"
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
+        terms,
+        ""","aggs":{"count_all":{"value_count":{"field":"_index"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"count_all":"count_all"},""",
+        """"script":{"source":"(params.count_all == null ? 0 : """,
+        """Math.max(params.count_all, 0)) > 1"}}}}}}}"""
+      ).mkString,
+      "status",
+      "status"
+    )
   }
 
   it should "create it inside a NESTED relation too" in {
@@ -415,14 +429,18 @@ class HavingFunctionEmissionSpec extends AnyFlatSpec with Matchers {
     queryOf(
       "SELECT e.name FROM t JOIN UNNEST(t.emails) AS e GROUP BY e.name " +
       "HAVING GREATEST(COUNT(e.address), 0) > 1"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"e":{"nested":{"path":"emails"},""",
-      """"aggs":{"e.name":{"terms":{"field":"emails.name","size":65536,"min_doc_count":1},""",
-      """"aggs":{"count_e_address":{"value_count":{"field":"emails.address"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"count_e_address":"count_e_address"},""",
-      """"script":{"source":"(params.count_e_address == null ? 0 : """,
-      """Math.max(params.count_e_address, 0)) > 1"}}}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"e":{"nested":{"path":"emails"},""",
+        """"aggs":{"e.name":{"terms":{"field":"emails.name","size":65536,"min_doc_count":1},""",
+        """"aggs":{"count_e_address":{"value_count":{"field":"emails.address"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"count_e_address":"count_e_address"},""",
+        """"script":{"source":"(params.count_e_address == null ? 0 : """,
+        """Math.max(params.count_e_address, 0)) > 1"}}}}}}}}}"""
+      ).mkString,
+      "e.name",
+      "emails.name"
+    )
   }
 
   "an aggregate reached only through the RIGHT operand" should "create and guard its aggregation" in {
@@ -430,19 +448,23 @@ class HavingFunctionEmissionSpec extends AnyFlatSpec with Matchers {
     // no `max_x` aggregation existed -- so Elasticsearch ran `Math.abs(null)`.
     queryOf(
       "SELECT status, COUNT(*) AS c FROM t GROUP BY status HAVING COUNT(*) > GREATEST(MAX(x), 0)"
-    ) shouldBe Seq(
-      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
-      terms,
-      ""","aggs":{"c":{"value_count":{"field":"_index"}},"max_x":{"max":{"field":"x"}},""",
-      """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c","max_x":"max_x"},""",
-      """"script":{"source":"(params.c == null ? false : (params.c > (""",
-      """((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? 0 : Math.max(""",
-      """((def) (params.max_x == null""",
-      """ || Double.isNaN(params.max_x)""",
-      """ || Double.isInfinite(params.max_x) ? null : params.max_x)), 0))))"}}}}}}}"""
-    ).mkString
+    ) shouldBe NullGroupPins.withNullGroup(
+      Seq(
+        """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"status":{""",
+        terms,
+        ""","aggs":{"c":{"value_count":{"field":"_index"}},"max_x":{"max":{"field":"x"}},""",
+        """"having_filter":{"bucket_selector":{"buckets_path":{"c":"c","max_x":"max_x"},""",
+        """"script":{"source":"(params.c == null ? false : (params.c > (""",
+        """((def) (params.max_x == null""",
+        """ || Double.isNaN(params.max_x)""",
+        """ || Double.isInfinite(params.max_x) ? null : params.max_x)) == null ? 0 : Math.max(""",
+        """((def) (params.max_x == null""",
+        """ || Double.isNaN(params.max_x)""",
+        """ || Double.isInfinite(params.max_x) ? null : params.max_x)), 0))))"}}}}}}}"""
+      ).mkString,
+      "status",
+      "status"
+    )
   }
 
   // ---------------------------------------------------------------------------------------------

@@ -18,7 +18,7 @@ package app.softnetwork.elastic
 
 import akka.actor.ActorSystem
 import app.softnetwork.elastic.sql.function.aggregate._
-import app.softnetwork.elastic.sql.query.{SQLAggregation, SingleSearch}
+import app.softnetwork.elastic.sql.query.{GroupedRowOrder, SQLAggregation, SingleSearch}
 import com.typesafe.scalalogging.LazyLogging
 import org.slf4j.Logger
 
@@ -325,6 +325,11 @@ package object client extends SerializationApi {
     * @param context
     *   how the BRANCH's rows are read: the context its own search reads them with (`SchemaColumns`,
     *   each value by its declared type) -- `None` for the caller's own
+    * @param order
+    *   TF-2c (A-9) -- the order, skip and cut of the BRANCH's groups (`GroupedRowOrder`) when it
+    *   has ONE level, or the cut of its NULL groups alone, by the branch's own column names: what
+    *   the branch's own search applies to its rows, applied by the one-shot parse -- `None` for
+    *   every other branch (rows of several levels to sort or skip take the per-leg route)
     */
   case class LegProjection(
     fieldAliases: ListMap[String, String],
@@ -335,7 +340,8 @@ package object client extends SerializationApi {
     context: Option[ConversionContext] = None,
     // SCHEMA-17 (A-165 N): a leg matched BY NAME (the first branch is `SELECT *`) converts each
     // value of a column whose legs disagree to the column's type, applied to each row it builds
-    rows: Option[ListMap[String, Any] => ListMap[String, Any]] = None
+    rows: Option[ListMap[String, Any] => ListMap[String, Any]] = None,
+    order: Option[GroupedRowOrder] = None
   )
 
   /** Retry configuration

@@ -110,7 +110,8 @@ private[client] object ShardFailures {
     *
     * A multi search is read per `responses[i]`: the first response whose shards failed answers the
     * error, prefixed with its 1-based position as the multi-search errors are. An item that failed
-    * as a whole carries an `error` instead of `_shards` and is left to the response parser.
+    * as a whole carries an `error` instead of `_shards` and is left to the response parser
+    * ([[itemErrors]] reads it to decide R-2c-1's retry).
     */
   def error(tree: JsonNode): Option[ElasticError] = {
     val responses = tree.path("responses")
@@ -124,6 +125,43 @@ private[client] object ShardFailures {
         }
         .collectFirst { case Some(error) => error }
     } else of(tree).map(_.toError)
+  }
+
+  /** TF-2c (R-2c-1) -- the items of a multi search that failed as a whole (`responses[i].error`),
+    * which every client hands back inside the answered `_msearch` (the Java client converts the
+    * failed item, the REST clients pass its JSON through): one error per item, prefixed with its
+    * 1-based position as the multi-search errors are, its message holding every reason the item
+    * gives -- its own `type: reason`, each one of its `caused_by` chain and each `root_cause`. The
+    * reason of a `search_phase_execution_exception` is often empty, its cause only below
+    * (`too_many_buckets_exception: Trying to create too many buckets ...` under `caused_by` on
+    * Elasticsearch 8, under `root_cause` on 6.8). Empty for a single search's tree and for an
+    * `_msearch` none of whose items failed. Read to decide a retry only: the failure the caller
+    * answers is the response parser's, as before.
+    */
+  def itemErrors(tree: JsonNode): Seq[ElasticError] = {
+    val responses = tree.path("responses")
+    if (!responses.isArray) Nil
+    else
+      responses
+        .elements()
+        .asScala
+        .zipWithIndex
+        .collect {
+          case (response, i) if response.path("error").isObject =>
+            val error = response.path("error")
+            val chain = Iterator
+              .iterate(error)(_.path("caused_by"))
+              .takeWhile(_.isObject)
+              .take(10)
+              .map(typeAndReason)
+            val roots = error.path("root_cause").elements().asScala.map(typeAndReason)
+            val reasons = (chain ++ roots).filter(_.nonEmpty).toList.distinct
+            ElasticError(
+              message = s"Query ${i + 1}: ${reasons.mkString("; ")}",
+              statusCode = Some(response.path("status").asInt(0)).filter(_ > 0)
+            )
+        }
+        .toList
   }
 
   private[client] def typeOf(failure: JsonNode): String =
@@ -153,13 +191,15 @@ private[client] object ShardFailures {
         }
         .find(r => !said.contains(r))
 
+  /** `type: reason` of one cause, each part only when it is given. */
+  private def typeAndReason(cause: JsonNode): String = {
+    val t = cause.path("type").asText("")
+    val r = cause.path("reason").asText("")
+    Seq(t, r).filter(_.nonEmpty).mkString(": ")
+  }
+
   /** `type: reason (caused by type: reason)`, from what the failure carries. */
   private[client] def describe(failure: JsonNode): String = {
-    def typeAndReason(cause: JsonNode): String = {
-      val t = cause.path("type").asText("")
-      val r = cause.path("reason").asText("")
-      Seq(t, r).filter(_.nonEmpty).mkString(": ")
-    }
     val reason = failure.path("reason")
     if (reason.isTextual) reason.asText()
     else {

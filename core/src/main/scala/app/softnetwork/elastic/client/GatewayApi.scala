@@ -686,9 +686,12 @@ class TableExecutor(
             ctasTargetTable(indexName, create, single, replacing = true) match {
               case Left(error)                => Future.successful(ElasticFailure(error))
               case Right((table, population)) =>
-                // proceed with replacement
-                logger.info(s"♻️ Replacing index $indexName.")
-                replaceExistingIndex(indexName, table, partitioned, population)
+                // TF-2c (A-13) -- the rows' key checked before the delete, as the table is
+                withKeysChecked(indexName, table, population) { checked =>
+                  // proceed with replacement
+                  logger.info(s"♻️ Replacing index $indexName.")
+                  replaceExistingIndex(indexName, table, partitioned, population, checked)
+                }
             }
 
           // 4) Index not exists → creation
@@ -696,8 +699,11 @@ class TableExecutor(
             ctasTargetTable(indexName, create, single, replacing = false) match {
               case Left(error)                => Future.successful(ElasticFailure(error))
               case Right((table, population)) =>
-                // proceed with creation
-                createNonExistentIndex(indexName, table, partitioned, population)
+                // TF-2c (A-13) -- the rows' key checked before any pipeline or index is created
+                withKeysChecked(indexName, table, population) { checked =>
+                  // proceed with creation
+                  createNonExistentIndex(indexName, table, partitioned, population, checked)
+                }
             }
 
           // 5) Error on indexExists
@@ -1010,11 +1016,72 @@ class TableExecutor(
     }
   }
 
+  /** TF-2c (A-13) -- `route` -- a CREATE route -- given the documents the AS SELECT writes, read
+    * and their PRIMARY KEY checked BEFORE any DDL when the rows of `population`'s SELECT (the
+    * statement `ctasTargetTable` judged and the route runs) are an aggregation's and `table` has a
+    * template key ([[IndicesApi.checksNullKeys]], the condition `INSERT ... SELECT` reads; a
+    * NULL-aware key stores the NULL group, Amendment 2): `INSERT ... SELECT`'s check
+    * ([[IndicesApi#keyedAggregationDocuments]]), moved before the pipelines, the index and -- `OR
+    * REPLACE` -- the delete, so its refusal costs the user nothing. The route then bulks those
+    * documents: no second search, the rows of the one search held as `INSERT ... SELECT` holds
+    * them. Any other CTAS keeps main's route (`None`): no request added.
+    */
+  private def withKeysChecked(
+    indexName: String,
+    table: Table,
+    population: Option[Insert]
+  )(
+    route: Option[Array[String]] => Future[ElasticResult[QueryResult]]
+  )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    // the SELECT of the population `ctasTargetTable` judged (TF-2d-F6): the rows checked are the
+    // rows the route writes
+    val populating = population.flatMap(_.values match {
+      case Left(single: SingleSearch) => Some(single)
+      case _                          => None
+    })
+    populating.filter(IndicesApi.checksNullKeys(_, table)) match {
+      case None => route(None)
+      case Some(select) =>
+        api.keyedAggregationDocuments(select, table).transformWith[ElasticResult[QueryResult]] {
+          case scala.util.Success(Right(documents)) => route(Some(documents))
+          case scala.util.Success(Left(column)) =>
+            val error = ElasticError(
+              // ASCII only: customer-facing, and the lint job sets no `-encoding`.
+              message = s"CREATE TABLE $indexName AS SELECT answers a row with no value for " +
+                s"'$column', a primary key column the table inherits from its source's PRIMARY " +
+                "KEY (a GROUP BY answers one row for its NULL key): a document key cannot be " +
+                "NULL, so nothing was created or replaced. Filter that row out of the SELECT " +
+                "(WHERE ... IS NOT NULL).",
+              statusCode = Some(400),
+              operation = Some("schema"),
+              index = Some(indexName)
+            )
+            logger.error(s"❌ ${error.message}")
+            Future.successful(ElasticFailure(error))
+          case scala.util.Failure(error: ElasticError) =>
+            logger.error(s"❌ ${error.message}")
+            Future.successful(ElasticFailure(error.copy(operation = Some("schema"))))
+          case scala.util.Failure(t) =>
+            val error = ElasticError(
+              message = t.getMessage,
+              cause = Some(t),
+              statusCode = api.statusOrServerError(t),
+              operation = Some("schema"),
+              index = Some(indexName)
+            )
+            logger.error(s"❌ ${error.message}")
+            Future.successful(ElasticFailure(error))
+        }
+    }
+  }
+
   private def replaceExistingIndex(
     indexName: String,
     table: Table,
     partitioned: Boolean,
-    population: Option[Insert]
+    population: Option[Insert],
+    checked: Option[Array[String]]
   )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
 
     logger.info(s"♻️ Replacing existing index $indexName.")
@@ -1034,14 +1101,16 @@ class TableExecutor(
     }
 
     // 2. Recreate index using the same logic as createNonExistentIndex
-    createNonExistentIndex(indexName, table, partitioned, population)
+    createNonExistentIndex(indexName, table, partitioned, population, checked)
   }
 
   /** The table a `CREATE TABLE` will create, VALIDATED, and -- `AS SELECT` -- the population
     * statement it will run, JUDGED ([[judgedPopulation]]) — the single place both CREATE routes get
-    * their target and their population from, and the only place either of them may be refused
-    * before the target is touched. What the judgement cannot see -- a WHERE subquery's own query
-    * and answer among it -- is raised after (see [[judgedPopulation]]).
+    * their target and their population from, and, with [[withKeysChecked]], the only place either
+    * of them may be refused before the target is touched. What the judgement cannot see -- a WHERE
+    * subquery's own query and answer among it -- is raised after (see [[judgedPopulation]]), but
+    * where [[withKeysChecked]] runs the SELECT before any DDL (an aggregation into a template
+    * PRIMARY KEY, `IndicesApi.checksNullKeys`): there it is raised before the target is touched.
     *
     * 🔴 It is called BEFORE `replaceExistingIndex`'s `deleteIndex`, which is the whole point: this
     * method writes nothing (schema reads, a parse, a resolve and a merge) and a refusal must not
@@ -1125,7 +1194,8 @@ class TableExecutor(
                   // 2026-10-05), so a refusal raised only when it runs loses the user's index and
                   // puts nothing back. NOT a WHERE subquery's own refusals: describe's mode leaves
                   // its body unresolved, so they still come after the delete or the create
-                  // (`judgedPopulation`).
+                  // (`judgedPopulation`) -- before both on `withKeysChecked`'s route, which runs
+                  // the SELECT first.
                   val insert: Insert = judgedPopulation(indexName, single) match {
                     case Right(statement) => statement
                     case Left(error)      => return Left(error)
@@ -1210,7 +1280,10 @@ class TableExecutor(
     * missing list member) came after `OR REPLACE` had deleted the target.
     *
     * Still raised AFTER `OR REPLACE`'s delete, or after a plain CTAS's create (whose index no
-    * failure removes, `createNonExistentIndex`):
+    * failure removes, `createNonExistentIndex`) -- but on the route [[withKeysChecked]] takes (an
+    * aggregation into a template PRIMARY KEY, `IndicesApi.checksNullKeys`), which runs the SELECT,
+    * its WHERE subqueries included, before any DDL: there every item below but Elasticsearch's
+    * errors while copying is raised before the target is touched:
     *   - a WHERE subquery's own refusals. Describe's mode never resolves its body
     *     (`SubqueryResolver.resolveOne`, `case None if !executes`), so the body's resolve refusals
     *     (a type, a date literal: the inner search's own resolve, surfaced by
@@ -1264,7 +1337,8 @@ class TableExecutor(
     indexName: String,
     validatedTable: Table,
     partitioned: Boolean,
-    population: Option[Insert]
+    population: Option[Insert],
+    checked: Option[Array[String]]
   )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
     implicit val ec: ExecutionContext = system.dispatcher
     // index does not exist, proceed with creation
@@ -1332,7 +1406,12 @@ class TableExecutor(
             logger.info(
               s"🚚 Populating index $indexName based on DQL."
             )
-            val result = api.insertByQuery(indexName, insert, refresh = true)
+            // TF-2c (A-13) -- the documents `withKeysChecked` read before any DDL, bulked as they
+            // are; every other CTAS populates as main does
+            val result = checked match {
+              case Some(documents) => api.insertCheckedByQuery(indexName, insert, documents)
+              case None            => api.insertByQuery(indexName, insert, refresh = true)
+            }
             result.map {
               case ElasticSuccess(res) =>
                 logger.info(

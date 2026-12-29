@@ -71,6 +71,7 @@ import com.sksamuel.elastic4s.requests.searches.aggs.{
   ValueCountAggregation
 }
 import com.sksamuel.elastic4s.requests.searches.aggs.pipeline.BucketScriptPipelineAgg
+import com.sksamuel.elastic4s.requests.searches.queries.Query
 import com.sksamuel.elastic4s.requests.searches.sort.FieldSort
 
 import scala.language.implicitConversions
@@ -514,14 +515,7 @@ object ElasticAggregation {
           val currentBucketNestedPath = bucket.identifier.path
 
           val aggScript =
-            if (bucket.isScriptedKey) {
-              val context = PainlessContext(context = contextType, target = target)
-                .readingUnmapped(unmappedFields(bucket))
-              val painless = bucket.painless(Some(context))
-              Some(now(Script(s"$context$painless").lang("painless")))
-            } else {
-              None
-            }
+            levelKeySource(bucket, unmappedFields(bucket)).toOption.map(_.keyScript)
 
           var agg: Aggregation = {
             // Story IDENT-4 -- ONE derivation of "this level is a date histogram", shared with the
@@ -1137,6 +1131,209 @@ object ElasticAggregation {
       }
     }
   }
+
+  // ========================================================================
+  // TF-2c -- the NULL group of a GROUP BY level (D1, D2, D3)
+  // ========================================================================
+
+  /** TF-2c (D2) -- what a GROUP BY level's key reads: the field its `terms` / `date_histogram`
+    * reads (`Left`, `Bucket.identifier.path`), or its key script (`Right`). Built ONCE, for the
+    * level's own aggregation ([[buildBuckets]]) and for its NULL group's predicate
+    * ([[nullPredicate]]), so both read the same key (#292).
+    */
+  private[bridge] def levelKeySource(
+    bucket: app.softnetwork.elastic.sql.query.Bucket,
+    unmappedFields: Set[String]
+  )(implicit
+    contextType: PainlessContextType,
+    target: PainlessTarget
+  ): Either[String, LevelKeyScript] =
+    if (bucket.isScriptedKey) {
+      val context = PainlessContext(context = contextType, target = target)
+        .readingUnmapped(unmappedFields)
+      val painless = bucket.painless(Some(context))
+      Right(LevelKeyScript(s"$context", painless))
+    } else Left(bucket.identifier.path)
+
+  /** TF-2c (D2) -- the documents a Keep level's NULL group holds: WHERE's `<key> IS NULL` on the
+    * key the level reads -- `must_not exists` on its field (a value over `ignore_above` included,
+    * as WHERE reads it), or its key script returning null. `None` -- no NULL group emitted, the
+    * level answered as before -- for a key that cannot be NULL (`Bucket.keyMayBeNull`) or a key
+    * script that is not one expression (`PainlessOperandForm.placeable`).
+    */
+  private[bridge] def nullPredicate(
+    bucket: app.softnetwork.elastic.sql.query.Bucket,
+    request: app.softnetwork.elastic.sql.query.SingleSearch
+  )(implicit
+    timestamp: Long,
+    contextType: PainlessContextType,
+    target: PainlessTarget
+  ): Option[Query] =
+    if (bucket.isBucketScript || !bucket.keyMayBeNull) None
+    else
+      levelKeySource(bucket, request.unmappedKeyFields(bucket)) match {
+        case Left(field) if field.trim.nonEmpty =>
+          Some(
+            com.sksamuel.elastic4s.ElasticApi
+              .not(com.sksamuel.elastic4s.ElasticApi.existsQuery(field))
+          )
+        case Right(key)
+            if app.softnetwork.elastic.sql.PainlessOperandForm.placeable(key.expression) =>
+          Some(com.sksamuel.elastic4s.ElasticApi.scriptQuery(key.nullTest))
+        case _ => None
+      }
+
+  /** TF-2c (D1, D3) -- `aggs`, the aggregations of `request`'s body once its root, scoped and
+    * nested aggregations are assembled, with the NULL group of each level the statement keeps
+    * (`SingleSearch.nullGroupOf`) that has a predicate ([[nullPredicate]]):
+    *   - ONE root level: a keyed `filters` aggregation named `NullGroup.siblingOf(level)` beside
+    *     it, holding the level's finished sub-tree;
+    *   - several root levels: main's tree byte for byte, plus ONE root guard named
+    *     `NullGroup.guardOf(first level)`, a keyed `filters` of the documents with a NULL key at
+    *     any Keep root level, holding a copy of the chain with a NULL group beside each Keep level
+    *     in each of its parent buckets, each level with its size, order and include / exclude;
+    *   - a nested Keep level: its NULL group beside it inside `nested`, in every parent bucket.
+    *
+    * Sub-aggregations first, then the copy: the leaf metrics and the `having_filter` a level holds
+    * are its NULL group's too, and a `bucket_selector` inside a keyed `filters` drops its bucket. A
+    * `filters` aggregation, never a typed `missing` value (which would merge with `""` or 0) nor a
+    * `filter` (a `bucket_selector` needs a multi-bucket parent). `aggs` itself when no level keeps
+    * a NULL group.
+    */
+  def withNullGroups(
+    aggs: Seq[AbstractAggregation],
+    request: app.softnetwork.elastic.sql.query.SingleSearch
+  )(implicit
+    timestamp: Long,
+    contextType: PainlessContextType,
+    target: PainlessTarget
+  ): Seq[AbstractAggregation] =
+    if (aggs.isEmpty || request.buckets.isEmpty) aggs
+    else {
+      val predicates: Map[String, Query] = request.buckets.iterator
+        .filter(b => request.nullGroupOf(b) == app.softnetwork.elastic.sql.query.NullGroup.Keep)
+        .flatMap(b => nullPredicate(b, request).map(b.name -> _))
+        .toMap
+      if (predicates.isEmpty) aggs
+      else {
+        val rootLevels: Set[String] = request.buckets.filterNot(_.nested).map(_.name).toSet
+        aggs.flatMap(withRootNullGroups(_, predicates, rootLevels))
+      }
+    }
+
+  /** The key of the one bucket of a NULL group's `filters` aggregation. */
+  private val NullGroupBucket: String = "null"
+
+  private def levelOf(agg: AbstractAggregation): Option[String] = agg match {
+    case terms: TermsAggregation             => Some(terms.name)
+    case histogram: DateHistogramAggregation => Some(histogram.name)
+    case _                                   => None
+  }
+
+  private def subaggsOf(agg: AbstractAggregation): Seq[AbstractAggregation] = agg match {
+    case terms: TermsAggregation             => terms.subaggs
+    case histogram: DateHistogramAggregation => histogram.subaggs
+    case nested: NestedAggregation           => nested.subaggs
+    case filter: FilterAggregation           => filter.subaggs
+    case _                                   => Nil
+  }
+
+  private def withSubaggs(
+    agg: AbstractAggregation,
+    subaggs: Seq[AbstractAggregation]
+  ): AbstractAggregation = agg match {
+    case terms: TermsAggregation             => terms.copy(subaggs = subaggs)
+    case histogram: DateHistogramAggregation => histogram.copy(subaggs = subaggs)
+    case nested: NestedAggregation           => nested.copy(subaggs = subaggs)
+    case filter: FilterAggregation           => filter.copy(subaggs = subaggs)
+    case other                               => other
+  }
+
+  private def nullGroupAggregation(
+    level: String,
+    predicate: Query,
+    subaggs: Seq[AbstractAggregation]
+  ): KeyedFiltersAggregation =
+    KeyedFiltersAggregation(
+      app.softnetwork.elastic.sql.query.NullGroup.siblingOf(level),
+      Seq(NullGroupBucket -> predicate),
+      subaggs = subaggs
+    )
+
+  /** A NULL group beside every Keep level of `aggs`, in every parent bucket, its sub-tree first. */
+  private def everywhere(
+    aggs: Seq[AbstractAggregation],
+    predicates: Map[String, Query]
+  ): Seq[AbstractAggregation] =
+    aggs.flatMap { agg =>
+      val subaggs = subaggsOf(agg)
+      val inner = if (subaggs.isEmpty) agg else withSubaggs(agg, everywhere(subaggs, predicates))
+      levelOf(agg).flatMap(predicates.get) match {
+        case Some(predicate) =>
+          Seq(inner, nullGroupAggregation(agg.name, predicate, subaggsOf(inner)))
+        case None => Seq(inner)
+      }
+    }
+
+  /** `aggs` as they are, but inside a `nested` aggregation: there, [[everywhere]]. */
+  private def insideNested(
+    aggs: Seq[AbstractAggregation],
+    predicates: Map[String, Query]
+  ): Seq[AbstractAggregation] =
+    aggs.map {
+      case nested: NestedAggregation =>
+        nested.copy(subaggs = everywhere(nested.subaggs, predicates))
+      case agg =>
+        val subaggs = subaggsOf(agg)
+        if (subaggs.isEmpty) agg else withSubaggs(agg, insideNested(subaggs, predicates))
+    }
+
+  /** One root aggregation of the body with its NULL groups (D1). */
+  private def withRootNullGroups(
+    root: AbstractAggregation,
+    predicates: Map[String, Query],
+    rootLevels: Set[String]
+  ): Seq[AbstractAggregation] = {
+    // the root levels from `root` down: the level, then the first of its sub-aggregations that is one
+    def chain(agg: AbstractAggregation): List[String] = levelOf(agg).filter(rootLevels) match {
+      case Some(name) =>
+        name :: subaggsOf(agg).iterator.map(chain).find(_.nonEmpty).getOrElse(Nil)
+      case None => Nil
+    }
+    val levels = chain(root)
+    val kept = levels.flatMap(predicates.get)
+    val main = insideNested(Seq(root), predicates)
+    if (kept.isEmpty) main
+    else if (levels.size == 1)
+      main :+ nullGroupAggregation(root.name, kept.head, subaggsOf(main.head))
+    else
+      main :+ KeyedFiltersAggregation(
+        app.softnetwork.elastic.sql.query.NullGroup.guardOf(root.name),
+        Seq(
+          NullGroupBucket ->
+          com.sksamuel.elastic4s.ElasticApi.boolQuery().should(kept).minimumShouldMatch(1)
+        ),
+        subaggs = everywhere(Seq(root), predicates)
+      )
+  }
+}
+
+/** TF-2c (D2) -- a scripted level's key: the Painless prologue its expression reads (the
+  * declarations, `PainlessContext`) and the expression, rendered once.
+  */
+private[bridge] final case class LevelKeyScript(prologue: String, expression: String) {
+
+  /** The level's key script, as a scripted level has always been sent. */
+  def keyScript(implicit timestamp: Long, contextType: PainlessContextType): Script =
+    now(Script(s"$prologue$expression").lang("painless"))
+
+  /** TRUE on the documents whose key is NULL: the same prologue, the expression compared with null.
+    * The expression is read as `def` first: Painless refuses to compare a primitive with null
+    * ("Cannot cast from [boolean] to [java.lang.Object]", MEASURED on Elasticsearch 8.18.3), and a
+    * key expression may render one.
+    */
+  def nullTest(implicit timestamp: Long, contextType: PainlessContextType): Script =
+    now(Script(s"$prologue((def) ($expression)) == null").lang("painless").scriptType("source"))
 }
 
 private case class NodeAggregation(node: BucketNode, agg: Aggregation)

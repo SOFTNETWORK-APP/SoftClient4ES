@@ -586,7 +586,9 @@ package object bridge {
 
     val scopedAggregations = requestToScopedAggregations(request, aggregations, references)
 
-    val allAggregations = {
+    // TF-2c (D3) -- once the root, scoped and nested aggregations are assembled, the NULL group of
+    // each level the statement keeps: ONE post-pass at the seam every SingleSearch body passes
+    val allAggregations = ElasticAggregation.withNullGroups(
       rootAggregations match {
         case Nil => scopedAggregations
         case r if r.size == 1 =>
@@ -596,8 +598,9 @@ package object bridge {
             case _ => r ++ scopedAggregations
           }
         case _ => rootAggregations ++ scopedAggregations
-      }
-    }
+      },
+      request
+    )
 
     val nestedWithoutCriteriaQuery: Option[Query] = requestToNestedWithoutCriteriaQuery(request)
 

@@ -4219,9 +4219,9 @@ trait GroupByCompletenessSpec extends AnyFlatSpecLike with ElasticDockerTestKit 
   // GATE-024 HAVING key filter. A HAVING over a GROUP BY key is sent as the `terms` level's
   // include / exclude lists. Each row below is one mechanism: a combination whose lists keep
   // exactly SQL's groups is answered, one whose lists keep other groups is refused by name, a key
-  // IS NOT NULL keeps every group (a level has no NULL group), and a numeric key filter matches the
-  // key whatever Java text its script prints (`5`, `5.0`). Every expected row is DuckDB 1.5.5's
-  // answer over the same documents (MEASURED).
+  // IS NOT NULL removes the NULL group only (TF-2c: a HAVING key leaf drops it, nothing is sent
+  // for it), and a numeric key filter matches the key whatever Java text its script prints (`5`,
+  // `5.0`). Every expected row is DuckDB 1.5.5's answer over the same documents (MEASURED).
 
   private val havingKeyIndex = "group_by_having_keys"
 
@@ -4302,7 +4302,7 @@ trait GroupByCompletenessSpec extends AnyFlatSpecLike with ElasticDockerTestKit 
         "HAVING s = 'axb' AND s NOT IN ('x', 'b') AND s = 'axb'",
         rows("axb" -> 1)
       ),
-      // a key IS NOT NULL keeps every group, in both spellings
+      // a key IS NOT NULL keeps every group but the NULL one (h6 has no `n`), in both spellings
       (
         "SELECT n AS k, COUNT(*) AS c FROM VENUE GROUP BY n HAVING n IS NOT NULL",
         rows("-3" -> 1, "0" -> 1, "1" -> 1, "3" -> 1, "4" -> 1, "5" -> 1)
@@ -4373,7 +4373,7 @@ trait GroupByCompletenessSpec extends AnyFlatSpecLike with ElasticDockerTestKit 
         "HAVING cannot combine the conditions in",
         "Use a single RLIKE that covers both, or split the query."
       ),
-      // SQL keeps every group, and the emitted list keeps `a` alone
+      // SQL keeps every group but the NULL one, and the emitted list keeps `a` alone
       (
         "SELECT s AS k, COUNT(*) AS c FROM VENUE GROUP BY s HAVING s IS NOT NULL OR s = 'a'",
         "HAVING cannot combine the conditions in",

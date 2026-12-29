@@ -21,11 +21,12 @@ import app.softnetwork.elastic.sql.bridge._
 import app.softnetwork.elastic.sql.parser.Parser
 import app.softnetwork.elastic.sql.query._
 import app.softnetwork.elastic.sql.schema.{mergedSchema, Schema}
-import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.time.ZonedDateTime
+import scala.jdk.CollectionConverters._
 
 /** TF-2d (D1, D2, A-2, A-8) -- the `size` of every `ARRAY_AGG` `top_hits`: a window's, a GROUP BY
   * group's or the global one. Its inline `LIMIT n`, else every value up to the source's
@@ -85,10 +86,27 @@ class ArrayAggTopHitsSizeSpec extends AnyFlatSpec with Matchers {
     request.query
   }
 
-  /** The `size` of every `top_hits` of the request core sends for `sql`. */
+  /** The `size` of every `top_hits` of the request core sends for `sql`, in ONE copy of the levels'
+    * sub-aggregations. TF-2c (D1): the NULL group beside a level holds a copy of the level's
+    * sub-aggregations, so every copy is asserted to ask for the same sizes.
+    */
   private def topHitsSizes(sql: String, schema: Option[Schema] = None): Seq[Option[Int]] = {
-    val blocks = mapper.readTree(rendered(sql, schema)).findValues("top_hits")
-    (0 until blocks.size()).map(i => Option(blocks.get(i).get("size")).map(_.asInt()))
+    val body = mapper.readTree(rendered(sql, schema))
+    val blocks =
+      body.findValues("top_hits").asScala.toSeq.map(b => Option(b.get("size")).map(_.asInt()))
+    def names(node: JsonNode): Seq[String] =
+      Option(node.get("aggs")).toSeq.flatMap(
+        _.fields().asScala.toSeq.flatMap(entry => entry.getKey +: names(entry.getValue))
+      )
+    val copies = 1 + names(body).count(NullGroup.isNullGroupName)
+    if (blocks.isEmpty) blocks
+    else {
+      withClue(s"$copies copies of $blocks: ") {
+        blocks.size % copies shouldBe 0
+        blocks.grouped(blocks.size / copies).toSeq.distinct should have size 1
+      }
+      blocks.take(blocks.size / copies)
+    }
   }
 
   /** The `size` of every `inner_hits` block of the request rendered for `sql`. */

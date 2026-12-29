@@ -160,12 +160,14 @@ class BucketIncludesSpec extends AnyFlatSpec with Matchers {
     // (statement, DuckDB 1.5.5's answer as `answered` reads it) -- collected, so a red run lists
     // EVERY cell
     val none: Option[Option[String]] = None
-    val every: Option[Option[String]] = Some(None)
+    // TF-2c (D6): every group of a value, and not the NULL group, on which the folded leaf is
+    // UNKNOWN -- the leaf the fold leaves is the key's `IS NOT NULL`, which sends no filter
+    def every(key: String): Option[Option[String]] = Some(Some(s"$key IS NOT NULL"))
     val cases = Seq(
       keyed("n", "n = 1.5")         -> none,
-      keyed("n", "n <> 1.5")        -> every,
+      keyed("n", "n <> 1.5")        -> every("n"),
       keyed("n", "n IN (1.5, 2.5)") -> none,
-      keyed("n", "n NOT IN (0.5)")  -> every,
+      keyed("n", "n NOT IN (0.5)")  -> every("n"),
       // a list holding a whole number too keeps it alone
       keyed("n", "n IN (1.0, 2.5)") -> Some(Some("n IN (1.0)")),
       keyed("i", "i = -1.5")        -> none,
@@ -181,17 +183,17 @@ class BucketIncludesSpec extends AnyFlatSpec with Matchers {
       keyed("n", "n IN ('1.5')") -> Some(Some("n IN ('1.5')")),
       "SELECT n AS k, COUNT(*) AS c FROM t GROUP BY k HAVING k = '1.5'" -> Some(Some("k = '1.5'")),
       // a text that spells no integer reaches the filter as itself, as before
-      "SELECT n AS k, COUNT(*) AS c FROM t GROUP BY k HAVING k <> 'NaN'"     -> every,
+      "SELECT n AS k, COUNT(*) AS c FROM t GROUP BY k HAVING k <> 'NaN'"     -> every("k"),
       "SELECT n AS k, COUNT(*) AS c FROM t GROUP BY k HAVING k = 'Infinity'" -> none,
       // the GROUP BY position
       "SELECT n, COUNT(*) AS c FROM t GROUP BY 1 HAVING n = 1.5" -> none,
       // beside a metric, and under a NOT: the constant folds into the tree
-      keyed("n", "n <> 1.5 AND COUNT(*) > 1")    -> Some(Some("COUNT(*) > 1")),
+      keyed("n", "n <> 1.5 AND COUNT(*) > 1")    -> Some(Some("COUNT(*) > 1 AND n IS NOT NULL")),
       keyed("n", "n = 1.5 AND COUNT(*) > 1")     -> none,
-      keyed("n", "COUNT(*) > 1 AND n <> 1.5")    -> Some(Some("COUNT(*) > 1")),
+      keyed("n", "COUNT(*) > 1 AND n <> 1.5")    -> Some(Some("COUNT(*) > 1 AND n IS NOT NULL")),
       keyed("n", "n = 2 OR n = 1.5")             -> Some(Some("n = 2")),
-      keyed("n", "COUNT(*) > 1 AND NOT n = 1.5") -> Some(Some("COUNT(*) > 1")),
-      keyed("n", "NOT n = 1.5")                  -> every
+      keyed("n", "COUNT(*) > 1 AND NOT n = 1.5") -> Some(Some("COUNT(*) > 1 AND n IS NOT NULL")),
+      keyed("n", "NOT n = 1.5")                  -> every("n")
     )
     val wrong = for {
       (sql, expected) <- cases
