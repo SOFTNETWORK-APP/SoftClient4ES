@@ -730,8 +730,10 @@ and an index whose setting is lower fails at the first fetch with Elasticsearch'
   such a `GROUP BY` body does not see its `NULL` either.
 - **A key whose script is not one expression forms no `NULL` group**, as before `0.26.0`: a
   `GROUP BY` key the engine computes with a script it writes as several statements cannot be
-  tested for `NULL` in a query condition. A materialized view stores no `NULL` group either. Count
-  those rows apart, with `WHERE <key> IS NULL`.
+  tested for `NULL` in a query condition. A materialized view stores no `NULL` group for such a key
+  either, nor for any key with an `INNER JOIN` or below Elasticsearch 7.10 (see
+  [Materialized Views](materialized_views.md#limitations)). Count those rows apart, with
+  `WHERE <key> IS NULL`.
 - **`RLIKE` beside another condition on the same key in `HAVING` is refused** — `HAVING k = 'a' OR k
   RLIKE 'b.*'`: the engine matches a regular expression against the whole key, as Elasticsearch
   does, where DuckDB matches part of it, and which reading such a combination should follow is not

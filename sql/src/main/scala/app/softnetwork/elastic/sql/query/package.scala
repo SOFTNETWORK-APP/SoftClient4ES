@@ -1015,7 +1015,10 @@ package object query {
         .collectFirst { case found => found }
 
     /** TF-2b (D6, R4; D-TF-6) -- the refusal of a PLAIN aggregate selected beside a column with no
-      * GROUP BY (`SELECT id, SUM(n) AS s FROM t`), or `None`.
+      * GROUP BY (`SELECT id, SUM(n) AS s FROM t`), or `None`: its reason, up to `without GROUP BY`,
+      * and the aggregate written as a window. They are apart because the remedy is not the same
+      * everywhere (TF-5): a materialized view refuses the window too, so [[validate]] offers it to
+      * a query only.
       *
       * Standard SQL has no such statement -- the aggregate is one value of the whole table, the
       * column one value per row, and DuckDB refuses it -- and the engine answered it two silent
@@ -1037,7 +1040,7 @@ package object query {
       * decides the common items -- a column, one aggregate over a column, a window included --
       * without walking them (COST AC10 f).
       */
-    private[query] lazy val plainAggregateBesideRows: Option[String] =
+    private[query] lazy val plainAggregateBesideRows: Option[(String, String)] =
       if (groupBy.isDefined) None
       else
         select.fields.iterator
@@ -1061,11 +1064,10 @@ package object query {
             if (columns.isEmpty) None
             else {
               val named = aggregate.sql
-              Some(
+              val reason =
                 s"Non-aggregated fields ${columns.map(_.sql).mkString(", ")} cannot be selected " +
-                s"beside the aggregate $named without GROUP BY: add a GROUP BY, or write " +
-                s"the aggregate as a window ($named OVER ())"
-              )
+                s"beside the aggregate $named without GROUP BY"
+              Some(reason -> s"$named OVER ()")
             }
           }
 
@@ -3882,7 +3884,16 @@ package object query {
         }
         // TF-2b (R4, D6) -- a plain aggregate beside a column without GROUP BY: AFTER the HAVING
         // rule, which keeps its own message for the HAVING form (R4q)
-        _ <- plainAggregateBesideRows.map(Left(_)).getOrElse(Right(()))
+        _ <- plainAggregateBesideRows match {
+          case Some((reason, window)) =>
+            val remedy =
+              if (SubqueryScope.inMaterializedView)
+                ". A materialized view stores no window function: compute the window in a query " +
+                "on the view"
+              else s", or write the aggregate as a window ($window)"
+            Left(s"$reason: add a GROUP BY$remedy")
+          case None => Right(())
+        }
         _ <- {
           // NULLS FIRST / NULLS LAST cannot be honored when the query is an
           // aggregation / GROUP BY query: Elasticsearch terms aggregations have
@@ -6205,7 +6216,14 @@ package object query {
         // statement every ordinary rule already accepted. That ordering is also what makes a
         // materialized-view arm for `Having.unrepresentable` unreachable; see there.
         for {
-          _ <- dql.validate()
+          // TF-5 -- a refused body is validated once more AS a view's, for the wording alone: the
+          // same rule refuses it, with the remedy a view accepts, in the body or in a statement
+          // nested in it (a subquery in a JOIN's ON, which no arm above refuses). An accepted body
+          // is validated once, as before.
+          _ <- dql.validate() match {
+            case Left(_)  => SubqueryScope.validatingMaterializedView(dql.validate())
+            case accepted => accepted
+          }
           _ <- materializedViewHavingRefusal(dql).map(Left(_)).getOrElse(Right(()))
         } yield ()
 

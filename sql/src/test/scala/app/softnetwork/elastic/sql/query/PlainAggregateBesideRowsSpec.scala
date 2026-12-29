@@ -29,12 +29,29 @@ import org.scalatest.matchers.should.Matchers
   * Kept: an aggregate-only SELECT, a GROUP BY, a window (`OVER ()` included), a HAVING form (its
   * own rule's message), and -- A-3's fallback (T0-13) -- an item naming no column and no
   * row-variant value (a literal, `CURRENT_DATE`, `1 + 1`).
+  *
+  * TF-5: a materialized view refuses the window form too, so its refusal does not offer it.
   */
 class PlainAggregateBesideRowsSpec extends AnyFlatSpec with Matchers {
 
   private val R4 = "cannot be selected beside the aggregate"
 
   private val Having = "cannot be selected when HAVING is present without a GROUP BY"
+
+  /** The remedies, as a query and a materialized view read them (TF-5). */
+  private val QueryRemedy =
+    "without GROUP BY: add a GROUP BY, or write the aggregate as a window ("
+
+  private val ViewRemedy =
+    "without GROUP BY: add a GROUP BY. A materialized view stores no window function: compute the " +
+    "window in a query on the view"
+
+  private val CreateView = Seq(
+    "CREATE MATERIALIZED VIEW v AS",
+    "CREATE MATERIALIZED VIEW IF NOT EXISTS v AS",
+    "CREATE OR REPLACE MATERIALIZED VIEW v AS",
+    "CREATE OR REPLACE MATERIALIZED VIEW v REFRESH EVERY 30 SECONDS WITH (delay = '1s') AS"
+  )
 
   private def refusal(sql: String): String = Parser(sql) match {
     case Left(error) => error.msg
@@ -102,6 +119,100 @@ class PlainAggregateBesideRowsSpec extends AnyFlatSpec with Matchers {
         message should include(Having)
         message should not include R4
       }
+    }
+  }
+
+  it should "offer a materialized view no window, created or replaced (TF-5)" in {
+    CreateView.foreach { create =>
+      withClue(s"[$create] ") {
+        refusal(s"$create SELECT id, SUM(n) AS s FROM t") shouldBe
+        "Non-aggregated fields id cannot be selected beside the aggregate SUM(n) without GROUP " +
+        "BY: add a GROUP BY. A materialized view stores no window function: compute the window " +
+        "in a query on the view"
+        refusal(s"$create SELECT id FROM t ORDER BY COUNT(*)") should endWith(ViewRemedy)
+        refusal(s"$create SELECT a.id, COUNT(b.id) AS c FROM t a JOIN u b ON a.id = b.id") should
+        endWith(ViewRemedy)
+      }
+    }
+  }
+
+  it should "offer a view no window for a statement nested in its body either (TF-5)" in {
+    // a JOIN's ON is the one place of a view's body whose subquery no refusal of the body's shape
+    // stops first; the second one refuses a derived table's body, one level deeper
+    Seq(
+      "SELECT a.id FROM t a JOIN u b ON a.id = b.id AND a.id IN (SELECT id FROM w ORDER BY COUNT(*))",
+      "SELECT a.id FROM t a JOIN u b ON a.id IN (SELECT d.id FROM (SELECT id, SUM(n) AS s FROM w) d)"
+    ).foreach { body =>
+      withClue(s"[$body] ") {
+        refusal(body) should include(QueryRemedy)
+        CreateView.foreach { create =>
+          val message = refusal(s"$create $body")
+          message should endWith(ViewRemedy)
+          message should not include "OVER ("
+        }
+      }
+    }
+  }
+
+  it should "keep the refusal of a view's shape first, which offers no window (TF-5)" in {
+    Seq(
+      "SELECT id, SUM(n) AS s FROM t UNION ALL SELECT id, n FROM u" -> "a set operation",
+      "SELECT id, n FROM t UNION SELECT id, SUM(n) AS s FROM u"     -> "a set operation",
+      "SELECT * FROM (SELECT id, SUM(n) AS s FROM t) d"             -> "a derived table",
+      "SELECT a.id FROM t a JOIN (SELECT id, SUM(n) AS s FROM u) b ON a.id = b.id" ->
+      "a derived table",
+      "SELECT id FROM t WHERE id IN (SELECT id FROM u ORDER BY COUNT(*))" -> "a WHERE subquery"
+    ).foreach { case (body, shape) =>
+      CreateView.foreach { create =>
+        withClue(s"[$create $body] ") {
+          val message = refusal(s"$create $body")
+          message should startWith(s"MATERIALIZED VIEW over $shape")
+          message should not include "OVER ("
+        }
+      }
+    }
+  }
+
+  it should "keep a query's and a CTAS's remedy, byte for byte (TF-5)" in {
+    Seq(
+      "SELECT id, SUM(n) AS s FROM t",
+      "CREATE TABLE dest AS SELECT id, SUM(n) AS s FROM t",
+      "CREATE OR REPLACE TABLE dest AS SELECT id, SUM(n) AS s FROM t"
+    ).foreach { sql =>
+      withClue(s"[$sql] ") {
+        // right after a view's refusal, on the same thread: its wording does not outlive it
+        refusal(s"${CreateView.head} SELECT id, SUM(n) AS s FROM t") should endWith(ViewRemedy)
+        refusal(sql) shouldBe
+        "Non-aggregated fields id cannot be selected beside the aggregate SUM(n) without GROUP " +
+        "BY: add a GROUP BY, or write the aggregate as a window (SUM(n) OVER ())"
+      }
+    }
+    // one statement, read as a view's body and as a query: neither wording is memoised
+    Parser.parseUnvalidated(s"${CreateView.head} SELECT id, SUM(n) AS s FROM t") match {
+      case Right(view: CreateMaterializedView) =>
+        def asView = view.validate().swap.getOrElse("accepted")
+        def asQuery = view.search.validate().swap.getOrElse("accepted")
+        asView should endWith(ViewRemedy)
+        asQuery should include(QueryRemedy)
+        asView should endWith(ViewRemedy)
+      case other => fail(s"expected a materialized view, got $other")
+    }
+  }
+
+  it should "leave a view's other refusals and its accepted bodies as they are (TF-5)" in {
+    Seq(
+      // the HAVING rule, a rule of the grouped statement
+      "SELECT id, n FROM t HAVING COUNT(*) > 0",
+      "SELECT id, n, COUNT(*) AS c FROM t GROUP BY id"
+    ).foreach { body =>
+      withClue(s"[$body] ")(refusal(s"${CreateView.head} $body") shouldBe refusal(body))
+    }
+    Seq(
+      "SELECT id, n FROM t",
+      "SELECT pz, COUNT(*) AS c FROM t GROUP BY pz",
+      "SELECT COUNT(*) AS c FROM t"
+    ).foreach { body =>
+      withClue(s"[$body] ")(Parser(s"${CreateView.head} $body").isRight shouldBe true)
     }
   }
 
