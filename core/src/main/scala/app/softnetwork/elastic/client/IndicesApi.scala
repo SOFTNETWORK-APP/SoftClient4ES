@@ -18,7 +18,7 @@ package app.softnetwork.elastic.client
 
 import akka.actor.ActorSystem
 import akka.stream.scaladsl.{Sink, Source}
-import app.softnetwork.elastic.client.bulk.{BulkOptions, BulkResult}
+import app.softnetwork.elastic.client.bulk.{BulkCallbacks, BulkOptions, BulkResult}
 import app.softnetwork.elastic.client.result._
 import app.softnetwork.elastic.schema.Index
 import app.softnetwork.elastic.sql.PainlessContextType
@@ -1865,10 +1865,10 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
         case Left(_: SingleSearch) if checked.isDefined =>
           val documents = checked.get
           Future.successful(Source.fromIterator(() => documents.iterator))
-        // TF-2c (A-3) -- an AGGREGATION's rows into a target with a PRIMARY KEY: its NULL group
-        // answers a row whose key is NULL, which no document `_id` can hold. Checked on every row
-        // before the first bulk item ([[keyedAggregationDocuments]]): refused with HTTP 400 naming
-        // the column, nothing written, as DuckDB refuses the statement
+        // TF-2c (A-3) -- an AGGREGATION's rows into a target with a template PRIMARY KEY: its NULL
+        // group answers a row whose key is NULL, which the template `_id` cannot hold. Checked on
+        // every row before the first bulk item ([[keyedAggregationDocuments]]): refused with HTTP
+        // 400 naming the column, nothing written, as DuckDB refuses the statement
         case Left(single: SingleSearch) if IndicesApi.checksNullKeys(single, idx) =>
           keyedAggregationDocuments(single, idx).flatMap {
             case Right(documents) =>
@@ -1936,15 +1936,20 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
           }).toTry)
       }
 
-      // 6. Bulk insert
-      bulkResult <- bulkWithResult[String](
+      // 6. Bulk insert -- TF-2c (Amendment 2): the `_id` of a NULL-aware key as its script
+      // writes it, so an upsert addresses the document its pipeline stored
+      bulkResult <- bulkWithResultOf[String](
         items = source,
         toDocument = identity,
         indexKey = Some(index),
         idKey = idKey,
         suffixDateKey = suffixKey,
         suffixDatePattern = suffixPattern,
-        update = Some(parsed.doUpdate)
+        update = Some(parsed.doUpdate),
+        delete = None,
+        parentIdKey = None,
+        callbacks = BulkCallbacks.default,
+        nullAwareKey = idx.nullAwareKey.isDefined
       )(BulkOptions(defaultIndex = index, disableRefresh = !refresh), system)
 
     } yield bulkResult
@@ -2005,16 +2010,23 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       suffixKey = idx.partitionBy.map(_.column)
       suffixPattern = idx.partitionBy.flatMap(_.dateFormats.headOption)
 
-      // 4. Bulk file copy
-      bulkResult <- bulkFromFile(
+      // 4. Bulk file copy -- TF-2c (Amendment 2): a NULL-aware key's `_id` (see `runInsertByQuery`)
+      bulkResult <- bulkFromFileOf(
         filePath = source,
-        format = fileFormat.getOrElse(Unknown),
         indexKey = Some(target),
         idKey = idKey,
         suffixDateKey = suffixKey,
         suffixDatePattern = suffixPattern,
         update = Some(doUpdate),
-        hadoopConf = Some(hadoopConf.getOrElse(file.HadoopConfigurationFactory.forPath(source)))
+        delete = None,
+        parentIdKey = None,
+        callbacks = BulkCallbacks.default,
+        bufferSize = 500,
+        validateJson = true,
+        skipInvalid = true,
+        format = fileFormat.getOrElse(Unknown),
+        hadoopConf = Some(hadoopConf.getOrElse(file.HadoopConfigurationFactory.forPath(source))),
+        nullAwareKey = idx.nullAwareKey.isDefined
       )(BulkOptions(defaultIndex = target), system)
 
     } yield bulkResult
@@ -2574,12 +2586,16 @@ object IndicesApi {
 
   /** TF-2c (A-3, A-13) -- THE condition under which the rows `single` writes into `target` are read
     * and their key checked before any is written ([[IndicesApi#keyedAggregationDocuments]]): an
-    * AGGREGATION (its NULL group answers a row whose key is NULL) into a table with a PRIMARY KEY.
-    * Read by `INSERT ... SELECT` and by `CREATE TABLE ... AS SELECT` alike (#292); a SELECT of hits
-    * keeps main's streamed route.
+    * AGGREGATION (its NULL group answers a row whose key is NULL) into a table with a PRIMARY KEY
+    * whose `_id` is the template's. Read by `INSERT ... SELECT` and by `CREATE TABLE ... AS SELECT`
+    * alike (#292); a SELECT of hits keeps main's streamed route.
+    *
+    * Amendment 2 -- a NULL-aware key (`Table.nullAwareKey`, the decision its pipeline reads) gives
+    * a NULL component an `_id` of its own, its script's, which `BulkApi` builds too
+    * (`CompositeKey.idOf`): such a target stores the NULL group's row, streamed as a SELECT's.
     */
   private[client] def checksNullKeys(single: SingleSearch, target: Schema): Boolean =
-    target.primaryKey.nonEmpty && !single.returnsRows
+    target.primaryKey.nonEmpty && !single.returnsRows && target.nullAwareKey.isEmpty
 
   /** TF-2c (A-3) -- the first primary key column `document` holds no value for (NULL, or no such
     * top-level field), read as `BulkApi` reads the key it builds the `_id` from (the document's

@@ -1018,13 +1018,13 @@ class TableExecutor(
 
   /** TF-2c (A-13) -- `route` -- a CREATE route -- given the documents the AS SELECT writes, read
     * and their PRIMARY KEY checked BEFORE any DDL when the rows of `population`'s SELECT (the
-    * statement `ctasTargetTable` judged and the route runs) are an aggregation's
-    * and `table` has a key ([[IndicesApi.checksNullKeys]], the condition `INSERT ... SELECT`
-    * reads): `INSERT ... SELECT`'s check ([[IndicesApi#keyedAggregationDocuments]]), moved before
-    * the pipelines, the index and -- `OR REPLACE` -- the delete, so its refusal costs the user
-    * nothing. The route then bulks those documents: no second search, the rows of the one search
-    * held as `INSERT ... SELECT` holds them. Any other CTAS keeps main's route (`None`): no request
-    * added.
+    * statement `ctasTargetTable` judged and the route runs) are an aggregation's and `table` has a
+    * template key ([[IndicesApi.checksNullKeys]], the condition `INSERT ... SELECT` reads; a
+    * NULL-aware key stores the NULL group, Amendment 2): `INSERT ... SELECT`'s check
+    * ([[IndicesApi#keyedAggregationDocuments]]), moved before the pipelines, the index and -- `OR
+    * REPLACE` -- the delete, so its refusal costs the user nothing. The route then bulks those
+    * documents: no second search, the rows of the one search held as `INSERT ... SELECT` holds
+    * them. Any other CTAS keeps main's route (`None`): no request added.
     */
   private def withKeysChecked(
     indexName: String,
@@ -1106,9 +1106,11 @@ class TableExecutor(
 
   /** The table a `CREATE TABLE` will create, VALIDATED, and -- `AS SELECT` -- the population
     * statement it will run, JUDGED ([[judgedPopulation]]) — the single place both CREATE routes get
-    * their target and their population from, and the only place either of them may be refused
-    * before the target is touched. What the judgement cannot see -- a WHERE subquery's own query
-    * and answer among it -- is raised after (see [[judgedPopulation]]).
+    * their target and their population from, and, with [[withKeysChecked]], the only place either
+    * of them may be refused before the target is touched. What the judgement cannot see -- a WHERE
+    * subquery's own query and answer among it -- is raised after (see [[judgedPopulation]]), but
+    * where [[withKeysChecked]] runs the SELECT before any DDL (an aggregation into a template
+    * PRIMARY KEY, `IndicesApi.checksNullKeys`): there it is raised before the target is touched.
     *
     * 🔴 It is called BEFORE `replaceExistingIndex`'s `deleteIndex`, which is the whole point: this
     * method writes nothing (schema reads, a parse, a resolve and a merge) and a refusal must not
@@ -1192,7 +1194,8 @@ class TableExecutor(
                   // 2026-10-05), so a refusal raised only when it runs loses the user's index and
                   // puts nothing back. NOT a WHERE subquery's own refusals: describe's mode leaves
                   // its body unresolved, so they still come after the delete or the create
-                  // (`judgedPopulation`).
+                  // (`judgedPopulation`) -- before both on `withKeysChecked`'s route, which runs
+                  // the SELECT first.
                   val insert: Insert = judgedPopulation(indexName, single) match {
                     case Right(statement) => statement
                     case Left(error)      => return Left(error)
@@ -1277,7 +1280,10 @@ class TableExecutor(
     * missing list member) came after `OR REPLACE` had deleted the target.
     *
     * Still raised AFTER `OR REPLACE`'s delete, or after a plain CTAS's create (whose index no
-    * failure removes, `createNonExistentIndex`):
+    * failure removes, `createNonExistentIndex`) -- but on the route [[withKeysChecked]] takes (an
+    * aggregation into a template PRIMARY KEY, `IndicesApi.checksNullKeys`), which runs the SELECT,
+    * its WHERE subqueries included, before any DDL: there every item below but Elasticsearch's
+    * errors while copying is raised before the target is touched:
     *   - a WHERE subquery's own refusals. Describe's mode never resolves its body
     *     (`SubqueryResolver.resolveOne`, `case None if !executes`), so the body's resolve refusals
     *     (a type, a date literal: the inner search's own resolve, surfaced by

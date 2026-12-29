@@ -67,8 +67,8 @@ import scala.util.Try
   *     MONTH's alone, the windows in either order (one window answered on every row; of two windows
   *     over one column the second reads NULL, documented), and `UPPER(id) AS d` beside
   *     `DATE_TRUNC(d, MONTH)` (DuckDB binds `d` to the column).
-  *   - `wdt_n`: a NULL, a missing and a multi-valued `d` read NULL (the NULL partition is TF-2c's
-  *     family: DuckDB answers it, the join does not yet).
+  *   - `wdt_n`: a NULL and a missing `d` share the NULL partition, as DuckDB's (TF-2c: the covered
+  *     level's NULL sibling); a multi-valued `d` reads no key, so no partition, and reads NULL.
   */
 trait WindowDateTruncPartitionSpec extends AnyFlatSpecLike with ElasticDockerTestKit with Matchers {
 
@@ -1141,8 +1141,8 @@ trait WindowDateTruncPartitionSpec extends AnyFlatSpecLike with ElasticDockerTes
     Cell(
       "N.null",
       s"SELECT id, v, SUM(v) OVER (PARTITION BY $month) AS s FROM $nIndex WHERE g = 'n'",
-      sums("n1" -> "3", "n2" -> "3", "n3" -> "?12", "n4" -> "?12"),
-      note = "TF-2c's family: the NULL partition (DuckDB 12 on n3 and n4) reads NULL"
+      sums("n1" -> "3", "n2" -> "3", "n3" -> "12", "n4" -> "12"),
+      note = "TF-2c: a NULL (n3) and a missing (n4) d share the NULL partition, DuckDB's 12"
     ),
     Cell(
       "N.mv",

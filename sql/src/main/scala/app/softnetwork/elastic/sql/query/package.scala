@@ -48,6 +48,7 @@ import app.softnetwork.elastic.sql.schema.{
   sqlConfig,
   validateScriptReferences,
   Column,
+  CompositeKey,
   IngestPipeline,
   IngestPipelineType,
   IngestProcessor,
@@ -6484,6 +6485,8 @@ package object query {
       partitionBy = partitionBy,
       mappings = mappings,
       settings = settings,
+      // TF-2c (A-15) -- the NULL-aware `_id` the text declares (`_meta`), the ONE reader
+      processors = CompositeKey.declaredNullAware(mappings, primaryKey).toSeq,
       aliases = aliases,
       materializedViews = materializedViews,
       tableType = tableType

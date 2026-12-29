@@ -1667,6 +1667,37 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
       callbacks
     )
 
+  /** TF-2c (Amendment 2) -- forwarded as [[bulkWithResult]] is: a core body that runs on this
+    * wrapper (`bulkFromFile`; `insertCheckedByQuery`, which no wrapper forwards) bulks on the real
+    * client, as it did through [[bulkWithResult]].
+    */
+  override private[client] def bulkWithResultOf[D](
+    items: Source[D, NotUsed],
+    toDocument: D => String,
+    indexKey: Option[String],
+    idKey: Option[Set[String]],
+    suffixDateKey: Option[String],
+    suffixDatePattern: Option[String],
+    update: Option[Boolean],
+    delete: Option[Boolean],
+    parentIdKey: Option[String],
+    callbacks: BulkCallbacks,
+    nullAwareKey: Boolean
+  )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] =
+    delegate.bulkWithResultOf(
+      items,
+      toDocument,
+      indexKey,
+      idKey,
+      suffixDateKey,
+      suffixDatePattern,
+      update,
+      delete,
+      parentIdKey,
+      callbacks,
+      nullAwareKey
+    )
+
   /** Source: Akka Streams, which provides real-time results.
     *
     * Each emitted item is either:

@@ -24,14 +24,27 @@ import app.softnetwork.elastic.client.result.{
   ElasticFailure,
   ElasticResult,
   ElasticSuccess,
-  QueryResult
+  QueryResult,
+  SQLResult
 }
 import app.softnetwork.elastic.scalatest.ElasticTestKit
-import app.softnetwork.elastic.sql.query.SelectStatement
+import app.softnetwork.elastic.sql.Value
+import app.softnetwork.elastic.sql.parser.Parser
+import app.softnetwork.elastic.sql.query.{CreateTable, SelectStatement}
+import app.softnetwork.elastic.sql.schema.{
+  copyableSettings,
+  mapper,
+  CompositeKey,
+  PrimaryKeyProcessor,
+  Table,
+  TableType
+}
 import org.apache.http.entity.ContentType
 import org.apache.http.nio.entity.NStringEntity
+import org.apache.http.util.EntityUtils
 import org.elasticsearch.client.{Request, ResponseException}
 
+import scala.collection.immutable.ListMap
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.Await
 import scala.concurrent.duration._
@@ -792,6 +805,257 @@ trait NullGroupSemanticsSpec extends GatewayIntegrationTestKit {
     )
     api.refresh(target)
     withClue("[after INSERT] ")(judge(kept, rows(s"SELECT a, c FROM $target")))
+  }
+
+  // ---- A-15: a view's NULL-aware key, deployed from its DDL text ------------------------------
+
+  /** The `_id` of every document of `index`, as Elasticsearch stores it. */
+  private def idsOf(index: String): Set[String] = {
+    api.refresh(index)
+    val request = new Request("POST", s"/$index/_search")
+    request.setEntity(new NStringEntity("""{"size":100}""", ContentType.APPLICATION_JSON))
+    val hits = mapper
+      .readTree(EntityUtils.toString(restClient.performRequest(request).getEntity))
+      .path("hits")
+      .path("hits")
+    (0 until hits.size()).map(i => hits.get(i).path("_id").asText()).toSet
+  }
+
+  /** The processors of `index`'s stored default pipeline that write `_id`: (kind, source). */
+  private def idWriters(index: String): Seq[(String, String)] =
+    api.getPipeline(s"${index}_ddl_default_pipeline") match {
+      case ElasticSuccess(Some(json)) =>
+        val processors = mapper.readTree(json).path("processors")
+        (0 until processors.size()).map(i => processors.get(i)).flatMap { p =>
+          val kind = p.fieldNames().next()
+          val body = p.get(kind)
+          val source = body.path("source").asText()
+          if (body.path("field").asText() == "_id" || source.contains("ctx._id"))
+            Some(kind -> source)
+          else None
+        }
+      case other => fail(s"the pipeline of $index: $other")
+    }
+
+  behavior of "A view's NULL-aware key (TF-2c, A-15)"
+
+  /** A view whose GROUP BY keeps its NULL groups, deployed from its DDL text alone --
+    * `view.update().sql` run as any CREATE TABLE, as the extension runs it, and its `SHOW CREATE
+    * TABLE` replayed: `_meta.primary_key_null_aware` makes its `_id` processor the NULL-aware
+    * `script`, so (x, NULL) and (x, '') stay two documents where the template merges them. Not on
+    * Elasticsearch 6, which has no transforms, hence no view to carry the key.
+    */
+  it should "deploy a view's NULL-aware key from its DDL text, and replay it from SHOW CREATE TABLE" in {
+    val es6 = api.version match {
+      case ElasticSuccess(v) => ElasticsearchVersion.isEs6(v)
+      case other             => fail(s"version: $other")
+    }
+    assume(!es6, "a view needs transforms, which Elasticsearch 6 does not have")
+
+    def view(name: String, columns: String, key: Seq[String]): Table = {
+      val sql = s"CREATE TABLE $name ($columns, PRIMARY KEY (${key.mkString(", ")}))"
+      val table = Parser(sql) match {
+        case Right(ct: CreateTable) => ct.schema
+        case other                  => fail(s"[$sql] $other")
+      }
+      table
+        .copy(
+          processors = Seq(PrimaryKeyProcessor(column = "_id", value = key, nullAware = true)),
+          tableType = TableType.MaterializedView
+        )
+        .update()
+    }
+    def deployed(table: Table): Unit = {
+      ddl(s"DROP TABLE IF EXISTS ${table.name}")
+      api.deletePipeline(s"${table.name}_ddl_default_pipeline", ifExists = true)
+      ddl(table.sql)
+    }
+    def indexed(index: String, docs: List[String]): Set[String] = {
+      implicit val bulkOptions: BulkOptions = BulkOptions(defaultIndex = index, logEvery = 100000)
+      implicit def listToSource[T](list: List[T]): Source[T, NotUsed] =
+        Source.fromIterator(() => list.iterator)
+      // no `_id` sent: the index's pipeline writes it
+      api.bulk[String](docs, identity) match {
+        case ElasticSuccess(_)     =>
+        case ElasticFailure(error) => fail(s"bulk into $index failed: ${error.message}")
+      }
+      idsOf(index)
+    }
+
+    /** `text` run as the CREATE TABLE of a new index `target`, as a backup is restored: without the
+      * settings Elasticsearch generated for the source index, which a create request refuses (=
+      * main), and without its pipeline's name, so `target` gets a pipeline of its own.
+      */
+    def replayed(text: String, target: String): Unit = {
+      val statement = Parser(text) match {
+        case Right(ct: CreateTable) => ct
+        case other                  => fail(s"[$text] does not re-parse: $other")
+      }
+      val settings = copyableSettings(statement.settings) - "default_pipeline" - "final_pipeline"
+      val options: ListMap[String, Value[_]] =
+        if (statement.settings.isEmpty) statement.options
+        else
+          statement.options.updated("settings", app.softnetwork.elastic.sql.ObjectValue(settings))
+      ddl(s"DROP TABLE IF EXISTS $target")
+      api.deletePipeline(s"${target}_ddl_default_pipeline", ifExists = true)
+      ddl(statement.copy(table = target, options = options).sql)
+    }
+
+    val index = "ngs_vk2"
+    val keyEntry = s"${CompositeKey.NullAwareMetaKey} = true"
+    val script = Seq("script" -> CompositeKey.nullAwareScript(Seq("a", "b")))
+    // {x, null}, {x, absent}, {x, ''}
+    val docs = List(
+      """{"a":"x","b":null,"c":1}""",
+      """{"a":"x","c":2}""",
+      """{"a":"x","b":"","c":3}"""
+    )
+    val twoKeys = view(index, "a KEYWORD, b KEYWORD, c BIGINT", Seq("a", "b"))
+
+    // the counterfactual: the same view without its key (0.25.0's text) writes the template, under
+    // which (x, NULL), (x, absent) and (x, '') are one document
+    val template = twoKeys.copy(processors = Nil).update()
+    template.sql should not include CompositeKey.NullAwareMetaKey
+    deployed(template)
+    withClue("[the text without the key] ") {
+      idWriters(index).map(_._1) shouldBe Seq("set")
+      indexed(index, docs) shouldBe Set("x||")
+      // SHOW CREATE TABLE reads no pipeline (`loadSchema`): no key in `_meta`, none in its text
+      exec(s"SHOW CREATE TABLE $index") match {
+        case ElasticSuccess(SQLResult(sql)) => sql should not include CompositeKey.NullAwareMetaKey
+        case other                          => fail(s"SHOW CREATE TABLE $index: $other")
+      }
+    }
+
+    twoKeys.sql should include(keyEntry)
+    deployed(twoKeys)
+    withClue("[the view's text] ") {
+      idWriters(index) shouldBe script
+      indexed(index, docs) shouldBe Set("x||\u0000", "x||")
+    }
+
+    // one key: its NULL is the NUL alone
+    val oneKey = view("ngs_vk1", "k KEYWORD, c BIGINT", Seq("k"))
+    deployed(oneKey)
+    val oneKeyDocs = List("""{"k":null,"c":1}""", """{"c":2}""", """{"k":"y","c":3}""")
+    withClue("[one key] ")(indexed("ngs_vk1", oneKeyDocs) shouldBe Set("\u0000", "y"))
+
+    // SHOW CREATE TABLE carries the key, and its text replayed writes the script
+    val shown = exec(s"SHOW CREATE TABLE $index") match {
+      case ElasticSuccess(SQLResult(sql)) => sql
+      case other                          => fail(s"SHOW CREATE TABLE $index: $other")
+    }
+    shown should include(keyEntry)
+    val restored = "ngs_vk2_copy"
+    replayed(shown, restored)
+    withClue("[SHOW CREATE TABLE replayed] ") {
+      idWriters(restored) shouldBe script
+      indexed(restored, docs) shouldBe Set("x||\u0000", "x||")
+    }
+  }
+
+  /** The `c` of every document of `index`, by its `_id`, as Elasticsearch stores it. */
+  private def storedOf(index: String): Map[String, Long] = {
+    api.refresh(index)
+    val request = new Request("POST", s"/$index/_search")
+    request.setEntity(new NStringEntity("""{"size":100}""", ContentType.APPLICATION_JSON))
+    val hits = mapper
+      .readTree(EntityUtils.toString(restClient.performRequest(request).getEntity))
+      .path("hits")
+      .path("hits")
+    (0 until hits.size())
+      .map(i => hits.get(i))
+      .map(hit => hit.path("_id").asText() -> hit.path("_source").path("c").asLong())
+      .toMap
+  }
+
+  /** Amendment 2 -- every write into a table whose `_id` is NULL-aware addresses the document its
+    * pipeline stores, E = `x||` for (x, ''), N = `x||\u0000` for (x, NULL): `VALUES` with a NULL
+    * key column, an upsert from a SELECT and from a file (`BulkApi`'s `_id`, `CompositeKey.idOf`),
+    * and a GROUP BY's NULL group, which CREATE TABLE AS SELECT stores where a template key refuses
+    * it (the A-13 cell above). The counterfactual: the same upserts into the template key land on
+    * E, overwriting (x, ''). Not on Elasticsearch 6, as the cell above.
+    */
+  it should "address every write into a NULL-aware key by its pipeline's _id (Amendment 2)" in {
+    val es6 = api.version match {
+      case ElasticSuccess(v) => ElasticsearchVersion.isEs6(v)
+      case other             => fail(s"version: $other")
+    }
+    assume(!es6, "a NULL-aware key comes with views, which Elasticsearch 6 does not have")
+    fixtures
+    val e = "x||"
+    val n = "x||\u0000"
+    def keyed(name: String): Table = {
+      val sql = s"CREATE TABLE $name (a KEYWORD, b KEYWORD, c BIGINT, PRIMARY KEY (a, b))"
+      Parser(sql) match {
+        case Right(ct: CreateTable) => ct.schema
+        case other                  => fail(s"[$sql] $other")
+      }
+    }
+    def deployed(table: Table): Unit = {
+      ddl(s"DROP TABLE IF EXISTS ${table.name}")
+      api.deletePipeline(s"${table.name}_ddl_default_pipeline", ifExists = true)
+      ddl(table.sql)
+    }
+    val nullAware = keyed("ngs_nk")
+      .copy(processors =
+        Seq(PrimaryKeyProcessor(column = "_id", value = Seq("a", "b"), nullAware = true))
+      )
+      .update()
+    val template = keyed("ngs_nk_t").update()
+
+    // the upserts' sources: a SELECT answering (x, NULL, 9), a file holding (x, absent, 7)
+    load(
+      "ngs_nk_src",
+      oneShard,
+      """{"properties":{"id":{"type":"keyword"},"a":{"type":"keyword"},""" +
+      """"b":{"type":"keyword"},"c":{"type":"long"}}}""",
+      List("""{"id":"u1","a":"x","b":null,"c":9}""")
+    )
+    val file = java.io.File.createTempFile("ngs_nk", ".jsonl")
+    file.deleteOnExit()
+    val writer = new java.io.PrintWriter(file)
+    writer.println("""{"a":"x","c":7}""")
+    writer.close()
+    def upsertFromSelect(target: String): Long = inserted(
+      s"INSERT INTO $target (a, b, c) AS SELECT a, b, c FROM ngs_nk_src ON CONFLICT DO UPDATE"
+    )
+    def upsertFromFile(target: String): Long =
+      inserted(s"""COPY INTO $target FROM "${file.getAbsolutePath}" ON CONFLICT DO UPDATE""")
+
+    deployed(nullAware)
+    withClue("[NULL-aware] ") {
+      idWriters("ngs_nk") shouldBe Seq("script" -> CompositeKey.nullAwareScript(Seq("a", "b")))
+      inserted("INSERT INTO ngs_nk (a, b, c) VALUES ('x', '', 1), ('x', NULL, 2)") shouldBe 2L
+      withClue("[VALUES] ")(storedOf("ngs_nk") shouldBe Map(e -> 1L, n -> 2L))
+      upsertFromSelect("ngs_nk") shouldBe 1L
+      withClue("[INSERT ... SELECT upsert] ")(storedOf("ngs_nk") shouldBe Map(e -> 1L, n -> 9L))
+      upsertFromFile("ngs_nk") shouldBe 1L
+      withClue("[COPY INTO upsert] ")(storedOf("ngs_nk") shouldBe Map(e -> 1L, n -> 7L))
+    }
+
+    // the counterfactual: the template key gives a NULL component the `_id` of ''
+    deployed(template)
+    withClue("[template] ") {
+      idWriters("ngs_nk_t").map(_._1) shouldBe Seq("set")
+      inserted("INSERT INTO ngs_nk_t (a, b, c) VALUES ('x', '', 1)") shouldBe 1L
+      upsertFromSelect("ngs_nk_t") shouldBe 1L
+      withClue("[INSERT ... SELECT upsert] ")(storedOf("ngs_nk_t") shouldBe Map(e -> 9L))
+      upsertFromFile("ngs_nk_t") shouldBe 1L
+      withClue("[COPY INTO upsert] ")(storedOf("ngs_nk_t") shouldBe Map(e -> 7L))
+    }
+
+    // a GROUP BY's NULL group into the NULL-aware key the table inherits: stored, under N
+    val target = "ngs_nk_g"
+    ddl(s"DROP TABLE IF EXISTS $target")
+    api.deletePipeline(s"${target}_ddl_default_pipeline", ifExists = true)
+    withClue("[CREATE TABLE AS SELECT ... GROUP BY] ") {
+      inserted(
+        s"CREATE TABLE $target AS SELECT a, b, SUM(c) AS c FROM ngs_nk GROUP BY a, b"
+      ) shouldBe 2L
+      idWriters(target).map(_._1) shouldBe Seq("script")
+      storedOf(target) shouldBe Map(e -> 1L, n -> 7L)
+    }
   }
 
   // ---- R-2c-1: the NULL group's bucket over search.max_buckets ------------------------------------

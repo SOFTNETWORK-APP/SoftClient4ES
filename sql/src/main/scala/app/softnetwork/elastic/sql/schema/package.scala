@@ -1802,6 +1802,24 @@ package object schema {
     /** The `_id` of a document whose key columns hold `values`, in the declared order. */
     def id(values: Seq[String]): String = values.mkString(separator)
 
+    /** TF-2c (A-15, Amendment 2) -- the `_id` the table's pipeline writes for `document`, built on
+      * the client (`BulkApi`) so that an upsert addresses the document the pipeline stored: each of
+      * `columns`' top-level value, in order, joined by [[id]]. The template key (`nullAware =
+      * false`) keeps main's rule, `getOrElse(c, "").toString` -- an absent column is "", as the
+      * mustache template renders it; a NULL-aware key ([[PrimaryKeyProcessor.nullAware]]) writes
+      * [[NullComponent]] for a column NULL or absent, else its `toString`, as [[nullAwareScript]]
+      * does (#292).
+      */
+    def idOf(document: Map[String, Any], columns: Seq[String], nullAware: Boolean): String =
+      if (nullAware)
+        id(columns.map { c =>
+          document.get(c) match {
+            case Some(value) if value != null => value.toString
+            case _                            => NullComponent
+          }
+        })
+      else id(columns.map(c => document.getOrElse(c, "").toString))
+
     /** TF-2c (D10, A-1) -- the `_id` component of a NULL key value in a NULL-aware key (a view's,
       * whose GROUP BY answers the NULL group): a NUL, which the template cannot write (a NULL
       * renders "" there, the `_id` of the key '') and no key value holds but a real NUL, which then
@@ -1837,6 +1855,33 @@ package object schema {
         .toList
       Some(columns).filter(cs => cs.nonEmpty && nullAwareScript(cs, separator) == source)
     }
+
+    /** TF-2c (D10, A-15) -- the `_meta` key of a table whose `_id` is NULL-aware
+      * ([[PrimaryKeyProcessor.nullAware]]): `Table._meta` renders it `true`, `Table.update()`
+      * re-derives it, [[declaredNullAware]] reads it back from a DDL text. Core-managed, like
+      * `_meta.type`, not a user option.
+      */
+    val NullAwareMetaKey: String = "primary_key_null_aware"
+
+    /** TF-2c (D10, A-15) -- the NULL-aware `_id` processor a DDL text declares: `_meta`'s
+      * [[NullAwareMetaKey]] `true` over a non-empty PRIMARY KEY, else `None`. The ONE reader of
+      * that key in a text (#292): `CreateTable.schema` passes it in `processors`, where
+      * `Table.nullAwareKey` takes it, so the text of a view creates the pipeline the view reads
+      * back with.
+      */
+    def declaredNullAware(
+      mappings: ListMap[String, Value[_]],
+      primaryKey: List[String]
+    ): Option[PrimaryKeyProcessor] =
+      mappings.get("_meta") match {
+        case Some(ObjectValue(meta)) if primaryKey.nonEmpty =>
+          meta.get(NullAwareMetaKey) match {
+            case Some(BooleanValue(true)) =>
+              Some(PrimaryKeyProcessor(column = "_id", value = primaryKey, nullAware = true))
+            case _ => None
+          }
+        case _ => None
+      }
 
     private val NullAwareRead =
       """String c\d+ = (ctx\['(?:[^'\\]|\\.)*'\](?:\?\.get\('(?:[^'\\]|\\.)*'\))*) == null""".r
@@ -3447,7 +3492,12 @@ package object schema {
         Option("primary_key" -> StringValues(primaryKey.map(StringValue)))
       else
         None
-    }.toList: _*) ++ partitionBy
+    }.toList: _*) ++ (
+      // TF-2c (A-15) -- the key's kind in the DDL text, so a view prints as it reads back
+      if (nullAwareKey.isDefined)
+        ListMap[String, Value[_]](CompositeKey.NullAwareMetaKey -> BooleanValue(true))
+      else ListMap.empty[String, Value[_]]
+    ) ++ partitionBy
       .map(pb =>
         ListMap(
           "partition_by" -> ObjectValue(
@@ -3490,7 +3540,9 @@ package object schema {
           "_meta" ->
           ObjectValue(updated.mappings.get("_meta") match {
             case Some(ObjectValue(value)) =>
-              (value - "primary_key" - "partition_by" - "columns" - "materialized_views" - "type") ++ updated._meta
+              // the NULL-aware key's entry is re-derived as `type` is (A-15), never kept as stored
+              (value - "primary_key" - "partition_by" - "columns" - "materialized_views" - "type" -
+              CompositeKey.NullAwareMetaKey) ++ updated._meta
             case _ => updated._meta
           })
         )
@@ -3565,14 +3617,25 @@ package object schema {
         .map(_.processor(this))
         .toSeq ++ primaryKeyProcessors
 
-    /** TF-2c (D10) -- the `_id` processor of [[primaryKey]]: the NULL-aware one of this key a view
-      * passes in `processors` (`PrimaryKeyProcessor.nullAware`), kept as it is, else the template
-      * one every table has.
+    /** TF-2c (D10, A-15) -- the NULL-aware `_id` processor of [[primaryKey]] this table carries in
+      * `processors` (`PrimaryKeyProcessor.nullAware`): a view's, passed by the extension or read
+      * from a DDL text (`CompositeKey.declaredNullAware`) or from the stored pipeline
+      * (`Index.schema`). `None` for every other table, and for a key of other columns. The ONE
+      * decision both [[primaryKeyProcessors]] (the pipeline) and `_meta`
+      * (`CompositeKey.NullAwareMetaKey`, the text) read.
+      */
+    lazy val nullAwareKey: Option[PrimaryKeyProcessor] =
+      if (primaryKey.isEmpty) None
+      else
+        processors.collectFirst {
+          case p: PrimaryKeyProcessor if p.nullAware && p.value == primaryKey => p
+        }
+
+    /** TF-2c (D10) -- the `_id` processor of [[primaryKey]]: [[nullAwareKey]], kept as it is, else
+      * the template one every table has.
       */
     private def primaryKeyProcessors: Seq[IngestProcessor] =
-      processors.collectFirst {
-        case p: PrimaryKeyProcessor if p.nullAware && p.value == primaryKey => p
-      } match {
+      nullAwareKey match {
         case Some(nullAware) => Seq(nullAware)
         case None            => implicitly[Seq[IngestProcessor]](primaryKey)
       }

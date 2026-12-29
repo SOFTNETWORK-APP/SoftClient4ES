@@ -654,8 +654,10 @@ These partitions still read NULL:
 - a row with several values of the partition column reads NULL for the windows of that partition;
   a row with none (a missing field, a `null`, a `keyword` over its `ignore_above`) reads the
   windows of the partition of the rows with none, the `NULL` partition, as SQL does (*since
-  `0.26.0`*: it read NULL) — except under a `PARTITION BY DATE_TRUNC(...)` and over a column the
-  engine reads untyped, where it still reads NULL;
+  `0.26.0`*: it read NULL), under a `PARTITION BY DATE_TRUNC(...)` too — except over a column the
+  engine reads untyped, read into a class (`searchAs`, `scrollAs`), and where one column is
+  partitioned both by a `DATE_TRUNC` of it and by itself or by another unit, the truncation not in
+  the `SELECT` list (an item below), where it still reads NULL;
 - a field of an `UNNEST` element (`PARTITION BY k.name` over `JOIN UNNEST(t.kids) AS k`), on every
   row;
 - a column partitioned both by a `DATE_TRUNC` of it and by itself or by another unit, the

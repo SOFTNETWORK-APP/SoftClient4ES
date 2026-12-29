@@ -95,6 +95,45 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
     skipInvalid: Boolean = true,
     format: FileFormat = Unknown,
     hadoopConf: Option[Configuration] = None
+  )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] =
+    bulkFromFileOf(
+      filePath = filePath,
+      indexKey = indexKey,
+      idKey = idKey,
+      suffixDateKey = suffixDateKey,
+      suffixDatePattern = suffixDatePattern,
+      update = update,
+      delete = delete,
+      parentIdKey = parentIdKey,
+      callbacks = callbacks,
+      bufferSize = bufferSize,
+      validateJson = validateJson,
+      skipInvalid = skipInvalid,
+      format = format,
+      hadoopConf = hadoopConf,
+      nullAwareKey = false
+    )
+
+  /** TF-2c (A-15, Amendment 2) -- [[bulkFromFile]] whose `idKey` is a NULL-aware key when
+    * `nullAwareKey` (`Table.nullAwareKey`): the `_id` its pipeline writes (`CompositeKey.idOf`).
+    * `COPY INTO` passes its target's; the public method, `false`.
+    */
+  private[client] def bulkFromFileOf(
+    filePath: String,
+    indexKey: Option[String],
+    idKey: Option[Set[String]],
+    suffixDateKey: Option[String],
+    suffixDatePattern: Option[String],
+    update: Option[Boolean],
+    delete: Option[Boolean],
+    parentIdKey: Option[String],
+    callbacks: BulkCallbacks,
+    bufferSize: Int,
+    validateJson: Boolean,
+    skipInvalid: Boolean,
+    format: FileFormat,
+    hadoopConf: Option[Configuration],
+    nullAwareKey: Boolean
   )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] = {
 
     implicit val ec: ExecutionContext = system.dispatcher
@@ -109,7 +148,7 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
     }
 
     // Use the existing API with the file source
-    bulkWithResult[String](
+    bulkWithResultOf[String](
       items = source,
       toDocument = identity, // The document is already in JSON format.
       indexKey = indexKey,
@@ -119,7 +158,8 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
       update = update,
       delete = delete,
       parentIdKey = parentIdKey,
-      callbacks = callbacks
+      callbacks = callbacks,
+      nullAwareKey = nullAwareKey
     )
   }
 
@@ -226,15 +266,8 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
     delete: Option[Boolean] = None,
     parentIdKey: Option[String] = None,
     callbacks: BulkCallbacks = BulkCallbacks.default
-  )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] = {
-
-    implicit val materializer: Materializer = Materializer(system)
-    implicit val ec: ExecutionContext = system.dispatcher
-
-    val startTime = System.currentTimeMillis()
-    var metrics = BulkMetrics(startTime = startTime)
-
-    bulkSource(
+  )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] =
+    bulkWithResultOf(
       items,
       toDocument,
       indexKey,
@@ -243,7 +276,47 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
       suffixDatePattern,
       update,
       delete,
-      parentIdKey
+      parentIdKey,
+      callbacks,
+      nullAwareKey = false
+    )
+
+  /** TF-2c (A-15, Amendment 2) -- [[bulkWithResult]] whose `idKey` is a NULL-aware key when
+    * `nullAwareKey` (`Table.nullAwareKey`): the `_id` its pipeline writes (`CompositeKey.idOf`).
+    * `INSERT` passes its target's; the public method, `false`. A wrapper forwards it
+    * (`ElasticClientDelegator`), as it forwards [[bulkWithResult]].
+    */
+  private[client] def bulkWithResultOf[D](
+    items: Source[D, NotUsed],
+    toDocument: D => String,
+    indexKey: Option[String],
+    idKey: Option[Set[String]],
+    suffixDateKey: Option[String],
+    suffixDatePattern: Option[String],
+    update: Option[Boolean],
+    delete: Option[Boolean],
+    parentIdKey: Option[String],
+    callbacks: BulkCallbacks,
+    nullAwareKey: Boolean
+  )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] = {
+
+    implicit val materializer: Materializer = Materializer(system)
+    implicit val ec: ExecutionContext = system.dispatcher
+
+    val startTime = System.currentTimeMillis()
+    var metrics = BulkMetrics(startTime = startTime)
+
+    bulkSourceOf(
+      items,
+      toDocument,
+      indexKey,
+      idKey,
+      suffixDateKey,
+      suffixDatePattern,
+      update,
+      delete,
+      parentIdKey,
+      nullAwareKey
     )
       .runWith(Sink.fold((Set.empty[String], Seq.empty[FailedDocument], Set.empty[String])) {
         case ((successIds, failedDocs, indices), Right(successfulDoc)) =>
@@ -333,6 +406,37 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
   )(implicit
     bulkOptions: BulkOptions,
     system: ActorSystem
+  ): Source[Either[FailedDocument, SuccessfulDocument], NotUsed] =
+    bulkSourceOf(
+      items,
+      toDocument,
+      indexKey,
+      idKey,
+      suffixDateKey,
+      suffixDatePattern,
+      update,
+      delete,
+      parentIdKey,
+      nullAwareKey = false
+    )
+
+  /** TF-2c (A-15, Amendment 2) -- [[bulkSource]] whose `idKey` is a NULL-aware key when
+    * `nullAwareKey`: read by [[bulkWithResultOf]]; the public method, `false`.
+    */
+  private[client] def bulkSourceOf[D](
+    items: Source[D, NotUsed],
+    toDocument: D => String,
+    indexKey: Option[String],
+    idKey: Option[Set[String]],
+    suffixDateKey: Option[String],
+    suffixDatePattern: Option[String],
+    update: Option[Boolean],
+    delete: Option[Boolean],
+    parentIdKey: Option[String],
+    nullAwareKey: Boolean
+  )(implicit
+    bulkOptions: BulkOptions,
+    system: ActorSystem
   ): Source[Either[FailedDocument, SuccessfulDocument], NotUsed] = {
 
     bulkStream(
@@ -346,6 +450,7 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
           update,
           delete,
           parentIdKey,
+          nullAwareKey,
           item
         )
       }
@@ -705,6 +810,7 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
     update: Option[Boolean],
     delete: Option[Boolean],
     parentIdKey: Option[String],
+    nullAwareKey: Boolean,
     item: D
   )(implicit bulkOptions: BulkOptions): BulkItem = {
     val document = toDocument(item)
@@ -715,9 +821,8 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
     // upsert addresses the row that pipeline stored: the values in `keys`' iteration order, which
     // for a declared key is its declared order (`IndicesApi` passes a `ListSet`). `toSeq` BEFORE
     // `map`: mapping the Set itself collapsed equal values, so the key (7, 7) became "7".
-    val id = idKey.map { keys =>
-      CompositeKey.id(keys.toSeq.map(i => jsonMap.getOrElse(i, "").toString))
-    }
+    // TF-2c (Amendment 2) -- a NULL-aware key's NULL component is the one its script writes
+    val id = idKey.map(keys => CompositeKey.idOf(jsonMap, keys.toSeq, nullAwareKey))
 
     // extract final index name
     val indexFromKeyOrOptions = indexKey

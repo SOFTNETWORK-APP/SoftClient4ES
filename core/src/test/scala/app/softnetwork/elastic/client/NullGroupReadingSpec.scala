@@ -18,7 +18,8 @@ package app.softnetwork.elastic.client
 
 import app.softnetwork.elastic.client.result.ElasticError
 import app.softnetwork.elastic.sql.parser.Parser
-import app.softnetwork.elastic.sql.query.{GroupedRowOrder, NullGroup, SingleSearch}
+import app.softnetwork.elastic.sql.query.{CreateTable, GroupedRowOrder, NullGroup, SingleSearch}
+import app.softnetwork.elastic.sql.schema.PrimaryKeyProcessor
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -738,5 +739,26 @@ class NullGroupReadingSpec extends AnyFlatSpec with Matchers with ElasticConvers
     val complete: com.fasterxml.jackson.databind.JsonNode =
       ListMap[String, Any]("a" -> 1, "b" -> "x")
     IndicesApi.nullKeyOf(complete, keys) shouldBe None
+  }
+
+  it should "check an aggregation into a template key only: a NULL-aware key stores it (U7)" in {
+    val template =
+      Parser("CREATE TABLE k (a KEYWORD, b KEYWORD, c BIGINT, PRIMARY KEY (a, b))") match {
+        case Right(ct: CreateTable) => ct.schema
+        case other                  => fail(s"expected a CREATE TABLE, got $other")
+      }
+    val nullAware = template.copy(processors =
+      Seq(PrimaryKeyProcessor(column = "_id", value = Seq("a", "b"), nullAware = true))
+    )
+    template.nullAwareKey shouldBe None
+    nullAware.nullAwareKey should not be empty
+    val grouped = single("SELECT a, b, SUM(n) AS c FROM t GROUP BY a, b")
+    IndicesApi.checksNullKeys(grouped, template) shouldBe true
+    // Amendment 2: its script writes the NULL group's own `_id`, as `BulkApi` builds it
+    IndicesApi.checksNullKeys(grouped, nullAware) shouldBe false
+    // the counterfactual: before the amendment's conjunct, the NULL-aware key was checked too
+    (nullAware.primaryKey.nonEmpty && !grouped.returnsRows) shouldBe true
+    // a SELECT of hits is never checked
+    IndicesApi.checksNullKeys(single("SELECT a, b, n AS c FROM t"), template) shouldBe false
   }
 }

@@ -370,14 +370,18 @@ class WindowPartitionKeySpec extends AnyFlatSpec with Matchers {
     // an uncovered level's base value is `_source`'s, whose NULL is not what the level's
     // aggregation read (a multi-field, `copy_to`, `null_value`): Unread, as 0.25.0 paired it with
     // no bucket; a value pairs as before; a name the row lacks is left out. The cache side keeps
-    // the NULL partition under NULL
+    // the NULL partition under NULL. A `date_histogram` level is uncovered without a schema (its
+    // field DATE_TRUNC with one is covered since TF-2e: the next case)
+    val untypedSql =
+      "SELECT id, n, COUNT(*) OVER (PARTITION BY DATE_TRUNC(pt, MONTH)) AS c FROM s2b_w"
+    val untypedTruncation = Parser(untypedSql) match {
+      case Right(s: SingleSearch) => s
+      case other                  => fail(s"[$untypedSql] expected a SingleSearch, got $other")
+    }
+    untypedTruncation.schema shouldBe None
     Seq(
       plan(windowStatement("pk1"), EntityContext),
-      plan(
-        statement(
-          "SELECT id, n, COUNT(*) OVER (PARTITION BY DATE_TRUNC(pt, MONTH)) AS c FROM s2b_w"
-        )
-      )
+      plan(untypedTruncation)
     ).foreach { join =>
       val name = join.levels.head.name
       withClue(s"$name ") {
@@ -392,6 +396,18 @@ class WindowPartitionKeySpec extends AnyFlatSpec with Matchers {
         ListMap(name -> null)
       }
     }
+  }
+
+  it should "pair a covered date_histogram level's NULL with the NULL partition (TF-2c, TF-2e)" in {
+    // a field DATE_TRUNC with a schema, in a covering context, is covered (TF-2e): a document
+    // without the doc value has a NULL component, equal to the cache side's NULL partition key --
+    // the pair the uncovered level above never makes
+    val rt =
+      statement("SELECT id, n, SUM(n) OVER (PARTITION BY DATE_TRUNC(pt, MONTH)) AS s FROM s2b_w")
+    plan(rt).levels.map(l => l.name -> l.covered) shouldBe Seq("pt" -> true)
+    val noValue = baseKey(rt, """{"id": "4", "n": 8}""")
+    noValue shouldBe ListMap("pt" -> null)
+    samePartition(noValue, nullPartitionKey(rt, "pt", """{"doc_count": 1, "s": {"value": 8.0}}"""))
   }
 
   it should "pair a TIME of day (tm) by its instant" in {

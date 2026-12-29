@@ -16,6 +16,8 @@
 
 package app.softnetwork.elastic.sql.query
 
+import app.softnetwork.elastic.schema.Index
+import app.softnetwork.elastic.sql.{BooleanValue, ObjectValue, StringValue, Value}
 import app.softnetwork.elastic.sql.parser.Parser
 import app.softnetwork.elastic.sql.schema.{
   mapper,
@@ -24,11 +26,15 @@ import app.softnetwork.elastic.sql.schema.{
   IngestProcessor,
   IngestProcessorType,
   PrimaryKeyProcessor,
-  Table
+  Table,
+  TableType
 }
 import app.softnetwork.elastic.sql.transform.TermsGroupBy
+import com.fasterxml.jackson.databind.JsonNode
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+
+import scala.collection.immutable.ListMap
 
 /** TF-2c -- the ONE decision per GROUP BY level whether it answers its NULL group
   * (`SingleSearch.nullGroups`, D6), the order its rows take (`GroupedRowOrder`, D5), and the view
@@ -391,6 +397,200 @@ class NullGroupOfSpec extends AnyFlatSpec with Matchers {
     val stale = PrimaryKeyProcessor(column = "_id", value = Seq("g"), nullAware = true)
     idProcessors(table.copy(processors = Seq(stale))).map(_.processorType) shouldBe
     Seq(IngestProcessorType.Set)
+  }
+
+  // ---------------------------- A-15: the DDL text carries the NULL-aware key (`_meta`, U1-U5)
+
+  private def created(sql: String): CreateTable =
+    Parser(sql) match {
+      case Right(ct: CreateTable) => ct
+      case other                  => fail(s"[$sql] expected a CREATE TABLE, got $other")
+    }
+
+  private val viewKey =
+    PrimaryKeyProcessor(column = "_id", value = Seq("g", "kw"), nullAware = true)
+
+  /** The view without its NULL-aware key: the text 0.25.0 printed. */
+  private lazy val templateView: Table =
+    created("CREATE TABLE v (g KEYWORD, kw KEYWORD, c BIGINT, PRIMARY KEY (g, kw))").schema
+      .copy(tableType = TableType.MaterializedView)
+      .update()
+
+  /** A two-key view keeping its NULL groups, as the extension passes it to core. */
+  private lazy val nullAwareView: Table = templateView.copy(processors = Seq(viewKey)).update()
+
+  private def keyProcessors(t: Table): Seq[IngestProcessor] =
+    t.defaultPipeline.processors.filter(_.column == "_id")
+
+  private def metaOf(t: Table): ListMap[String, Value[_]] =
+    t.mappings.get("_meta") match {
+      case Some(ObjectValue(meta)) => meta
+      case other                   => fail(s"${t.name}: no _meta, $other")
+    }
+
+  /** `_meta` holding the key alone. */
+  private val keyOnly: ListMap[String, Value[_]] =
+    ListMap(CompositeKey.NullAwareMetaKey -> BooleanValue(true))
+
+  /** The key's entry as `ObjectValue.ddl` renders it inside `_meta`. */
+  private val keyText: String = ObjectValue(keyOnly).ddl.stripPrefix("(").stripSuffix(")")
+
+  private def occurrences(text: String, of: String): Int = text.split(of, -1).length - 1
+
+  /** The table read from the mapping and settings of `mappingsOf` WITH the pipeline of `pipelineOf`
+    * (the read pipeline is the truth).
+    */
+  private def shown(mappingsOf: Table, pipelineOf: Table): Table = {
+    val mappings = mapper.createObjectNode()
+    mappings.set[JsonNode]("mappings", mappingsOf.indexMappings)
+    val settings = mapper.createObjectNode()
+    settings.set[JsonNode]("settings", mappingsOf.indexSettings)
+    Index(
+      name = "v",
+      mappings = mappings,
+      settings = settings,
+      defaultPipeline = Some(pipelineOf.defaultPipelineNode)
+    ).schema
+  }
+
+  /** The table `loadSchema` reads (SHOW CREATE TABLE, a CTAS source, ALTER): `Index(v, json)` over
+    * the `GET /v` document of `t`, its mapping and settings, and NO pipeline.
+    */
+  private def loaded(t: Table): Table = {
+    val document = mapper.createObjectNode()
+    document.set[JsonNode]("mappings", t.indexMappings)
+    document.set[JsonNode]("settings", t.indexSettings)
+    val root = mapper.createObjectNode()
+    root.set[JsonNode]("v", document)
+    Index("v", mapper.writeValueAsString(root)).schema
+  }
+
+  "a NULL-aware view key in the DDL text (A-15)" should "render in _meta, and nothing else (U1)" in {
+    metaOf(nullAwareView).get(CompositeKey.NullAwareMetaKey) shouldBe Some(BooleanValue(true))
+    nullAwareView.sql should include(s"_meta = ${ObjectValue(metaOf(nullAwareView)).ddl}")
+    // right after the key's columns
+    metaOf(nullAwareView).keys.take(2).toList shouldBe
+    List("primary_key", CompositeKey.NullAwareMetaKey)
+    // the counterfactual: the template view's text has no key, and is the view's without it
+    metaOf(templateView).contains(CompositeKey.NullAwareMetaKey) shouldBe false
+    templateView.sql should not include CompositeKey.NullAwareMetaKey
+    nullAwareView.sql.replace(s", $keyText", "") shouldBe templateView.sql
+  }
+
+  it should "resolve from the text to the same key and pipeline, a fixed point (U2)" in {
+    val back = created(nullAwareView.sql).schema
+    keyProcessors(back) shouldBe Seq(viewKey)
+    back.defaultPipeline.node shouldBe nullAwareView.defaultPipeline.node
+    back.sql shouldBe nullAwareView.sql
+    // the counterfactual: the template text resolves to the template key
+    keyProcessors(created(templateView.sql).schema).map(_.processorType) shouldBe
+    Seq(IngestProcessorType.Set)
+  }
+
+  it should "be read by one function, and re-derived by every update() (U3)" in {
+    val declared = ListMap[String, Value[_]]("_meta" -> ObjectValue(keyOnly))
+    CompositeKey.declaredNullAware(declared, List("g", "kw")) shouldBe Some(viewKey)
+    // the key without a PRIMARY KEY gives nothing
+    CompositeKey.declaredNullAware(declared, Nil) shouldBe None
+    val keyless =
+      created(s"CREATE TABLE w (g KEYWORD, c BIGINT) OPTIONS (mappings = (_meta = ($keyText)))")
+    keyless.schema.nullAwareKey shouldBe None
+    metaOf(keyless.schema).contains(CompositeKey.NullAwareMetaKey) shouldBe false
+    // the key without a NULL-aware processor: update() drops it
+    val stray: ListMap[String, Value[_]] =
+      metaOf(templateView).updated(CompositeKey.NullAwareMetaKey, BooleanValue(true))
+    templateView
+      .copy(mappings = templateView.mappings.updated("_meta", ObjectValue(stray)))
+      .update()
+      .sql shouldBe templateView.sql
+    // a NULL-aware processor of other columns is not this key: no key either
+    templateView.copy(processors = Seq(viewKey.copy(value = Seq("g")))).update().sql shouldBe
+    templateView.sql
+    // a stale value gives neither the NULL-aware processor nor the key
+    Seq[Value[_]](BooleanValue(false), StringValue("true")).foreach { stale =>
+      val text =
+        nullAwareView.sql.replace(keyText, s"${CompositeKey.NullAwareMetaKey} = ${stale.ddl}")
+      val schema = created(text).schema
+      withClue(s"[$text] ") {
+        keyProcessors(schema).map(_.processorType) shouldBe Seq(IngestProcessorType.Set)
+        schema.sql shouldBe templateView.sql
+      }
+    }
+    // update().update() renders it once
+    val twice = nullAwareView.update()
+    twice.sql shouldBe nullAwareView.sql
+    occurrences(twice.sql, CompositeKey.NullAwareMetaKey) shouldBe 1
+  }
+
+  it should "be read from a read pipeline, which wins over a stored _meta (U4)" in {
+    // a NULL-aware pipeline under a `_meta` with no key: the key in the text, read back NULL-aware
+    val nullAware = shown(templateView, nullAwareView)
+    occurrences(nullAware.sql, keyText) shouldBe 1
+    keyProcessors(created(nullAware.sql).schema) shouldBe Seq(viewKey)
+    // the counterfactual: a template pipeline under a `_meta` holding the key gives no key
+    val template = shown(nullAwareView, templateView)
+    template.sql should not include CompositeKey.NullAwareMetaKey
+    keyProcessors(created(template.sql).schema).map(_.processorType) shouldBe
+    Seq(IngestProcessorType.Set)
+  }
+
+  it should "be read by SHOW CREATE TABLE from the stored _meta when no pipeline is read (U4b)" in {
+    // `loadSchema` reads no pipeline: the key `_meta` holds, so the text the read pipeline gives
+    val withKey = loaded(nullAwareView)
+    occurrences(withKey.sql, keyText) shouldBe 1
+    keyProcessors(withKey) shouldBe Seq(viewKey)
+    keyProcessors(created(withKey.sql).schema) shouldBe Seq(viewKey)
+    withKey.sql shouldBe shown(nullAwareView, nullAwareView).sql
+    // the counterfactual: no key in `_meta` gives the template, byte-identical
+    val withoutKey = loaded(templateView)
+    withoutKey.sql should not include CompositeKey.NullAwareMetaKey
+    keyProcessors(withoutKey).map(_.processorType) shouldBe Seq(IngestProcessorType.Set)
+    withoutKey.sql shouldBe withKey.sql.replace(s", $keyText", "")
+    withoutKey.sql shouldBe shown(templateView, templateView).sql
+  }
+
+  it should "follow a CREATE TABLE AS SELECT only when it projects the whole key (U5)" in {
+    val whole = nullAwareView.mergeWithSearch(single("SELECT g, kw, c FROM v"))
+    metaOf(whole).get(CompositeKey.NullAwareMetaKey) shouldBe Some(BooleanValue(true))
+    keyProcessors(whole) shouldBe Seq(viewKey)
+    // a subset of the key: neither the key nor the NULL-aware processor
+    val subset = nullAwareView.mergeWithSearch(single("SELECT g, c FROM v"))
+    metaOf(subset).contains(CompositeKey.NullAwareMetaKey) shouldBe false
+    keyProcessors(subset).map(_.processorType) shouldBe Seq(IngestProcessorType.Set)
+  }
+
+  it should "follow it from a CTAS source loaded with no pipeline (U5b)" in {
+    // the source as `ctasTargetTable` loads it (`loadSchema`): `Index(v, json).schema`
+    val source = loaded(nullAwareView)
+    val whole = source.mergeWithSearch(single("SELECT g, kw, c FROM v"))
+    metaOf(whole).get(CompositeKey.NullAwareMetaKey) shouldBe Some(BooleanValue(true))
+    keyProcessors(whole) shouldBe Seq(viewKey)
+    // a subset of the key: neither the key nor the NULL-aware processor
+    val subset = source.mergeWithSearch(single("SELECT g, c FROM v"))
+    metaOf(subset).contains(CompositeKey.NullAwareMetaKey) shouldBe false
+    keyProcessors(subset).map(_.processorType) shouldBe Seq(IngestProcessorType.Set)
+  }
+
+  // ------------------- Amendment 2: a write's client `_id`, as the key's pipeline writes it (U6)
+
+  "a NULL-aware key's client _id" should "be its script's: NUL for NULL or absent (U6)" in {
+    val e = "x||"
+    val n = "x||\u0000"
+    def nullAwareId(document: Map[String, Any], columns: String*): String =
+      CompositeKey.idOf(document, columns, nullAware = true)
+    nullAwareId(Map("a" -> "x", "b" -> null), "a", "b") shouldBe n
+    nullAwareId(Map("a" -> "x"), "a", "b") shouldBe n
+    // "" is a value, apart from NULL
+    nullAwareId(Map("a" -> "x", "b" -> ""), "a", "b") shouldBe e
+    // one key: its NULL is the NUL alone
+    nullAwareId(Map("k" -> null), "k") shouldBe CompositeKey.NullComponent
+    // a value is its text, each column in the key's order, equal values kept apart
+    nullAwareId(Map("a" -> 7, "b" -> 7), "a", "b") shouldBe "7||7"
+    nullAwareId(Map("a" -> "x", "b" -> "y"), "b", "a") shouldBe "y||x"
+    // the counterfactual: the template key renders an absent column "", the `_id` of ''
+    CompositeKey.idOf(Map("a" -> "x"), Seq("a", "b"), nullAware = false) shouldBe e
+    CompositeKey.idOf(Map("a" -> "x", "b" -> ""), Seq("a", "b"), nullAware = false) shouldBe e
+    CompositeKey.idOf(Map("a" -> 7, "b" -> 7), Seq("a", "b"), nullAware = false) shouldBe "7||7"
   }
 
   "a view's terms group source" should "ask for the NULL group only when it keeps one" in {

@@ -751,6 +751,41 @@ class WindowJoinSpec extends AnyFlatSpec with Matchers {
     s(null, null) shouldBe 4.0
   }
 
+  it should "join a dateless base row to a covered date_histogram NULL partition (TF-2e)" in {
+    // TF-2e covers a field `date_histogram` level (a schema, a covering context): its NULL sibling
+    // is the NULL partition of the rows with no date, DuckDB's answer
+    val request =
+      statement("SELECT id, n, SUM(n) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS s FROM wj")
+    val response =
+      s"""{"hits": {"total": 3, "hits": []}, "aggregations": {
+         | "d": {"buckets": [{"key_as_string": "2024-02-01T00:00:00.000Z", "key": 1706745600000,
+         |   "doc_count": 2, "s": {"value": 3.0}}]},
+         | ${nullBucket("d", """{"doc_count": 1, "s": {"value": 8.0}}""")}}}""".stripMargin
+    val join = plan(request)
+    join.levels.map(l => l.name -> l.source) shouldBe
+    Seq("d" -> WindowJoin.DocValue("d", date = true))
+    val built = caches(request, join, response)
+    // AC10j: the NULL partition is one entry more
+    built.size shouldBe 2
+    val enrich = join.enricher(
+      built,
+      SchemaColumns.ofWindowBase(join, request.withoutWindows, NativeContext, Some(version)),
+      logger
+    )
+    number(enrich(ListMap("_id" -> "1", WindowJoin.partKey("d") -> null))("s")) shouldBe 8.0
+    number(enrich(ListMap("_id" -> "2", WindowJoin.partKey("d") -> "1706745600000"))("s")) shouldBe
+    3.0
+    // the counterfactual: the same level uncovered (A-6, outside a covering context) never pairs
+    // its NULL (A-10): the row with no date misses, its window output absent
+    val uncovered = plan(request, EntityContext)
+    uncovered.levels.map(_.covered) shouldBe Seq(false)
+    val missed =
+      uncovered.enricher(caches(request, uncovered, response), EntityContext, logger)(
+        ListMap("_id" -> "3", "d" -> null)
+      )
+    missed.keySet should not contain "s"
+  }
+
   it should "plan a scripted level the guard copies: one script under its name (termsScripts, R7)" in {
     val request = statement(
       "SELECT id, pz, UPPER(pk) AS up, COUNT(*) OVER (PARTITION BY pz, UPPER(pk)) AS c FROM wj"

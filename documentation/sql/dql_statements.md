@@ -1567,7 +1567,9 @@ ORDER BY COUNT(*) DESC;
   `INSERT … SELECT` and `CREATE TABLE … AS SELECT` store its row; into a table with a `PRIMARY
   KEY` an aggregation whose key column is `NULL` in a row is refused with HTTP 400 naming the
   column, and nothing is written (a `CREATE TABLE … AS SELECT` creates and replaces nothing either,
-  see [CREATE TABLE AS SELECT](ddl_statements.md#create-table-as-select)).
+  see [CREATE TABLE AS SELECT](ddl_statements.md#create-table-as-select)), unless the table's
+  document id keeps a `NULL` key apart (`primary_key_null_aware = true` in its `SHOW CREATE
+  TABLE`): it stores the row.
 - Since **0.24.0**, a key over a date column, or over a function of any column, groups by the key's
   own value from a single index, an index pattern or a list of indices:
   - `DATE_TRUNC(created_at, MONTH)` is one Elasticsearch `date_histogram` level with that calendar

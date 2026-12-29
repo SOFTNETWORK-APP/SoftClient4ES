@@ -193,7 +193,10 @@ Determines:
   BY`'s `NULL` group is one of those rows (*since `0.26.0`*): into a target with a PRIMARY KEY, a
   `GROUP BY` or aggregate SELECT answering a row whose key column is `NULL` is refused with a 400
   naming the column, before any document is written (a document id cannot be `NULL`); filter that
-  row out (`WHERE <key> IS NOT NULL`). Within a row:
+  row out (`WHERE <key> IS NOT NULL`). A target whose document id keeps a `NULL` key apart
+  (`primary_key_null_aware = true` in its `SHOW CREATE TABLE`) stores that row instead, under an
+  id of its own, and every write into it (`VALUES`, `ON CONFLICT DO UPDATE`, `COPY INTO`)
+  addresses a row with a `NULL` key column by that id. Within a row:
   - a computed column, an aggregate and a `constant_keyword` column are written as JSON scalars,
     never as one-element arrays; a computed key column therefore gives the document id `r1`, not
     `{0=r1}` or `List(r1)`;

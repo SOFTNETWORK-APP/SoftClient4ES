@@ -442,7 +442,9 @@ The gateway:
 > answers one row for the rows whose key is `NULL` (*since `0.26.0`*), and a document id cannot be
 > `NULL`: a `GROUP BY` or aggregate query answering such a row for an inherited key column is
 > refused with a 400 naming the column, **before anything is created, and before `CREATE OR
-> REPLACE` deletes the existing index**. Filter that row out (`WHERE <key> IS NOT NULL`).
+> REPLACE` deletes the existing index**. Filter that row out (`WHERE <key> IS NOT NULL`). A source
+> whose document id keeps a `NULL` key apart (`primary_key_null_aware = true` in its `SHOW CREATE
+> TABLE`) passes that id on to a table that selects its whole key, which stores the row instead.
 >
 > A table created this way is an ordinary table, even when the query selects from a materialized
 > view: it is not itself a view, and nothing refreshes it.
