@@ -640,9 +640,14 @@ partition column's name (`CONCAT(pz, '') AS pz`) is answered too, the window par
 column (*since `0.26.0`*: beside a plain column and without `*`, every window of the statement read
 NULL, and so did the column it aggregates; a computed item taking the partition's name read NULL).
 A `keyword` with a normalizer is partitioned by its normalized value, and a `DATE` value that is not
-a whole day by its instant, as Elasticsearch buckets them. A row that misses its partition reads
-NULL under the windows of that partition only, the row's other windows and the columns it returns
-keeping their values.
+a whole day by its instant, as Elasticsearch buckets them. A `PARTITION BY DATE_TRUNC(d, <unit>)`
+joins each row to the period its date is in, at UTC, weeks starting on Monday, whether `d` is in the
+`SELECT` list or not, declared `DATE` or `TIMESTAMP`, a `date_nanos` or a date of any format, and
+beside a computed item that takes `d`'s name (`UPPER(id) AS d`) (*since `0.26.0`*: only a row whose
+date was exactly, to the millisecond, the first instant of its period was answered, the others read
+NULL, and no row when `d` was not in the `SELECT` list or was declared `DATE`). A row that misses
+its partition reads NULL under the windows of that partition only, the row's other windows and the
+columns it returns keeping their values.
 
 These partitions still read NULL:
 
@@ -650,11 +655,21 @@ These partitions still read NULL:
   `ignore_above`), or with several, reads NULL for the windows of that partition;
 - a field of an `UNNEST` element (`PARTITION BY k.name` over `JOIN UNNEST(t.kids) AS k`), on every
   row;
-- a `PARTITION BY DATE_TRUNC(...)`, on a row whose date is not exactly, to the millisecond, the
-  first instant of its period in UTC (under `DATE_TRUNC(d, MONTH)`, a `d` of `2024-01-15` reads
-  NULL), and on every row when the column is not in the `SELECT` list or is declared `DATE`;
-- a `PARTITION BY DATE_TRUNC(...)` whose column's name a computed item of the `SELECT` list takes
-  (`UPPER(id) AS d` beside `PARTITION BY DATE_TRUNC(d, MONTH)`).
+- a column partitioned both by a `DATE_TRUNC` of it and by itself or by another unit, the
+  truncation not in the `SELECT` list, in one window (`PARTITION BY d, DATE_TRUNC(d, MONTH)`) or in
+  two (`PARTITION BY d` beside `PARTITION BY DATE_TRUNC(d, MONTH)`): a row whose date is not
+  exactly the first instant of its period reads NULL, and one window can answer another's value
+  (beside `PARTITION BY d`, the month window answers the count of `d`'s partition). Select the
+  truncation under an alias (`DATE_TRUNC(d, MONTH) AS m`) and the one window is answered on every
+  row; two windows are the next item;
+- two windows partitioned by two keys of one column, the truncations selected under an alias
+  (`PARTITION BY DATE_TRUNC(d, MONTH)` beside `PARTITION BY DATE_TRUNC(d, YEAR)`, or beside
+  `PARTITION BY d`): the first of them in the `SELECT` list is answered, the other reads NULL on
+  every row. Compute each of them in its own statement;
+- read into a class (`searchAs`, `scrollAs`), a `PARTITION BY DATE_TRUNC(...)`, on a row whose date
+  is not exactly the first instant of its period in UTC, and on every row when the column is not
+  in the `SELECT` list, is declared `DATE` or has its name taken by a computed item of the `SELECT`
+  list.
 
 Beside `JOIN UNNEST`, a window partitioned by a column of the parent document is computed over the
 parent documents, not over the rows the `UNNEST` produces: `COUNT(*) OVER (PARTITION BY t.g)` over

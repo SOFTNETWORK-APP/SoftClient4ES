@@ -17,8 +17,9 @@
 package app.softnetwork.elastic.client
 
 import app.softnetwork.elastic.sql.`type`.{SQLType, SQLTypes}
-import app.softnetwork.elastic.sql.query.{MultiSearch, SingleSearch, TemporalLiterals}
+import app.softnetwork.elastic.sql.query.{Bucket, MultiSearch, SingleSearch, TemporalLiterals}
 import app.softnetwork.elastic.sql.query.MultiSearch.SetOperationType
+import app.softnetwork.elastic.sql.time.TimeUnit
 import com.fasterxml.jackson.databind.JsonNode
 
 import java.time.{Instant, LocalDate, LocalDateTime, LocalTime, ZoneOffset, ZonedDateTime}
@@ -91,9 +92,10 @@ private[client] object AggregateReading {
     * declared type) or no aggregation, but for the levels `covered` names.
     *
     * @param instants
-    *   the levels whose key is read as the bucket's INSTANT ([[InstantKey]]): the plain date
-    *   partition levels a window join covers (`WindowJoin`, TF-2a D3), when `single` is its window
-    *   aggregation request; none otherwise.
+    *   the levels whose key is read as the bucket's INSTANT ([[instantKey]]): the date partition
+    *   levels a window join covers (`WindowJoin`, TF-2a D3) -- a plain one as its instant, a
+    *   `date_histogram` one as the first instant of its period (TF-2e) --, when `single` is its
+    *   window aggregation request; none otherwise.
     * @param covered
     *   TF-2a (D3) -- the partition levels a window join covers, by bucket name: each one's reader
     *   wrapped in a [[CoveredKey]], which reads a key it (or no reader) cannot read with
@@ -139,7 +141,7 @@ private[client] object AggregateReading {
         val name = b.name
         if (name.nonEmpty && !keys.containsKey(name)) {
           val typed =
-            if (instants.contains(name)) InstantKey
+            if (instants.contains(name)) instantKey(b)
             // a level's key by its type, a GROUP BY level and a window level alike
             // (`MultiSearch.levelType`; a window level over a list is refused first, TF-2d D5)
             else keyReader(name, MultiSearch.levelType(single, b), dates, readers)
@@ -272,6 +274,85 @@ private[client] object AggregateReading {
         if (millis eq null) Unread else millis.toString
       } else if (key.isTextual) PartitionKeys.millisText(key)
       else Unread
+  }
+
+  /** TF-2e (H1) -- the instant reader of the date partition level `b` a window join covers: a
+    * `date_histogram` level's ([[TruncatedInstantKey]], its unit read from
+    * `Bucket.dateHistogramUnit`, the ONE derivation the bridges emit the level from, #292), else
+    * [[InstantKey]].
+    */
+  private def instantKey(b: Bucket): KeyReader =
+    b.dateHistogramUnit.fold[KeyReader](InstantKey)(new TruncatedInstantKey(_))
+
+  /** TF-2e (H1) -- a `date_histogram` partition level a window join covers (`WindowJoin`): the
+    * epoch milliseconds of the first instant of the `unit` period holding the value, at UTC
+    * ([[TruncatedInstantKey.floor]]), as their decimal text -- [[InstantKey]] 's spelling. The
+    * cache side reads the bucket's `key`, Elasticsearch's own period start, which the floor keeps;
+    * the base side the level's `epoch_millis` doc value, its text cut at the `.` as [[InstantKey]]
+    * reads it (a `date_nanos` fraction left out), floored to its period. So both sides read the
+    * level with ONE function, and a row joins the bucket its document is in (D3).
+    *
+    * Exact where Elasticsearch rounds as the floor does: at UTC, in the proleptic Gregorian
+    * calendar, a week from its Monday -- the bridges send no `time_zone` and no `offset` (measured
+    * on every unit, Elasticsearch 6.8 and 8). A `time_zone` emitted one day must be read here from
+    * the bridge's own source (#292), its DST gaps and overlaps measured first. A value it cannot
+    * read, or a period beyond the `long` range, is [[Unread]].
+    */
+  private[client] final class TruncatedInstantKey(unit: TimeUnit) extends KeyReader {
+    def read(bucket: JsonNode, doubleLevel: Boolean): Any = value(bucket.get("key"))
+
+    def value(key: JsonNode): Any =
+      if (key == null) Unread
+      else if (key.isNumber) {
+        val millis = wholeOf(key, Long.MinValue, Long.MaxValue, text = false)
+        if (millis eq null) Unread else floored(millis.longValue())
+      } else if (key.isTextual)
+        try floored(java.lang.Long.parseLong(PartitionKeys.millisText(key)))
+        catch { case _: NumberFormatException => Unread }
+      else Unread
+
+    private def floored(millis: Long): Any =
+      try java.lang.Long.toString(TruncatedInstantKey.floor(unit, millis))
+      catch { case _: ArithmeticException => Unread }
+  }
+
+  private[client] object TruncatedInstantKey {
+
+    private val HourMillis = 3600000L
+
+    /** The epoch milliseconds of the first instant of the `unit` period holding `millis`, at UTC:
+      * SECOND / MINUTE / HOUR / DAY by their fixed length; a WEEK from its Monday (1970-01-01, day
+      * 0, is a Thursday); a MONTH, QUARTER or YEAR from its first day in the proleptic Gregorian
+      * calendar. Pure arithmetic, `floorDiv` so a date before 1970 floors down.
+      *
+      * @throws ArithmeticException
+      *   when the period starts beyond the `long` range
+      */
+    def floor(unit: TimeUnit, millis: Long): Long =
+      unit match {
+        case TimeUnit.SECONDS => fixed(millis, 1000L)
+        case TimeUnit.MINUTES => fixed(millis, 60000L)
+        case TimeUnit.HOURS   => fixed(millis, HourMillis)
+        case TimeUnit.DAYS    => fixed(millis, DayMillis)
+        case TimeUnit.WEEKS =>
+          val day = Math.floorDiv(millis, DayMillis)
+          Math.multiplyExact(day - Math.floorMod(day + 3L, 7L), DayMillis)
+        case TimeUnit.MONTHS =>
+          calendar(millis, d => d.withDayOfMonth(1))
+        case TimeUnit.QUARTERS =>
+          calendar(millis, d => LocalDate.of(d.getYear, (d.getMonthValue - 1) / 3 * 3 + 1, 1))
+        case TimeUnit.YEARS =>
+          calendar(millis, d => d.withDayOfYear(1))
+      }
+
+    private def fixed(millis: Long, length: Long): Long =
+      Math.multiplyExact(Math.floorDiv(millis, length), length)
+
+    private def calendar(millis: Long, first: LocalDate => LocalDate): Long =
+      Math.multiplyExact(
+        first(LocalDate.ofEpochDay(Math.floorDiv(millis, DayMillis))).toEpochDay,
+        DayMillis
+      )
   }
 
   /** A `boolean` level: the key `1` / `0` (`key_as_string` `"true"` / `"false"`). */
