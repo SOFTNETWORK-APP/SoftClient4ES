@@ -63,10 +63,10 @@ class WindowEnrichmentFailureSpec extends AnyFlatSpec with Matchers with BeforeA
     override protected def logger: Logger = testLogger
 
     override private[client] def executeWindowAggregations(
-      request: SingleSearch,
+      join: WindowJoin,
       aggRequest: SingleSearch,
       elasticQuery: ElasticQuery
-    )(implicit context: ConversionContext): ElasticResult[WindowCache] =
+    ): ElasticResult[WindowJoin.Caches] =
       ElasticResult.failure(ElasticError(message = windowFailure))
 
     private def rows: Source[ListMap[String, Any], NotUsed] = Source.single(baseRow)

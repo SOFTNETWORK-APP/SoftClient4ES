@@ -81,8 +81,10 @@ case class WriteRowSourceRank(id: String, g: String, rn: Long)
   *   - A text written into a column the target indexes as a date (a date, a date multi-field) is
   *     written as a date, as 0.25.0 wrote it, on every route: the target's doc value is the query's
   *     instant. `INSERT ... VALUES` writes its literal as spelled.
-  *   - A window over a DATE PARTITION BY column the SELECT does not output stores the window's
-  *     value: the one exception to the query oracle, whose answer there is NULL.
+  *   - A window over a PARTITION BY column the SELECT does not output stores the window's value,
+  *     which the query answers too (TF-2a: both read the partition from its doc value); a window
+  *     over an `ARRAY` partition is refused by the query and by the write (TF-2d); each window cell
+  *     is also written through its `LIMIT 100` route.
   *   - A computed NULL written into a column with a DEFAULT takes the DEFAULT.
   *   - A computed key's documents are addressed by later writes of the same key.
   *   - A GROUP BY on a DATE writes the query's timestamp: a `yyyy-MM-dd` target refuses it.
@@ -111,6 +113,39 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
   protected val src = "wrs_src"
   protected val emptySrc = "wrs_empty"
   protected val big = "wrs_big"
+
+  /** TF-2a (AC4): a date read as stored, partitioned by instant (the `T.dz.s` cell). */
+  protected val tz = "wrs_tz"
+
+  /** TF-2a (AC4): an `ARRAY<KEYWORD>` partition (the `L1` / `L3` cells). */
+  protected val arr = "wrs_arr"
+
+  /** Elasticsearch 6.8 reads a format with Joda: `z` (a zone NAME) cannot be parsed there, `ZZZ` (a
+    * zone id: CET, UTC) can.
+    */
+  private lazy val tzMapping: String =
+    s"""{"properties": {"id": {"type": "keyword"}, "n": {"type": "integer"},
+       | "dz": {"type": "date", "format": "${if (major < 7) "yyyy-MM-dd HH:mm ZZZ"
+    else "yyyy-MM-dd HH:mm z"}"}}}""".stripMargin
+
+  /** 2024-01-31 10:30 UTC = 11:30 CET: one instant, one partition {t1, t2}. */
+  private val tzDocs: Seq[(String, String)] = Seq(
+    "t1" -> """{"id":"t1","n":1,"dz":"2024-01-31 11:30 CET"}""",
+    "t2" -> """{"id":"t2","n":2,"dz":"2024-01-31 10:30 UTC"}""",
+    "t3" -> """{"id":"t3","n":4,"dz":"2024-02-01 00:00 UTC"}"""
+  )
+
+  private val arrMapping =
+    """{"_meta": {"columns": {"tags": {"data_type": "ARRAY<KEYWORD>"}}},
+      | "properties": {"id": {"type": "keyword"}, "n": {"type": "integer"},
+      |  "tags": {"type": "keyword"}}}""".stripMargin
+
+  private val arrDocs: Seq[(String, String)] = Seq(
+    "a1" -> """{"id":"a1","n":1,"tags":["x","y"]}""",
+    "a2" -> """{"id":"a2","n":2,"tags":["x","y"]}""",
+    "a3" -> """{"id":"a3","n":4,"tags":["x"]}""",
+    "a5" -> """{"id":"a5","n":16}"""
+  )
 
   private val bigDocs = 10050
 
@@ -216,7 +251,20 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
     s"SELECT id, g, n, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM $src"
   private val w20 = s"SELECT id, d, COUNT(*) OVER (PARTITION BY d) AS cd FROM $src"
 
-  private def shapes: Seq[Shape] = Seq(
+  private def shapes: Seq[Shape] = baseShapes ++ limitTwins
+
+  /** TF-2a (AC4) -- each window cell paged and with `LIMIT 100`, which takes the one-shot window
+    * route (`RowRoute.WindowSearch`) under the document plan.
+    */
+  private val limitTwinIds: Set[String] =
+    Set("W16", "W17", "W19", "W20", "W20s", "W34", "W34u", "W34d", "W36", "W37", "W38")
+
+  private def limitTwins: Seq[Shape] =
+    baseShapes.filter(shape => limitTwinIds.contains(shape.id)).map { shape =>
+      shape.copy(id = shape.id + "L", select = shape.select + " LIMIT 100")
+    }
+
+  private def baseShapes: Seq[Shape] = Seq(
     // ---- C1: the route (aggregations, LIMIT, window + LIMIT) ----
     Shape("W1", s"SELECT k, SUM(n) AS s, COUNT(*) AS cnt, MAX(x) AS mx FROM $src GROUP BY k"),
     Shape("W2", s"SELECT k FROM $src GROUP BY k"),
@@ -335,6 +383,17 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
       s"SELECT LOWER(id) AS rid, COUNT(*) OVER (PARTITION BY obj.a) AS c FROM $src",
       Some(Declared("rid KEYWORD, c BIGINT", Seq("rid")))
     ),
+    // TF-2a (AC4): a selected DATE partition (T.d.s), a date read as stored partitioned by instant
+    // (T.dz.s), and a selected and an unselected ARRAY partition (L1, L3), which the query refuses
+    // (TF-2d D5) and so does the write
+    Shape(
+      "W20s",
+      s"SELECT id, n, d, SUM(n) OVER (PARTITION BY d) AS sd FROM $src",
+      textual = Seq("d")
+    ),
+    Shape("W38", s"SELECT id, n, dz, SUM(n) OVER (PARTITION BY dz) AS sz FROM $tz"),
+    Shape("W36", s"SELECT id, tags, COUNT(*) OVER (PARTITION BY tags) AS c FROM $arr"),
+    Shape("W37", s"SELECT UPPER(id) AS u, COUNT(*) OVER (PARTITION BY tags) AS c FROM $arr"),
     // ---- UNNEST ----
     Shape("W31'", s"SELECT t.id, c.name, c.q FROM $src t JOIN UNNEST(t.children) AS c"),
     Shape(
@@ -409,7 +468,7 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
 
   override def beforeAll(): Unit = {
     super.beforeAll()
-    (Seq(src, emptySrc, big, tgt) ++ targets).foreach(drop)
+    (Seq(src, emptySrc, big, tgt, tz, arr) ++ targets).foreach(drop)
     create(src, srcMapping)
     srcDocs.foreach { case (id, source) =>
       client.index(src, id, source) match {
@@ -428,6 +487,17 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
     client.refresh(tgt)
     create(emptySrc, srcMapping)
     client.refresh(emptySrc)
+    Seq(tz -> (tzMapping, tzDocs), arr -> (arrMapping, arrDocs)).foreach {
+      case (index, (mapping, docs)) =>
+        create(index, mapping)
+        docs.foreach { case (id, source) =>
+          client.index(index, id, source) match {
+            case ElasticSuccess(true) =>
+            case other                => fail(s"indexing $id into $index: $other")
+          }
+        }
+        client.refresh(index)
+    }
     create(big, """{"properties": {"id": {"type": "keyword"}, "v": {"type": "integer"}}}""")
     implicit val bulkOptions: BulkOptions = BulkOptions(defaultIndex = big)
     val docs = (1 to bigDocs).map(i => s"""{"id":"${bigId(i)}","v":$i}""").toList
@@ -440,7 +510,7 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
   }
 
   override def afterAll(): Unit = {
-    (Seq(src, emptySrc, big, tgt) ++ targets).foreach(drop)
+    (Seq(src, emptySrc, big, tgt, tz, arr) ++ targets).foreach(drop)
     super.afterAll()
   }
 
@@ -747,10 +817,9 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
   }
 
   it should "store the window's value over an unselected DATE partition, through INSERT and CTAS (W20u)" in {
-    // The named exception to the query oracle: the write pairs every plain DATE partition by its
-    // instant, so it stores the window's value, where the query of a plain-column base does not
-    // pair a partition it does not output and answers NULL (it follows in a later release). The
-    // value is the one the query answers when `d` is output (its selected twin).
+    // The write and the query read the partition from its doc value (TF-2a), so both answer the
+    // window's value -- the one the query answers when `d` is output (its selected twin): no
+    // exception to the query oracle any more (main's query answered NULL there).
     val w20u = s"SELECT id, n, SUM(n) OVER (PARTITION BY d) AS sd FROM $src"
     val twin = s"SELECT id, n, d, SUM(n) OVER (PARTITION BY d) AS sd FROM $src"
     val expected =
@@ -760,6 +829,14 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
       .find(_.get("id").contains("r1"))
       .flatMap(_.get("sd"))
       .exists(v => matches(BigDecimal(3), v)) shouldBe true
+    // the query answers it too
+    val (missingFromQuery, extraInQuery) =
+      unmatched(
+        expected,
+        answer(runOk(w20u))._1.map(r => normRow(r - ElasticConversion.DocumentIdField))
+      )
+    missingFromQuery shouldBe empty
+    extraInQuery shouldBe empty
     Seq(
       "wrs_w20u" -> Some("CREATE TABLE wrs_w20u (id KEYWORD, n INT, sd BIGINT, PRIMARY KEY (id))"),
       "wrs_w20u_c" -> None

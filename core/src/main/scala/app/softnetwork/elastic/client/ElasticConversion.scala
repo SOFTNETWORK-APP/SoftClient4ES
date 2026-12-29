@@ -969,6 +969,15 @@ trait ElasticConversion {
 
   /** A hit's `fields` through the plan: a computed column's entry by its reader (one value, not
     * Elasticsearch's array), any other entry as read.
+    *
+    * TF-2a (D4, D5) -- on the base side of a window join, each entry the join asked (a partition
+    * level's doc value, under its field path, or its script field, under its hidden name) is read
+    * through each level's reader under the level's hidden key ([[WindowJoin.partKey]],
+    * [[HitReading.windowKeys]]), and never by the generic arm, which would put it over a selected
+    * column's `_source` value -- but where the base reads that entry for a column itself (a
+    * `constant_keyword` asked as a doc value), which keeps its reader too. A computed column the
+    * join renamed (its name was a requested doc value's, [[WindowJoin.outKey]]) is read back under
+    * its own name.
     */
   private def readScripted(
     node: JsonNode,
@@ -976,17 +985,28 @@ trait ElasticConversion {
     reading: HitReading
   ): ListMap[String, Any] = {
     val entries = ListMap.newBuilder[String, Any]
-    val instants = reading.instants
+    val windowKeys = reading.windowKeys
+    val renamed = reading.renamed
     val it = node.properties().iterator()
     while (it.hasNext) {
       val e = it.next()
-      // SCHEMA-2b -- a partition column's `epoch_millis` doc value: its instant, under its own row
-      // key, beside the column's stored value (`PartitionKeys.instantColumns`)
-      val instantKey = if (instants.isEmpty) null else instants.get(e.getKey)
-      if (instantKey ne null) entries += instantKey -> PartitionKeys.instantOf(e.getValue)
-      else {
-        val reader = reading.scripted.get(e.getKey)
-        entries += fieldAliases.getOrElse(e.getKey, e.getKey) -> (
+      val windowKey = if (windowKeys.isEmpty) null else windowKeys.get(e.getKey)
+      if (windowKey ne null) {
+        val targets = windowKey.targets
+        var i = 0
+        while (i < targets.length) {
+          val target = targets(i)
+          entries += target.rowKey -> WindowJoin.keyOf(e.getValue, target.reader)
+          i += 1
+        }
+      }
+      if ((windowKey eq null) || windowKey.column) {
+        val name = {
+          val back = if (renamed.isEmpty) null else renamed.get(e.getKey)
+          if (back ne null) back else e.getKey
+        }
+        val reader = reading.scripted.get(name)
+        entries += fieldAliases.getOrElse(name, name) -> (
           if (reader ne null) reader(e.getValue) else jsonNodeToAny(e.getValue, fieldAliases)
         )
       }
@@ -1390,8 +1410,8 @@ trait ElasticConversion {
     * This is the only hit metadata ever extracted: `_index`, `_score` and `_sort` are never
     * surfaced. A parsed row carries `_id` only when [[includeDocumentId]] is enabled, the query
     * selects `_id` explicitly, or the parse serves a window-enrichment base query (the ranking
-    * ordinal lookup in `SearchApi.enrichDocumentWithWindowValues` matches rows by document id —
-    * `retainDocumentId` on the parse methods).
+    * ordinal lookup in `WindowJoin.enricher` matches rows by document id — `retainDocumentId` on
+    * the parse methods).
     */
   def extractHitId(hit: JsonNode): ListMap[String, Any] =
     Option(hit.get("_id")) match {
@@ -1684,6 +1704,73 @@ trait ElasticConversion {
     }
   }
 
+  /** TF-2a (D6) -- a window aggregation response read per ROOT aggregation, before the roots are
+    * cross-joined ([[combineAggregationRows]], which the window join must not read: a partition
+    * path's cache is the rows of the ONE root tree holding the path). The response's error and
+    * every value are read as [[jsonToRows]] reads them, in `context`.
+    *
+    * @return
+    *   each root aggregation's rows (a bucket tree, or a wrapper such as a `nested` level), by its
+    *   name; and the root-level row -- the root's metrics and top hits, with the first row of each
+    *   root wrapper --, which a window with no PARTITION BY reads.
+    */
+  private[client] def parseAggregationRoots(
+    json: JsonNode,
+    fieldAliases: ListMap[String, String],
+    aggregations: ListMap[String, ClientAggregation]
+  )(implicit
+    context: ConversionContext
+  ): (ListMap[String, Seq[ListMap[String, Any]]], ListMap[String, Any]) = {
+    if (json.has("error")) {
+      val errorMsg = Option(json.get("error").get("reason"))
+        .map(_.asText())
+        .getOrElse("Unknown Elasticsearch error")
+      throw new Exception(s"Elasticsearch error: $errorMsg")
+    }
+    val aggsNode = json.path("aggregations")
+    if (!aggsNode.isObject) (ListMap.empty, ListMap.empty)
+    else {
+      val rootDocCount: Option[Long] = docCountOf(json.path("hits"), "total")
+      val doubleKeys: Set[String] = context match {
+        case s: SchemaColumns => s.doubleKeys
+        case _                => Set.empty
+      }
+      val reading: AggregateReading = context match {
+        case s: SchemaColumns => s.aggregates
+        case _                => AggregateReading.Empty
+      }
+      val roots = ListMap.newBuilder[String, Seq[ListMap[String, Any]]]
+      var global: ListMap[String, Any] =
+        extractMetricsWith(aggsNode, aggregations, rootDocCount, reading) ++
+        extractAllTopHitsWith(aggsNode, fieldAliases, aggregations, reading)
+      val it = aggsNode.properties().iterator()
+      while (it.hasNext) {
+        val entry = it.next()
+        val value = entry.getValue
+        val buckets = value.get("buckets")
+        val bucketed = buckets != null && (buckets.isArray || buckets.isObject)
+        val wrapper =
+          !bucketed && value.has("doc_count") && !value.has("value") && hasSubAggregations(value)
+        if (bucketed || wrapper) {
+          val root = mapper.createObjectNode()
+          root.replace(entry.getKey, value)
+          val rows = parseAggregationsWith(
+            root,
+            ListMap.empty,
+            fieldAliases,
+            aggregations,
+            rootDocCount,
+            doubleKeys,
+            reading
+          ).map(_ - "bucket_root")
+          roots += normalizeAggregationKey(entry.getKey) -> rows
+          if (wrapper) rows.headOption.foreach(row => global = global ++ row)
+        }
+      }
+      (roots.result(), global - "bucket_root")
+    }
+  }
+
   /** The document count a scope aggregated over, when the response states it.
     *
     * Handles both shapes Elasticsearch uses for `hits.total`: a bare number (ES 6) and `{"value":
@@ -1714,40 +1801,41 @@ trait ElasticConversion {
     */
   def extractBucketKey(bucket: JsonNode, doubleLevel: Boolean): Any = {
     // Préférer key_as_string pour les dates
-    val keyAsString = Option(bucket.get("key_as_string"))
-      .map(_.asText())
-
-    keyAsString
-      .map { strValue =>
-        // Try to parse as an ISO 8601 date
-        tryParseAsDateTime(strValue).getOrElse(strValue)
-      }
-      .orElse {
-        Option(bucket.get("key")).map { keyNode =>
-          if (keyNode.isTextual) {
-            val text = keyNode.asText()
-            if (doubleLevel && ElasticConversion.NonFiniteKeys.contains(text))
-              java.lang.Double.valueOf(text)
-            else tryParseAsDateTime(text).getOrElse(text)
-          } else if (keyNode.isIntegralNumber) {
-            val longValue = keyNode.asLong()
-            // If it looks like a timestamp in milliseconds, convert to Instant
-            if (longValue > 1000000000000L && longValue < 9999999999999L) {
-              Instant.ofEpochMilli(longValue).atZone(ZoneId.of("UTC"))
-            } else {
-              longValue
-            }
-          } else if (keyNode.isFloatingPointNumber) {
-            keyNode.asDouble()
-          } else if (keyNode.isBoolean) {
-            keyNode.asBoolean()
-          } else {
-            keyNode.asText()
-          }
-        }
-      }
-      .getOrElse("")
+    val keyAsString = bucket.get("key_as_string")
+    if (keyAsString != null) {
+      val strValue = keyAsString.asText()
+      // Try to parse as an ISO 8601 date
+      tryParseAsDateTime(strValue).getOrElse(strValue)
+    } else keyValue(bucket.get("key"), doubleLevel)
   }
+
+  /** The `key` arm of [[extractBucketKey]]: a key value read without `key_as_string` -- a bucket's
+    * `key`, or (TF-2a, D3) the base side's doc value or script value of a partition level a window
+    * join covers, which both sides read with this ONE function where the level's reader reads
+    * nothing (`AggregateReading.CoveredKey`). `""` for no key, as [[extractBucketKey]] answers.
+    */
+  private[client] def keyValue(keyNode: JsonNode, doubleLevel: Boolean): Any =
+    if (keyNode == null) ""
+    else if (keyNode.isTextual) {
+      val text = keyNode.asText()
+      if (doubleLevel && ElasticConversion.NonFiniteKeys.contains(text))
+        java.lang.Double.valueOf(text)
+      else tryParseAsDateTime(text).getOrElse(text)
+    } else if (keyNode.isIntegralNumber) {
+      val longValue = keyNode.asLong()
+      // If it looks like a timestamp in milliseconds, convert to Instant
+      if (longValue > 1000000000000L && longValue < 9999999999999L) {
+        Instant.ofEpochMilli(longValue).atZone(ZoneId.of("UTC"))
+      } else {
+        longValue
+      }
+    } else if (keyNode.isFloatingPointNumber) {
+      keyNode.asDouble()
+    } else if (keyNode.isBoolean) {
+      keyNode.asBoolean()
+    } else {
+      keyNode.asText()
+    }
 
   /** Helper method to check if a node contains sub-aggregations */
   private def hasSubAggregations(node: JsonNode): Boolean = {
@@ -2198,7 +2286,7 @@ trait ElasticConversion {
           }
 
           // Ranking windows need every hit's `_id` for the per-row ordinal
-          // lookup in `SearchApi.enrichDocumentWithWindowValues`. Skip the
+          // lookup in `WindowJoin.enricher`. Skip the
           // "single-source-field → return the scalar" shortcut so the
           // per-hit map preserves both the ORDER BY columns AND the id.
           // Everywhere else the per-hit `_id` is only exposed when the

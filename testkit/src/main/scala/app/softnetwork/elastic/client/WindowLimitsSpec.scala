@@ -21,6 +21,7 @@ import akka.stream.scaladsl.Sink
 import app.softnetwork.elastic.client.result._
 import app.softnetwork.elastic.client.spi.ElasticClientFactory
 import app.softnetwork.elastic.scalatest.ElasticDockerTestKit
+import app.softnetwork.elastic.sql.query.SelectStatement
 import app.softnetwork.persistence.generateUUID
 import org.scalatest.flatspec.AnyFlatSpecLike
 import org.scalatest.matchers.should.Matchers
@@ -771,6 +772,7 @@ trait WindowLimitsSpec extends AnyFlatSpecLike with ElasticDockerTestKit with Ma
       s"SELECT id, tags, COUNT(*) OVER (PARTITION BY tags) AS c FROM $arr",
       s"SELECT id, tags, COUNT(*) OVER (PARTITION BY tags) AS c FROM $arr LIMIT 100",
       s"SELECT id, COUNT(*) OVER (PARTITION BY tags) AS c FROM $arr",
+      s"SELECT id, COUNT(*) OVER (PARTITION BY tags) AS c FROM $arr LIMIT 100",
       s"SELECT id, tags, SUM(n) OVER (PARTITION BY tags) AS s FROM $arr",
       s"SELECT id, n, tags, COUNT(*) OVER (PARTITION BY n, tags) AS c FROM $arr",
       s"SELECT id, tags, ARRAY_AGG(id) OVER (PARTITION BY tags) AS l FROM $arr",
@@ -869,6 +871,31 @@ trait WindowLimitsSpec extends AnyFlatSpecLike with ElasticDockerTestKit with Ma
             error.statusCode shouldBe Some(400)
             error.message shouldBe message
           case other => fail(s"described: $other")
+        }
+      }
+    }
+  }
+
+  it should "be the direct API's, search and searchAsync alike (L1, L2)" in {
+    Seq(
+      s"SELECT id, tags, COUNT(*) OVER (PARTITION BY tags) AS c FROM $arr",
+      s"SELECT id, COUNT(*) OVER (PARTITION BY tags) AS c FROM $arr"
+    ).flatMap(sql => Seq(sql, s"$sql LIMIT 100")).foreach { sql =>
+      Seq("search", "searchAsync").foreach { route =>
+        withClue(s"[$route] [$sql] ") {
+          val result =
+            if (route == "search") client.search(SelectStatement(sql))(NativeContext)
+            else
+              Await.result(
+                client.searchAsync(SelectStatement(sql))(system.dispatcher, NativeContext),
+                60.seconds
+              )
+          result match {
+            case ElasticFailure(error) =>
+              error.statusCode shouldBe Some(400)
+              error.message shouldBe r1Tags
+            case other => fail(s"not refused: $other")
+          }
         }
       }
     }

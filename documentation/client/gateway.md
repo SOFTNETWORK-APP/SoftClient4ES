@@ -398,18 +398,14 @@ Aggregation values follow the same table:
   `Long`, a `CREATE TABLE ... AS SELECT SUM(n) ...` maps the column `long`.
 - A `FIRST_VALUE` / `LAST_VALUE` / `ARRAY_AGG` value is read by its column's type (an
   `ARRAY_AGG(DISTINCT d)` keeps one value per instant).
-- A window-enriched statement (`... OVER (PARTITION BY p ...)`) reads its rows by type and
-  partitions on the same values: a `BOOLEAN`, `TIMESTAMP`, `BIGINT` or whole-day `DATE` partition
-  column is answered, and the rows of a statement without `*` hold only the SELECT's columns. A
-  partition column the SELECT does not project is read when the statement selects `*`, or no plain
-  column at all (`SELECT UPPER(id) AS u, SUM(n) OVER (PARTITION BY p)`: its partition columns'
-  `_source` is fetched, and nothing else); beside a plain column every window of the statement
-  reads NULL, and so does the column each one aggregates.
-  A `date` partition column (not `date_nanos`) read as its stored text (a format with a zone name)
-  is matched by its instant, as Elasticsearch buckets it, whether the SELECT projects it under its
-  own name or not at all, unless another window's partition column is not projected; a projected
-  one still shows its stored text. Projected under another name (`pz AS pz2`), or shadowed by a
-  computed column of the SELECT that takes its name, it is not matched that way.
+- A window-enriched statement (`... OVER (PARTITION BY p ...)`) reads its rows by type and joins
+  each row to its partition on what the partition's `terms` aggregation reads: the partition
+  column's doc value (a `date` by its instant, as Elasticsearch buckets it) or, for a function named
+  by a SELECT alias, its script. A partition column the SELECT does not project is answered whatever
+  else the SELECT holds, a computed column that takes the partition column's name too, and the rows
+  of a statement without `*` hold only the SELECT's columns. A row with no value of the partition
+  column, or several, reads NULL under that partition's windows only; a partition column declared
+  `ARRAY`, or a field of a list of objects, is refused.
 
 ---
 

@@ -63,16 +63,16 @@ private[client] object MultiValued {
   *   - `strict` / `keep`: the projection drops every undeclared key, but `keep` (D9);
   *   - `star`: a bare `SELECT *` -- unmapped top-level keys dropped, a flat dotted key folded into
   *     its mapped parent (A-3);
-  *   - `instants`: SCHEMA-2b -- on the base side of a window statement, each partition column
-  *     paired by instant (`PartitionKeys.instantColumns`): its hit `fields` entry (the
-  *     `epoch_millis` doc value the base query asks) by the row key it is read under
-  *     (`PartitionKeys.instantKey`), beside the column's stored `_source` value;
+  *   - `windowKeys`: TF-2a (D5) -- on the base side of a window statement, each hit `fields` entry
+  *     its join asks (a partition level's doc value, or its script field): the levels it feeds,
+  *     each read by the level's reader under its hidden row key (`WindowJoin.partKey`), and whether
+  *     the base reads the entry for a column too; `renamed`, each computed column the join's
+  *     request renamed (`WindowJoin.outKey`), read back under its own name;
   *   - `document`: the DOCUMENT plan of the rows a write stores (`DocumentContext`): every
   *     `_source` key read as stored -- no `ignoredReaders`, `listPaths` or `inner` reader, and a
-  *     `source` reader only for a carried partition column not paired by instant and for a column
-  *     mapped as a date, at any depth (`HitReading.storedDateReaders`) --, each computed column and
-  *     doc value by its type (`scripted`), never strict nor `*`-folded, a dotted column kept
-  *     nested;
+  *     `source` reader only for a carried (uncovered) partition column and for a column mapped as a
+  *     date, at any depth (`HitReading.storedDateReaders`) --, each computed column and doc value
+  *     by its type (`scripted`), never strict nor `*`-folded, a dotted column kept nested;
   *   - `storedText`: TF-1a (D-TF-16) -- the document plan of a statement whose mapping is known
   *     writes a `_source` key it has no reader for as its stored text, at every depth (a keyword, a
   *     text: no temporal inference); a date-mapped one has its reader, typed as 0.25.0 read it.
@@ -90,7 +90,8 @@ private[client] final class HitReading(
   val keep: Set[String],
   private[client] val star: Boolean,
   private[client] val flatReaders: String => JsonNode => Any,
-  private[client] val instants: java.util.HashMap[String, String],
+  private[client] val windowKeys: java.util.HashMap[String, HitReading.WindowKey],
+  private[client] val renamed: java.util.HashMap[String, String],
   private[client] val listPaths: java.util.HashMap[String, Array[HitReading.ListPath]] =
     new java.util.HashMap[String, Array[HitReading.ListPath]](),
   private[client] val document: Boolean = false,
@@ -628,29 +629,34 @@ private[client] object HitReading {
       keep,
       star = false,
       _ => null,
+      new java.util.HashMap[String, WindowKey](),
       new java.util.HashMap[String, String]()
     )
 
+  /** TF-2a (D5) -- a hit `fields` entry a window join asks: the levels it feeds (`targets`), and
+    * whether the base reads it for a column too (`column`: a `constant_keyword` asked as a doc
+    * value, `SingleSearch.indexedColumns`), which keeps its reader.
+    */
+  private[client] final class WindowKey(val targets: Array[WindowJoin.Target], val column: Boolean)
+
   /** @param carried
-    *   SCHEMA-2b (B7 a) -- the PARTITION BY levels of the window-enriched statement whose base
-    *   query `single` is: each plain column of them is read by its type -- a `DATE` / `TIME` one
-    *   only where it is exactly a day / a time of day ([[Readers.exact]], A-23) -- and kept by the
-    *   strict projection, so the base row carries the partition key the window values are joined
-    *   on.
-    * @param instants
-    *   the carried columns paired by instant (`PartitionKeys.instantColumns`, the statement's one
-    *   decision, taken as it is): each one's hit `fields` entry -- its `epoch_millis` doc value --
-    *   read under `PartitionKeys.instantKey` and kept by the strict projection; its `_source` value
-    *   stays as stored.
+    *   SCHEMA-2b (B7 a), TF-2a (D9) -- the PARTITION BY levels of the window-enriched statement
+    *   whose base query `single` is that its join does not cover (`WindowJoin.uncovered`, the ONE
+    *   list): each plain column of them is read by its type and kept by the strict projection, so
+    *   the base row carries the partition key the window values are joined on, as 0.25.0 read it.
+    * @param join
+    *   TF-2a (D5) -- the hit `fields` entries the window join asks (`WindowJoin.hitKeys`): each
+    *   read by its levels' readers under their hidden row keys ([[windowKeys]]), kept by the strict
+    *   projection; a computed column the join renames read back under its name ([[renamed]]).
     * @param document
     *   TF-1a (D6) -- the DOCUMENT plan of the rows a write stores (`DocumentContext`): each
     *   `_source` key written as stored -- text exact, dates typed (D-TF-16): a keyword or a text as
     *   its own text, never re-read as a temporal; a column mapped as a date, at any depth, as
     *   0.25.0 read it ([[storedDateReaders]]), so a target that took 0.25.0's write takes it; a
-    *   dotted column in its nested shape --, but each carried column NOT paired by instant, which
-    *   keeps its typed reader for the window join; no inner-hit reader; each computed column and
-    *   doc value read by its type, as for the query; never strict, never `*`-folded. With no schema
-    *   (D7), every `_source` key is read as 0.25.0 and the query read it.
+    *   dotted column in its nested shape --, but each carried column, which keeps its typed reader
+    *   for the window join; no inner-hit reader; each computed column and doc value read by its
+    *   type, as for the query; never strict, never `*`-folded. With no schema (D7), every `_source`
+    *   key is read as 0.25.0 and the query read it.
     */
   def of(
     single: SingleSearch,
@@ -658,7 +664,7 @@ private[client] object HitReading {
     multiValued: MultiValued = Default,
     elements: Set[String] = Set.empty,
     carried: Seq[Bucket] = Nil,
-    instants: Set[String] = Set.empty,
+    join: WindowJoin.HitKeys = WindowJoin.HitKeys.Empty,
     document: Boolean = false
   ): HitReading = {
     // each item's and each mapped column's type, computed ONCE per statement: the schema and the
@@ -814,8 +820,8 @@ private[client] object HitReading {
           }.toArray
         )
     }
-    // SCHEMA-2b (B7 a) -- each plain PARTITION BY column of the window statement: read by the type
-    // its key is read with (`MultiSearch.bucketType`), a DATE / TIME one exactly (A-23), and kept.
+    // SCHEMA-2b (B7 a) -- each plain PARTITION BY column of the window statement its join does not
+    // cover (TF-2a D9): read by the type its key is read with (`MultiSearch.partitionType`), kept.
     // TF-2d (D5, A-1) -- a column declared ARRAY is no such column: `validateResolved` refuses it
     val carriedKeys: Seq[String] =
       if (single.schema.isEmpty) Nil
@@ -824,15 +830,8 @@ private[client] object HitReading {
           val id = b.identifier
           val name = id.name
           if (id.nested || id.functions.nonEmpty || name.isEmpty || name.indexOf('.') >= 0) None
-          // TF-1a (D6) -- the document plan keeps the stored text of a column paired by instant:
-          // the join reads its doc value (`instants`), the target receives the text it stored
-          else if (document && instants.contains(name)) Some(name)
           else {
-            val t = MultiSearch.partitionType(b)
-            t.sqlType match {
-              case SQLTypes.Date | SQLTypes.Time => source.put(name, readers.exact(name, t))
-              case _ => if (!source.containsKey(name)) put(name, t, keepUnder(name))
-            }
+            if (!source.containsKey(name)) put(name, MultiSearch.partitionType(b), keepUnder(name))
             Some(name)
           }
         }
@@ -845,12 +844,30 @@ private[client] object HitReading {
           if (!source.containsKey(key) && !indexed.contains(key)) source.put(key, reader)
         }
       }
-    // SCHEMA-2b -- each carried column paired by instant: its `epoch_millis` doc value, under its
-    // own row key (never over the stored value). `instants` is the statement's ONE decision
-    // (`PartitionKeys.instantColumns`), the window aggregation's too: taken as it is
-    val instantKeys = new java.util.HashMap[String, String]()
-    if (single.schema.isDefined)
-      instants.foreach(name => instantKeys.put(name, PartitionKeys.instantKey(name)))
+    // TF-2a (D4, D5) -- each hit `fields` entry the window join asks, read by its levels' readers
+    // under their hidden row keys; a computed column named as a requested doc value travels
+    // renamed (`WindowJoin.baseRequest`) and is read back under its name, so the entry of that
+    // name is the doc value alone; an entry the base reads for a column itself (a
+    // `constant_keyword` asked as a doc value) keeps its reader too
+    val windowKeys = new java.util.HashMap[String, WindowKey]()
+    val renamed = new java.util.HashMap[String, String]()
+    val hiddenKeys = scala.collection.mutable.LinkedHashSet.empty[String]
+    if (!join.wire.isEmpty) {
+      val collided = fields.collect {
+        case f if !isStar(f) && isComputed(f) && join.docValues.contains(f.outputName) =>
+          f.outputName
+      }.toSet
+      collided.foreach(name => renamed.put(WindowJoin.outKey(name), name))
+      val it = join.wire.entrySet().iterator()
+      while (it.hasNext) {
+        val e = it.next()
+        val wire = e.getKey
+        val column =
+          join.docValues.contains(wire) && scripted.containsKey(wire) && !collided.contains(wire)
+        windowKeys.put(wire, new WindowKey(e.getValue, column))
+        e.getValue.foreach(target => hiddenKeys += target.rowKey)
+      }
+    }
     // UNNEST element fields, by inner hit; a column with an element conversion keeps its raw value
     val inner: Map[String, java.util.HashMap[String, JsonNode => Any]] =
       if (single.schema.isEmpty || document) Map.empty
@@ -881,7 +898,7 @@ private[client] object HitReading {
     // normalizer -- an UNNEST its WHERE filters per element included (`UnnestScope.rowExplosion`)
     val keep: Set[String] = Set(ElasticConversion.DocumentIdField) ++
       single.nestedHitsMappings.keySet ++ UnnestScope.rowExplosion(single).keySet ++ carriedKeys ++
-      instantKeys.values().toArray(new Array[String](0))
+      hiddenKeys
     // a flat dotted key folded under `*` (rare): its reader built once per path, on first use
     val flatCache = new java.util.concurrent.ConcurrentHashMap[String, JsonNode => Any]()
     val flatReaders: String => JsonNode => Any = path => {
@@ -906,7 +923,8 @@ private[client] object HitReading {
       keep,
       !document && star && schema.isDefined && fields.forall(isStar),
       flatReaders,
-      instantKeys,
+      windowKeys,
+      renamed,
       listPaths,
       document,
       document && single.schema.isDefined
@@ -1064,51 +1082,6 @@ private[client] object HitReading {
     def collectedReaders(path: String, t: SetOperationType): (JsonNode => Any, JsonNode => Any) =
       if (leafRule(path) == multiValued) (column(path, t, Set.empty)._1, null)
       else (columnUnder(path, t, Set.empty, multiValued)._1, column(path, t, Set.empty)._1)
-
-    /** SCHEMA-2b (A-23) -- a `DATE` / `TIME` column read EXACTLY, as the key of its aggregation
-      * level is (`AggregateReading`): a value its format reads to an instant that is exactly a UTC
-      * day (`DATE`) or a time of day of 1970-01-01 (`TIME`) is that day / time; any other value as
-      * read (D6, `Unreadable.KeepAsStored`), so it pairs with a key read as it always was. Any
-      * other type -- and a date read as stored, or with no format -- is [[column]] 's reader.
-      */
-    def exact(name: String, t: SetOperationType): JsonNode => Any =
-      (t.sqlType, t.format) match {
-        case (kind @ (SQLTypes.Date | SQLTypes.Time), Some(spec))
-            if DateRoute.of(kind, t.format, dates) == DateRoute.Typed =>
-          val instantOf = instants(spec)
-          scalar(
-            name,
-            node => {
-              val instant = instantOf(node)
-              val value = if (instant eq null) null else AggregateReading.exactly(kind, instant)
-              if (value != null) value else asRead(node)
-            },
-            leafRule(name)
-          )
-        case _ => column(name, t, Set.empty)._1
-      }
-
-    /** The instant a date field's value is under its mapping format `spec` -- the format
-      * [[byFormat]] reads it with --, `null` where the format does not read it.
-      */
-    private def instants(spec: String): JsonNode => Instant = {
-      val format = dates.format(spec).get
-      val fast = spec == app.softnetwork.elastic.sql.query.TemporalLiterals.DefaultDateFormat
-      node => {
-        val z = if (fast && node.isTextual) DefaultDates.read(node.asText()) else null
-        if (z ne null) z.toInstant
-        else {
-          val outcome =
-            if (node.isTextual) format.read(node.asText())
-            else if (node.isNumber) format.readValue(node.numberValue())
-            else MappedDateFormat.Rejected
-          outcome match {
-            case MappedDateFormat.Read(instant) => instant
-            case _                              => null
-          }
-        }
-      }
-    }
 
     /** A computed column's `fields` entry: Elasticsearch's array unwrapped (#418 part 1). A
       * computed value is no field: the statement's rule, whatever leaf its name spells (R-150).
