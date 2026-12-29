@@ -48,8 +48,7 @@ import scala.language.implicitConversions
   *
   * Six rows: present values, explicit `null`s (r3) and missing fields (r4, and some in r2 / r5 /
   * r6), an empty object and a `null` member for the object path. Fixtures `nsp_*`. A GROUP BY
-  * compares without DuckDB's `k = NULL` group: a level builds no NULL group (a known limitation of
-  * its own).
+  * compares with DuckDB's `k = NULL` group (TF-2c: a level answers its NULL group).
   */
 trait NullSemanticsPainlessSpec extends GatewayIntegrationTestKit {
   self: ElasticTestKit =>
@@ -302,9 +301,9 @@ trait NullSemanticsPainlessSpec extends GatewayIntegrationTestKit {
     Map("n" -> "2", "v" -> "4")
     val sum = "SUM(CASE WHEN n IS NULL THEN 1 ELSE 0 END)"
     rows(s"SELECT $sum AS nn FROM $src").map(r => norm(r.getOrElse("nn", null))) shouldBe Seq("2")
-    // DuckDB's `k = NULL` group (r6) is not built by a GROUP BY level: compared without it
-    (grouped(s"SELECT k, $sum AS nn FROM $src GROUP BY k", "k", "nn") - "null") shouldBe
-    Map("a" -> "0", "b" -> "2", "c" -> "0")
+    // DuckDB's `k = NULL` group (r6, whose `n` has a value): TF-2c, answered
+    grouped(s"SELECT k, $sum AS nn FROM $src GROUP BY k", "k", "nn") shouldBe
+    Map("a" -> "0", "b" -> "2", "c" -> "0", "null" -> "0")
     grouped(
       s"SELECT k, COUNT(*) AS c FROM $src GROUP BY k HAVING $sum > 0",
       "k",

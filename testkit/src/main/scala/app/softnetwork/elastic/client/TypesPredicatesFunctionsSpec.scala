@@ -380,21 +380,21 @@ trait TypesPredicatesFunctionsSpec extends AnyFlatSpecLike with ElasticDockerTes
       "p7" -> Some(BigDecimal("2.6"))
     )
     idsOf(s"SELECT id FROM $index WHERE ROUND(x, 1) = 2.5") shouldBe Set("p1")
-    // the GROUP BY key; DuckDB has a NULL group too, which a terms level does not return
+    // the GROUP BY key, and DuckDB's NULL group (p4; TF-2c: answered)
     columnOf(
       s"SELECT ROUND(x, 1) AS rx, COUNT(*) AS c FROM $index GROUP BY ROUND(x, 1)",
       "rx"
-    ).flatMap(decimal).toSet shouldBe Set("-2.5", "-1.3", "1.3", "2.4", "2.5", "2.6")
-      .map(BigDecimal(_))
-    // the HAVING key filter on that key
+    ).map(decimal).toSet shouldBe Set("-2.5", "-1.3", "1.3", "2.4", "2.5", "2.6")
+      .map(v => Option(BigDecimal(v))) + None
+    // the HAVING key filter on that key, which removes the NULL group
     columnOf(
       s"SELECT ROUND(x, 1) AS rx, COUNT(*) AS c FROM $index GROUP BY ROUND(x, 1) HAVING ROUND(x, 1) = 2.5",
       "rx"
-    ).flatMap(decimal) shouldBe Seq(BigDecimal("2.5"))
+    ).map(decimal) shouldBe Seq(Some(BigDecimal("2.5")))
     columnOf(
       s"SELECT ROUND(x, 1) AS rx, COUNT(*) AS c FROM $index GROUP BY ROUND(x, 1) HAVING ROUND(x, 1) IN (2.5, -2.5)",
       "rx"
-    ).flatMap(decimal).toSet shouldBe Set(BigDecimal("2.5"), BigDecimal("-2.5"))
+    ).map(decimal).toSet shouldBe Set(Some(BigDecimal("2.5")), Some(BigDecimal("-2.5")))
     // control: to no decimal place, a whole number, as before
     valuesById(s"SELECT id, ROUND(x) AS v FROM $index").map { case (id, v) =>
       id -> decimal(v)
@@ -650,8 +650,8 @@ trait TypesPredicatesFunctionsSpec extends AnyFlatSpecLike with ElasticDockerTes
 
   /** `ABS` answers its argument's type (DuckDB: `abs(INTEGER)` is an INTEGER, `abs(DOUBLE)` a
     * DOUBLE). It rendered NUMERIC whatever the argument, so a GROUP BY `ABS(n)` level was a
-    * `double` terms level and its keys came back as `3.0`. DuckDB's groups also hold a NULL one,
-    * which a terms level does not return.
+    * `double` terms level and its keys came back as `3.0`. DuckDB's groups also hold a NULL one
+    * (p4, p6), which the level answers since TF-2c.
     */
   "ABS of an INTEGER column" should "report and answer an INTEGER, a GROUP BY key included" in {
     reportedTypes(s"SELECT ABS(n) AS v, ABS(x) AS w FROM $index") shouldBe Map(
@@ -661,7 +661,7 @@ trait TypesPredicatesFunctionsSpec extends AnyFlatSpecLike with ElasticDockerTes
     columnOf(
       s"SELECT ABS(n) AS v, COUNT(*) AS c FROM $index GROUP BY ABS(n)",
       "v"
-    ).toSet shouldBe Set("0", "1", "3", "7", "10")
+    ).toSet shouldBe Set("0", "1", "3", "7", "10", "null")
     valuesById(s"SELECT id, ABS(n) AS v FROM $index") shouldBe Map(
       "p1" -> "0",
       "p2" -> "3",

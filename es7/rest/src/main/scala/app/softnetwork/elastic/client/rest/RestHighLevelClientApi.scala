@@ -2986,9 +2986,13 @@ trait RestHighLevelClientTransformApi extends TransformApi with RestHighLevelCli
       val groupConfig = GroupConfig.builder()
       pivot.groupBy.foreach { case (name, gb) =>
         gb match {
-          case TermsGroupBy(field) =>
+          case TermsGroupBy(field, missingBucket) =>
             groupConfig
-              .groupBy(name, TermsGroupSource.builder().setField(field).build())
+              .groupBy(
+                name,
+                // TF-2c (D10): the NULL group, where the view keeps it
+                TermsGroupSource.builder().setField(field).setMissingBucket(missingBucket).build()
+              )
         }
       }
       pivotConfig.setGroups(groupConfig.build())

@@ -26,6 +26,7 @@ import app.softnetwork.elastic.sql.`type`.{
 }
 import app.softnetwork.elastic.sql.operator.{
   AND,
+  ComparisonOperator,
   DIFF,
   EQ,
   IN,
@@ -2031,12 +2032,80 @@ package object query {
       having.flatMap(_.criteria).toSeq.flatMap(walk(_, negated = false))
     }
 
+    /** TF-2c (D6) -- whether each GROUP BY level answers its NULL group, by `Bucket.name`: ONE
+      * decision per level, read by both bridges' emission, the HAVING rules ([[keepsEveryGroup]],
+      * [[keyFilterExactly]]) and the row order (`GroupedRowOrder`) (#292).
+      *
+      *   - a window aggregation request (no GROUP BY): every level [[NullGroup.Keep]] -- a NULL
+      *     partition is a partition;
+      *   - [[NullGroup.Drop]] where a top-level WHERE conjunct on the bare key rejects a NULL key
+      *     (a comparison, IN, LIKE, BETWEEN, `IS NOT NULL`): no document of the group is left, so a
+      *     missed one costs an empty bucket, never a row;
+      *   - [[NullGroup.Drop]] where a HAVING leaf filters the level's key: a comparison, IN, LIKE
+      *     or `<>` is UNKNOWN on a NULL key, `IS NOT NULL` FALSE. The NULL group's `filters`
+      *     aggregation carries no key filter, so a key leaf never keeps it: `<key> IS NULL` stays
+      *     refused, with the text it had;
+      *   - [[NullGroup.Keep]] otherwise: an aggregate-only HAVING filters the NULL group by the
+      *     `having_filter` it carries, and a key filter on another level leaves this one as it is.
+      *
+      * Levels of one name (a self-join's `o.category` / `p.category`) share one decision: Drop when
+      * either is. One walk, once per instance.
+      */
+    lazy val nullGroups: Map[String, NullGroup] = {
+      val levels = buckets
+      if (levels.isEmpty) Map.empty
+      else if (groupBy.isEmpty) levels.map(_.name -> (NullGroup.Keep: NullGroup)).toMap
+      else {
+        def conjuncts(c: Criteria): Seq[Criteria] = c match {
+          case Predicate(l, AND, r, None, _) => conjuncts(l) ++ conjuncts(r)
+          case other                         => Seq(other)
+        }
+        val whereConjuncts = where.flatMap(_.criteria).toSeq.flatMap(conjuncts)
+        val correlation = from.mainTableCorrelation
+        // the bare key, as WHERE reads it: the level's column, by name and correlation
+        def rejectsNullOf(c: Criteria, level: Bucket): Boolean = c match {
+          case e: Expression if !e.nested =>
+            val id = e.identifier
+            val rejects = e.operator match {
+              case IS_NULL               => e.maybeNot.isDefined
+              case IS_NOT_NULL           => e.maybeNot.isEmpty
+              case _: ComparisonOperator => true
+              case _                     => false
+            }
+            rejects && id.functions.isEmpty && level.identifier.functions.isEmpty &&
+            id.name.nonEmpty && id.name == level.identifier.name &&
+            id.tableAlias.getOrElse(correlation) ==
+              level.identifier.tableAlias.getOrElse(correlation)
+          case _ => false
+        }
+        // the levels whose key a HAVING leaf filters (never an aggregate's)
+        val havingKeys: Seq[Bucket] =
+          having.flatMap(_.criteria).toSeq.flatMap(leavesUnder).flatMap { e =>
+            if (
+              e.referencedIdentifiers
+                .exists(_.bucketMetrics.nonEmpty) || e.identifier.hasAggregation
+            )
+              Nil
+            else (e.identifier +: namedLeavesOf(e)).flatMap(keyBucketOf)
+          }
+        levels.foldLeft(Map.empty[String, NullGroup]) { (acc, level) =>
+          val dropped = acc.get(level.name).contains(NullGroup.Drop) ||
+            havingKeys.exists(_.sameKeyAs(level)) ||
+            (!level.nested && whereConjuncts.exists(rejectsNullOf(_, level)))
+          acc.updated(level.name, if (dropped) NullGroup.Drop else NullGroup.Keep)
+        }
+      }
+    }
+
+    /** [[nullGroups]] of `level`: [[NullGroup.Drop]] for a level the statement does not list. */
+    def nullGroupOf(level: Bucket): NullGroup = nullGroups.getOrElse(level.name, NullGroup.Drop)
+
     /** Is this HAVING leaf TRUE on every group its level builds? `<key> IS NOT NULL`, `ISNOTNULL(
-      * <key>)` and a negated `ISNULL(<key>)` / `<key> IS NULL` are: a level builds no bucket for a
-      * NULL key ([[Bucket.hasNullBucket]]), so the only group SQL would remove is one Elasticsearch
-      * never builds. Such a leaf needs no filter and sends no list; [[keyFilterExactly]] evaluates
-      * it as TRUE. `<key> IS NULL` keeps only the NULL group, which no level builds, so it stays
-      * refused.
+      * <key>)` and a negated `ISNULL(<key>)` / `<key> IS NULL` are, on a level whose NULL group the
+      * statement drops ([[nullGroupOf]]: TF-2c, the leaf itself drops it), so the only group SQL
+      * would remove is one Elasticsearch is not asked for. Such a leaf needs no filter and sends no
+      * list; [[keyFilterExactly]] evaluates it as TRUE. `<key> IS NULL` keeps only the NULL group,
+      * which the leaf's level drops, so it stays refused.
       *
       * On any level when no condition sends the level a value or a pattern; beside one, only on a
       * level of a proven kind ([[keyNullTestDecided]]), so that the combination is decided on lists
@@ -2045,12 +2114,12 @@ package object query {
       */
     private[query] def keepsEveryGroup(e: Expression, kindsKnown: Boolean = false): Boolean =
       keyNullTestOf(e).exists { case (level, notNull) =>
-        keyNullTestDecided(level, kindsKnown) && !level.hasNullBucket &&
+        keyNullTestDecided(level, kindsKnown) && nullGroupOf(level) == NullGroup.Drop &&
           notNull != negatedHavingLeaves.exists(_ eq e)
       }
 
     /** Is a test of `level`'s key for NULL decided as TRUE / FALSE on every bucket? Alone it is, on
-      * any level, since it sends no list: a level builds no bucket for a NULL key. Beside a VALUE
+      * any level, since it sends no list: its level is not asked for its NULL group. Beside a VALUE
       * or a pattern of the same key, the two are decided together on the lists, which only a level
       * of a proven kind is ([[exactKeyKind]]).
       */
@@ -2485,7 +2554,7 @@ package object query {
               // TRUE on every bucket, as an IS NOT NULL; an IS NULL under a NOT is FALSE, and its
               // NOT makes it TRUE. One that keeps the NULL group is not decided.
               case Some((level, notNull)) if level.sameKeyAs(bucket) =>
-                if (decidedNullTest && !level.hasNullBucket && notNull != negated)
+                if (decidedNullTest && nullGroupOf(level) == NullGroup.Drop && notNull != negated)
                   Some(_ => notNull)
                 else None
               case _ => comparisonTruth(e)
@@ -2790,8 +2859,8 @@ package object query {
           case Some(criteria) =>
             foldFractionalIntegerKeys(criteria) match {
               case Right(same) if same eq criteria => this
-              case Right(folded) => this.copy(having = having.map(_.copy(criteria = Some(folded))))
-              case Left(true)    => this.copy(having = None)
+              case Right(folded)                   => withNullGroupsKept(Some(folded))
+              case Left(true)                      => withNullGroupsKept(None)
               case Left(false) =>
                 val none: Criteria = MatchNoneCriteria()
                 this.copy(
@@ -2803,6 +2872,35 @@ package object query {
             }
           case None => this
         }
+
+    /** TF-2c (D6) -- this statement with its HAVING replaced by the `folded` one, each level whose
+      * NULL group a folded-away key leaf dropped still dropping it. `k <> 1.5` folds to TRUE for a
+      * group of a value, but on the NULL group it is UNKNOWN, so SQL drops that group (DuckDB
+      * 1.5.5); with the leaf gone [[nullGroups]] read the level as kept and answered it (MEASURED
+      * on Elasticsearch 8.18.3: `GROUP BY k HAVING k <> 1.5` answered a NULL row). Each such level
+      * keeps `<key> IS NOT NULL`, which [[keepsEveryGroup]] answers TRUE without a filter, so the
+      * request is the one sent without the NULL group.
+      */
+    private[this] def withNullGroupsKept(folded: Option[Criteria]): SingleSearch = {
+      val candidate =
+        if (folded.isEmpty) this.copy(having = None)
+        else this.copy(having = having.map(_.copy(criteria = folded)))
+      val kept: Seq[Criteria] = buckets
+        .filter(level =>
+          nullGroupOf(level) == NullGroup.Drop && candidate.nullGroupOf(level) == NullGroup.Keep
+        )
+        .flatMap(level =>
+          havingLeaves
+            .find(e => keyBucketOf(e.identifier).exists(_.sameKeyAs(level)))
+            .map(e => IsNotNullExpr(e.identifier): Criteria)
+        )
+        .distinct
+      if (kept.isEmpty) candidate
+      else {
+        val criteria = (folded.toSeq ++ kept).reduceLeft((l, r) => Predicate(l, AND, r): Criteria)
+        candidate.copy(having = Some(Having(Some(criteria))))
+      }
+    }
 
     /** [[withFractionalIntegerKeysFolded]]'s fold of one criteria tree: a constant, or the tree. */
     private[query] def foldFractionalIntegerKeys(c: Criteria): Either[Boolean, Criteria] =

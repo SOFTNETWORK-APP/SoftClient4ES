@@ -1551,6 +1551,23 @@ ORDER BY COUNT(*) DESC;
 ```
 
 - `GROUP BY` supports nested fields (`profile.city`).
+- **A `NULL` key is a group** (*since `0.26.0`*: such rows formed no group, so the groups'
+  `COUNT(*)` did not add up to the rows): at each level, the rows whose key is `NULL` — a missing
+  field, a `null`, a function that answers `NULL`, a `keyword` over its `ignore_above` — form one
+  group, as in SQL, while `''`, `0` and `false` stay groups of their own. A `WHERE` condition that
+  a `NULL` key fails (`WHERE city = 'Paris'`, `WHERE city IS NOT NULL`) and any `HAVING` condition
+  on the key remove it. Under an `ORDER BY` of the key it comes last, ascending and descending;
+  under an `ORDER BY` of an aggregate it is placed by its value — last, ascending and descending,
+  where that value is `NULL` — so a `LIMIT` may answer it in place of the n-th group, and a
+  `LIMIT … OFFSET` page reaches it after the other groups; under any other
+  order, or none, it comes after the other groups of its level, and a `LIMIT` answers at most its
+  number of rows. A key of a window `PARTITION BY` reads the same way. Near `search.max_buckets`
+  it is omitted, with a warning (see
+  [Known limitations](known_limitations.md#group-by-the-null-group-and-keys-over-unnest)).
+  `INSERT … SELECT` and `CREATE TABLE … AS SELECT` store its row; into a table with a `PRIMARY
+  KEY` an aggregation whose key column is `NULL` in a row is refused with HTTP 400 naming the
+  column, and nothing is written (a `CREATE TABLE … AS SELECT` creates and replaces nothing either,
+  see [CREATE TABLE AS SELECT](ddl_statements.md#create-table-as-select)).
 - Since **0.24.0**, a key over a date column, or over a function of any column, groups by the key's
   own value from a single index, an index pattern or a list of indices:
   - `DATE_TRUNC(created_at, MONTH)` is one Elasticsearch `date_histogram` level with that calendar
@@ -1575,8 +1592,8 @@ ORDER BY COUNT(*) DESC;
   it keeps text keys, so no two values are merged; a `scaled_float` column is a `DOUBLE` (*since
   `0.25.0`*: it kept text keys), so `COALESCE(num, 2)` over one groups its numbers, and an `ip`
   column is a `KEYWORD`, so `COALESCE(ip, 2)` is refused by type, as over any keyword. A key over a field the
-  index does not map reads that field as `NULL`, and its rows form no group (a `GROUP BY` level forms
-  no `NULL` group). A bare column's key reads back as its column's type: a `BOOLEAN` key as `true`
+  index does not map reads that field as `NULL`, and its rows form the `NULL` group (*since
+  `0.26.0`*: they formed no group). A bare column's key reads back as its column's type: a `BOOLEAN` key as `true`
   or `false`, a `BIGINT` key as a `Long`, an `INT` key as an `Integer`, a `TIMESTAMP` key as its
   instant at UTC, and a `DATE` key as its day, `2024-01-31` (*since `0.25.0`*: a `BOOLEAN` key read
   back as text, an `INT` key as a `Long`, a `BIGINT` key holding a value the size of epoch
@@ -1773,13 +1790,15 @@ SELECT city, COUNT(*) AS cnt FROM dql_users GROUP BY city HAVING city NOT IN ('P
   compared as numbers there: `HAVING n = 5 AND (n <> 7 OR NOT n = 5.0)` is refused, because the lists
   would keep and remove the same group. An `RLIKE` beside another condition on the key is refused
   (see [Known limitations](known_limitations.md#group-by-the-null-group-and-keys-over-unnest)).
-- **`HAVING city IS NOT NULL` keeps every group**, on any key (*since `0.24.0`*; it was refused),
-  and so do `ISNOTNULL(city)` and `NOT ISNULL(city)` written after an operator: a `GROUP BY` level
-  forms no `NULL` group, so no group is removed. Beside an aggregate condition it drops out
-  (`HAVING city IS NOT NULL AND COUNT(*) > 1` is the group filter alone). Beside a value of the same
+- **`HAVING city IS NOT NULL` removes the `NULL` group only**, on any key (*since `0.24.0`*; it was
+  refused), and so do `ISNOTNULL(city)` and `NOT ISNULL(city)` written after an operator (until
+  `0.26.0` a `GROUP BY` level formed no `NULL` group, so it removed none). Beside an aggregate
+  condition it removes the `NULL` group and keeps the aggregate condition
+  (`HAVING city IS NOT NULL AND COUNT(*) > 1`). Beside a value of the same
   key it is decided like any combination below: `city IS NOT NULL AND city = 'Paris'` keeps
-  `Paris`, while `city IS NOT NULL OR city = 'Paris'` is refused — it keeps every group, so remove
-  the `OR`. `HAVING city IS NULL` is refused.
+  `Paris`, while `city IS NOT NULL OR city = 'Paris'` is refused — it keeps every group but the
+  `NULL` one, so remove the `OR`. `HAVING city IS NULL` is refused: filter in `WHERE`
+  (`WHERE city IS NULL GROUP BY city`).
 - ⚠️ **A FUNCTION of the key is refused when the `GROUP BY` key is the column itself**
   (`GROUP BY city HAVING UPPER(city) = 'PARIS'`, `GROUP BY status HAVING LENGTH(status) = 1`). The
   terms filter can only express a direct comparison, and the alternatives are unsound: filtering documents instead would keep or drop a multi-valued document

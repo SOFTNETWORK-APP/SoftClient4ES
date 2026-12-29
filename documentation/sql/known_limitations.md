@@ -159,12 +159,12 @@ already distinct and `DISTINCT` buys nothing.
 `NULL` follows ANSI: `IN` ignores NULLs in the inner values, `NOT IN` over a set containing a NULL matches no
 rows, and an `EXISTS` over an empty body is false while `NOT EXISTS` over one is true.
 
-> ⚠️ **`NOT IN` has one carve-out, and it fails the other way.** The engine detects the `NULL` by
-> re-running the inner query with an `IS NULL` filter. When that inner query carries a `GROUP BY`,
-> the probe is a grouped query too, and Elasticsearch's `terms` aggregation **drops the
-> missing-value group** — so a `NULL` in a `GROUP BY` body is invisible and `NOT IN` returns rows
-> the rule above says it should not. Filter the `NULL` out explicitly in that body
-> (`… WHERE <col> IS NOT NULL GROUP BY …`) rather than relying on the detection.
+A `NULL` among the inner values is read as the inner query's `NULL` group, `GROUP BY` bodies included
+(*since `0.26.0`*: a `GROUP BY` body formed no `NULL` group, so its `NULL` was invisible and `NOT IN`
+returned rows). Where that group is omitted — a body near `search.max_buckets`, see
+[the `NULL` group](#group-by-the-null-group-and-keys-over-unnest) — a plain `SELECT <column>` body is
+checked with one more query, an `IS NULL` filter, while a `GROUP BY` body's `NULL` stays invisible:
+filter it out explicitly in that body (`… WHERE <col> IS NOT NULL GROUP BY …`).
 
 `DELETE` and `UPDATE` take the same `WHERE` subqueries as `SELECT`, with the same venue rules:
 
@@ -651,8 +651,11 @@ columns it returns keeping their values.
 
 These partitions still read NULL:
 
-- a row with no value of the partition column (a missing field, a `keyword` over its
-  `ignore_above`), or with several, reads NULL for the windows of that partition;
+- a row with several values of the partition column reads NULL for the windows of that partition;
+  a row with none (a missing field, a `null`, a `keyword` over its `ignore_above`) reads the
+  windows of the partition of the rows with none, the `NULL` partition, as SQL does (*since
+  `0.26.0`*: it read NULL) — except under a `PARTITION BY DATE_TRUNC(...)` and over a column the
+  engine reads untyped, where it still reads NULL;
 - a field of an `UNNEST` element (`PARTITION BY k.name` over `JOIN UNNEST(t.kids) AS k`), on every
   row;
 - a column partitioned both by a `DATE_TRUNC` of it and by itself or by another unit, the
@@ -714,10 +717,19 @@ and an index whose setting is lower fails at the first fetch with Elasticsearch'
 
 ## GROUP BY: the NULL group, and keys over UNNEST
 
-- **A `GROUP BY` forms no `NULL` group.** A row whose key is NULL — a missing field, a function that
-  answers NULL, a field the index does not map — belongs to no group, where SQL forms one group for
-  all of them; the groups' `COUNT(*)` then do not add up to the rows. A materialized view stores no
-  `NULL` group either. Count those rows apart, with `WHERE <key> IS NULL`.
+- **The `NULL` group is omitted where it would exceed `search.max_buckets`.** *Since `0.26.0`* a
+  `GROUP BY` answers the `NULL` group, as SQL does (see
+  [GROUP BY and HAVING](dql_statements.md#group-by-and-having)), and Elasticsearch counts the
+  buckets that hold it against `search.max_buckets`, empty or not: one for one level, a few more
+  for several levels or for a key of an `UNNEST` element. A `GROUP BY`
+  that close to the limit — 65,536 groups of one level at the default — fails with *too many
+  buckets* with them, so it is answered without its `NULL` group, as before `0.26.0`, and a warning
+  naming `search.max_buckets` is logged. Raise `search.max_buckets` to keep it. A `NOT IN` over
+  such a `GROUP BY` body does not see its `NULL` either.
+- **A key whose script is not one expression forms no `NULL` group**, as before `0.26.0`: a
+  `GROUP BY` key the engine computes with a script it writes as several statements cannot be
+  tested for `NULL` in a query condition. A materialized view stores no `NULL` group either. Count
+  those rows apart, with `WHERE <key> IS NULL`.
 - **`RLIKE` beside another condition on the same key in `HAVING` is refused** — `HAVING k = 'a' OR k
   RLIKE 'b.*'`: the engine matches a regular expression against the whole key, as Elasticsearch
   does, where DuckDB matches part of it, and which reading such a combination should follow is not

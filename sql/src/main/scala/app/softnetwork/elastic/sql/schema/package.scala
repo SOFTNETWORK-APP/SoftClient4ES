@@ -348,7 +348,19 @@ package object schema {
           val source = props.get("source").asText()
           val ignoreFailure = Option(props.get("ignore_failure")).exists(_.asBoolean())
 
+          // TF-2c (D10) -- a NULL-aware `_id` (a view's key) reads back as the processor that
+          // wrote it, recognised by its source whatever its description (6.8 keeps none)
+          lazy val nullAwareKey = CompositeKey.nullAwareColumns(source)
           desc match {
+            case _ if nullAwareKey.isDefined =>
+              PrimaryKeyProcessor(
+                pipelineType = pipelineType,
+                description = desc,
+                column = "_id",
+                value = nullAwareKey.get,
+                ignoreFailure = ignoreFailure,
+                nullAware = true
+              )
             case Some(ScriptDescRegex(col, dataType, script)) =>
               ScriptProcessor(
                 pipelineType = pipelineType,
@@ -1789,6 +1801,62 @@ package object schema {
 
     /** The `_id` of a document whose key columns hold `values`, in the declared order. */
     def id(values: Seq[String]): String = values.mkString(separator)
+
+    /** TF-2c (D10, A-1) -- the `_id` component of a NULL key value in a NULL-aware key (a view's,
+      * whose GROUP BY answers the NULL group): a NUL, which the template cannot write (a NULL
+      * renders "" there, the `_id` of the key '') and no key value holds but a real NUL, which then
+      * shares the NULL group's `_id`.
+      */
+    val NullComponent: String = "\u0000"
+
+    /** TF-2c (D10, A-1) -- the Painless source of a NULL-aware `_id`: each key column's value as
+      * the template renders it, `toString()` -- [[id]] 's rule, MEASURED equal to the template on
+      * every key type a view groups by (Elasticsearch 8.18.3) -- or [[NullComponent]] where the
+      * column is NULL or absent, joined by `separator`'s literal text in the declared order. A
+      * dotted column is read along its path, as the template reads it. ONE rendering:
+      * [[PrimaryKeyProcessor]] writes it, [[nullAwareColumns]] reads it back.
+      */
+    def nullAwareScript(columns: Seq[String], separator: String = separator): String = {
+      val components = columns.zipWithIndex.map { case (column, i) =>
+        val read = readOf(column)
+        s"String c$i = $read == null ? nul : $read.toString();"
+      }
+      val joined = columns.indices.map(i => s"c$i").mkString(s" + '${painlessText(separator)}' + ")
+      (("String nul = Character.toString((char) 0);" +: components) :+ s"ctx._id = $joined;")
+        .mkString(" ")
+    }
+
+    /** The key columns of a NULL-aware `_id` source: the inverse of [[nullAwareScript]], `None` for
+      * any other source.
+      */
+    def nullAwareColumns(source: String, separator: String = separator): Option[Seq[String]] = {
+      val columns = NullAwareRead
+        .findAllMatchIn(source)
+        .map(m => PainlessSegment.findAllMatchIn(m.group(1)).map(s => unquoted(s.group(1))))
+        .map(_.mkString("."))
+        .toList
+      Some(columns).filter(cs => cs.nonEmpty && nullAwareScript(cs, separator) == source)
+    }
+
+    private val NullAwareRead =
+      """String c\d+ = (ctx\['(?:[^'\\]|\\.)*'\](?:\?\.get\('(?:[^'\\]|\\.)*'\))*) == null""".r
+
+    private val PainlessSegment = """'((?:[^'\\]|\\.)*)'""".r
+
+    /** `ctx['a']`, or along a dotted path `ctx['a']?.get('b')`: NULL where any step is. */
+    private def readOf(column: String): String = {
+      val segments = column.split('.').toSeq.map(painlessText)
+      s"ctx['${segments.head}']" + segments.tail.map(s => s"?.get('$s')").mkString
+    }
+
+    private def painlessText(text: String): String =
+      text.replace("\\", "\\\\").replace("'", "\\'")
+
+    /** The inverse of [[painlessText]], in one pass. */
+    private def unquoted(text: String): String =
+      PainlessEscape.replaceAllIn(text, m => scala.util.matching.Regex.quoteReplacement(m.group(1)))
+
+    private val PainlessEscape = """\\(.)""".r
   }
 
   /** @param value
@@ -1803,20 +1871,37 @@ package object schema {
     value: Seq[String],
     ignoreFailure: Boolean = false,
     ignoreEmptyValue: Option[Boolean] = Some(false),
-    separator: String = sqlConfig.compositeKeySeparator
+    separator: String = sqlConfig.compositeKeySeparator,
+    /** TF-2c (D10, A-1) -- the `_id` written by a `script` processor
+      * ([[CompositeKey.nullAwareScript]]) rather than the template, so a NULL key component is
+      * [[CompositeKey.NullComponent]] and not "": the key of a view whose GROUP BY answers the NULL
+      * group. Carried in `Table.processors`, which `Table.tableProcessors` takes it from; every
+      * other key keeps the template.
+      */
+    nullAware: Boolean = false
   ) extends IngestProcessor {
-    def processorType: IngestProcessorType = IngestProcessorType.Set
+    def processorType: IngestProcessorType =
+      if (nullAware) IngestProcessorType.Script else IngestProcessorType.Set
 
     override def sql: String = s"PRIMARY KEY (${value.mkString(", ")})"
 
-    override def properties: ListMap[String, Any] = ListMap(
-      "description"    -> description.getOrElse(sql),
-      "field"          -> column,
-      "value"          -> CompositeKey.template(value, CompositeKey.literal(separator)),
-      "ignore_failure" -> ignoreFailure
-    ) ++ ignoreEmptyValue
-      .map("ignore_empty_value" -> _)
-      .toMap
+    override def properties: ListMap[String, Any] =
+      if (nullAware)
+        ListMap(
+          "description"    -> description.getOrElse(sql),
+          "lang"           -> "painless",
+          "source"         -> CompositeKey.nullAwareScript(value, CompositeKey.literal(separator)),
+          "ignore_failure" -> ignoreFailure
+        )
+      else
+        ListMap(
+          "description"    -> description.getOrElse(sql),
+          "field"          -> column,
+          "value"          -> CompositeKey.template(value, CompositeKey.literal(separator)),
+          "ignore_failure" -> ignoreFailure
+        ) ++ ignoreEmptyValue
+          .map("ignore_empty_value" -> _)
+          .toMap
 
   }
 
@@ -3478,7 +3563,19 @@ package object schema {
     def tableProcessors: Seq[IngestProcessor] =
       columns.flatMap(_.processors) ++ partitionBy
         .map(_.processor(this))
-        .toSeq ++ implicitly[Seq[IngestProcessor]](primaryKey)
+        .toSeq ++ primaryKeyProcessors
+
+    /** TF-2c (D10) -- the `_id` processor of [[primaryKey]]: the NULL-aware one of this key a view
+      * passes in `processors` (`PrimaryKeyProcessor.nullAware`), kept as it is, else the template
+      * one every table has.
+      */
+    private def primaryKeyProcessors: Seq[IngestProcessor] =
+      processors.collectFirst {
+        case p: PrimaryKeyProcessor if p.nullAware && p.value == primaryKey => p
+      } match {
+        case Some(nullAware) => Seq(nullAware)
+        case None            => implicitly[Seq[IngestProcessor]](primaryKey)
+      }
 
     def merge(statements: Seq[AlterTableStatement]): Table =
       applied(statements).rederivingStoredScripts.update()

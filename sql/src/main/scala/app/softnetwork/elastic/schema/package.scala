@@ -607,6 +607,9 @@ package object schema {
           if (primaryKey.isEmpty) {
             primaryKey = p.value.toList
           }
+          // TF-2c (D10) -- a NULL-aware key (a view's) is kept as it is: `Table.tableProcessors`
+          // takes it in place of the template one, so a reloaded view renders the same pipeline
+          if (p.nullAware) processors = processors :+ p
 
         case p: IngestProcessor => processors = processors :+ p
 

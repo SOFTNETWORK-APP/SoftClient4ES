@@ -24,13 +24,21 @@ sealed trait TransformGroupBy extends DdlToken {
   def node: JsonNode
 }
 
-case class TermsGroupBy(field: String) extends TransformGroupBy {
+/** A `terms` group source of a transform.
+  *
+  * @param missingBucket
+  *   TF-2c (D10) -- whether the documents with no value for `field` form a group of their own, the
+  *   NULL group a GROUP BY answers (`"missing_bucket": true`, Elasticsearch 7.10 and later).
+  *   Written only when set, so every other group source keeps its bytes.
+  */
+case class TermsGroupBy(field: String, missingBucket: Boolean = false) extends TransformGroupBy {
   override def sql: String = s"TERMS($field)"
 
   override def node: JsonNode = {
     val node = mapper.createObjectNode()
     val termsNode = mapper.createObjectNode()
     termsNode.put("field", field)
+    if (missingBucket) termsNode.put("missing_bucket", true)
     node.set("terms", termsNode)
     node
   }

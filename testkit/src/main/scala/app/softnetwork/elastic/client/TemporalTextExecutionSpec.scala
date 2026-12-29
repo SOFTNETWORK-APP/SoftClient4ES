@@ -68,9 +68,9 @@ import scala.util.{Failure, Success, Try}
   *     every table this spec creates is checked to be left alone by an ALTER that changes nothing.
   *
   * Eight rows: a date-only text, a date-time in UTC and with an offset (r5), epoch milliseconds
-  * (r6), explicit `null`s (r3), missing fields (r4). Fixtures `tft_*`. A GROUP BY compares without
-  * DuckDB's NULL group (a level builds none). A TIME column refuses `"10:30:00"` at index (its
-  * mapping is a `date`), so that row is read by the ingest simulation only.
+  * (r6), explicit `null`s (r3), missing fields (r4). Fixtures `tft_*`. A GROUP BY compares with
+  * DuckDB's NULL group (TF-2c: r3 and r4). A TIME column refuses `"10:30:00"` at index (its mapping
+  * is a `date`), so that row is read by the ingest simulation only.
   */
 trait TemporalTextExecutionSpec extends GatewayIntegrationTestKit {
   self: ElasticTestKit =>
@@ -610,12 +610,14 @@ trait TemporalTextExecutionSpec extends GatewayIntegrationTestKit {
 
   it should "group by the text" in {
     def grouped(sql: String): Map[String, String] =
-      rows(sql).map(r => norm(r.getOrElse("k", null)) -> norm(r.getOrElse("c", null))).toMap - N
+      rows(sql).map(r => norm(r.getOrElse("k", null)) -> norm(r.getOrElse("c", null))).toMap
+    // DuckDB's NULL group: r3 (explicit nulls) and r4 (missing fields)
     grouped(s"SELECT d::VARCHAR AS k, COUNT(*) AS c FROM $src GROUP BY d::VARCHAR") shouldBe Map(
       "1999-12-31" -> "1",
       "2025-01-06" -> "3",
       "2025-01-20" -> "1",
-      "2025-01-31" -> "1"
+      "2025-01-31" -> "1",
+      N            -> "2"
     )
     grouped(s"SELECT ts::VARCHAR AS k, COUNT(*) AS c FROM $src GROUP BY ts::VARCHAR") shouldBe Map(
       "1970-01-01 00:00:00"     -> "1",
@@ -623,7 +625,8 @@ trait TemporalTextExecutionSpec extends GatewayIntegrationTestKit {
       "2025-01-06 10:30:00.5"   -> "1",
       "2025-01-06 10:30:05.12"  -> "1",
       "2025-01-20 00:00:00"     -> "1",
-      "2025-01-31 23:59:59.999" -> "1"
+      "2025-01-31 23:59:59.999" -> "1",
+      N                         -> "2"
     )
   }
 

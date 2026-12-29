@@ -33,7 +33,14 @@ import app.softnetwork.elastic.sql.`type`.{
 }
 import app.softnetwork.elastic.sql.function.FunctionUtils
 import app.softnetwork.elastic.sql.function.aggregate._
-import app.softnetwork.elastic.sql.function.cond.{functionsOf, AnswersArms, Case, NumericReducer}
+import app.softnetwork.elastic.sql.function.cond.{
+  functionsOf,
+  AnswersArms,
+  Case,
+  IsNotNull,
+  IsNull,
+  NumericReducer
+}
 import app.softnetwork.elastic.sql.function.convert.Conversion
 import app.softnetwork.elastic.sql.function.time.{DateTrunc, FormatsDateDocValue}
 import app.softnetwork.elastic.sql.operator._
@@ -534,16 +541,24 @@ case class Bucket(
   def isScriptedKey: Boolean =
     !isBucketScript && (shouldBeScripted || (!isDateHistogram && identifier.functions.nonEmpty))
 
-  /** Whether this level builds a bucket for the documents whose key is NULL. It does not: no bridge
-    * sets the `missing` option of a `terms` or `date_histogram` level (the only `missing` either
-    * bridge writes is a SORT option), so a document with no key value -- or whose key script
-    * returns null -- falls in no bucket of the level. So on every bucket it builds, `<key> IS NOT
-    * NULL` is TRUE, and `<key> IS NULL` has no bucket to keep.
+  /** TF-2c (D2) -- can this level's key be NULL? A key that cannot be NULL has no NULL group to
+    * emit; one that wrongly says it can costs an empty bucket, never a row. By the key's outermost
+    * function:
+    *   - `ISNULL` / `ISNOTNULL` answer TRUE or FALSE, never NULL;
+    *   - a conditional (`COALESCE`, `NULLIF`, `CASE`, `GREATEST`, `LEAST`) is NULL where its arms
+    *     are: `COALESCE(s, 'x')` never is;
+    *   - any other key is NULL wherever a column it reads is missing: a bare column, `UPPER(s)`,
+    *     `YEAR(d)`, `ROUND(x, 1)`. A key that reads no column (a literal) has no NULL group.
     *
-    * The ONE statement of that premise: the HAVING rule that reads it
-    * (`SingleSearch.keepsEveryGroup`) follows it if a level ever emits the NULL group.
+    * 🔴 Never the outermost function's own `nullable`: a chained function's argument is the key's
+    * nameless identifier, which answers `false`, so `UPPER(s)` read as never NULL and its NULL
+    * group was dropped (MEASURED on Elasticsearch 8.18.3, the group of every document missing `s`).
     */
-  def hasNullBucket: Boolean = false
+  def keyMayBeNull: Boolean = identifier.functions.headOption match {
+    case Some(_: IsNull | _: IsNotNull) => false
+    case Some(arms: AnswersArms)        => arms.nullable
+    case _                              => keyColumns.nonEmpty
+  }
 
   /** Whether a key filter on this level would compare a DATE, TIME or TIMESTAMP with the
     * condition's TEXT: a scripted key ([[isScriptedKey]]) whose expression renders a temporal type
@@ -899,6 +914,52 @@ case class BucketPath(buckets: Seq[Bucket]) {
   override def toString: String = path
 }
 
+/** TF-2c (D6) -- whether a GROUP BY level answers the group of the documents whose key is NULL, as
+  * DuckDB does: [[NullGroup.Keep]], or [[NullGroup.Drop]] where the statement removes it anyway
+  * (`SingleSearch.nullGroups`). ONE decision per level, read by both bridges' emission, the HAVING
+  * rules and the row order (#292).
+  */
+sealed trait NullGroup
+
+object NullGroup {
+
+  /** The level answers its NULL group: both bridges emit it, the response reader reads it. */
+  case object Keep extends NullGroup
+
+  /** The statement removes the level's NULL group: a WHERE conjunct or a HAVING key filter on the
+    * key, which is FALSE or UNKNOWN when the key is NULL. Nothing is emitted for it.
+    */
+  case object Drop extends NullGroup
+
+  /** The name of the `filters` aggregation a level's NULL group is emitted as, beside the level
+    * (D1): led by a NUL, so no column's name.
+    */
+  val SiblingPrefix: String = "\u0000null:"
+
+  /** The name of the root guard of a GROUP BY of several root levels (D1): the documents with a
+    * NULL key at any of its Keep levels, holding a copy of the chain with a NULL group beside each
+    * level.
+    */
+  val GuardPrefix: String = "\u0000nulls:"
+
+  def siblingOf(level: String): String = SiblingPrefix + level
+
+  def guardOf(level: String): String = GuardPrefix + level
+
+  /** Does `name` (an aggregation name of a response) name a NULL group or a guard? */
+  def isNullGroupName(name: String): Boolean =
+    name.length > 1 && name.charAt(0) == '\u0000' &&
+    (name.startsWith(SiblingPrefix) || name.startsWith(GuardPrefix))
+
+  /** The ONE prefix-to-level function (#292): the level a NULL group or a guard is named after, or
+    * `name` itself.
+    */
+  def levelOf(name: String): String =
+    if (name.startsWith(GuardPrefix)) name.substring(GuardPrefix.length)
+    else if (name.startsWith(SiblingPrefix)) name.substring(SiblingPrefix.length)
+    else name
+}
+
 /** The order and the cut the ROWS of a GROUP BY of several levels take once they are flattened, by
   * the names the rows carry them under -- what each level's own bucket order and size cannot give.
   *
@@ -922,22 +983,73 @@ case class BucketPath(buckets: Seq[Bucket]) {
   * the levels' own order -- drop m before they are cut to n. With one level too: its bucket order
   * is the statement's, only the skip is left to the rows.
   *
+  * TF-2c (D5): a level's NULL group comes back after the level's buckets, LAST whatever the key's
+  * direction (DuckDB's place for it): a level key sorted DESC is one of [[lowNulls]]. Every NULL of
+  * a NULL group's row -- its key, an aggregate with no value -- sorts last under both directions
+  * too (A-14), as DuckDB places it; a NULL of any other row keeps the place above (the place 0.25.0
+  * gave it). ONE level whose NULL group is kept is ordered here too under an aggregate ORDER BY, a
+  * LIMIT or an OFFSET: its rows keep the order Elasticsearch gives the level's buckets, and only
+  * its NULL row is placed among them, by the ORDER BY, then cut with the others ([[presorted]],
+  * AC10f).
+  *
   * `None` when the levels already answer the rows as the statement asks: one level and no OFFSET,
   * or an ORDER BY that is the levels' keys in their order and no LIMIT or OFFSET. Also `None`, the
   * rows kept as they come, when a sort key is neither a level nor an aggregate -- and an OFFSET is
-  * then refused ([[offsetRefusal]]).
+  * then refused ([[offsetRefusal]]) -- or beside a window function, or over an UNNEST element's
+  * level: there, when a level keeps its NULL group, the rows are only cut to the LIMIT, as they
+  * come (TF-2c, R0-2: the NULL group comes on top of the `terms` size that cut them before).
   */
 case class GroupedRowOrder(
   sortKeys: Seq[(String, SortOrder)],
   limit: Option[Int],
   offset: Option[Int] = None,
   lowNulls: Set[String] = Set.empty,
-  carried: Set[String] = Set.empty
+  carried: Set[String] = Set.empty,
+  presorted: GroupedRowOrder.Presorted = GroupedRowOrder.Presorted.No
 ) {
   def sorts: Boolean = sortKeys.nonEmpty
 }
 
 object GroupedRowOrder {
+
+  /** TF-2c (AC10f, A-14) -- what the rows already have of the order of [[GroupedRowOrder.sortKeys]]
+    * when they come, and which columns hold their GROUP BY keys: a row whose key is NULL at one of
+    * them is a NULL group's, each NULL of which sorts last under both directions.
+    */
+  sealed trait Presorted {
+
+    /** The same, its key columns named by `as` (a `UNION ALL` leg's rows renamed to the first
+      * branch's columns).
+      */
+    def renamed(as: String => String): Presorted = this match {
+      case Presorted.Sorted(levels) => Presorted.Sorted(levels.map(as))
+      case Presorted.Placed(level)  => Presorted.Placed(as(level))
+      case Presorted.No             => Presorted.No
+    }
+  }
+
+  object Presorted {
+
+    /** No key column known: the rows are sorted, every NULL where 0.25.0 put it. The order of a cut
+      * alone ([[GroupedRowOrder.sorts]] false), and of an order built elsewhere.
+      */
+    case object No extends Presorted
+
+    /** The rows of several levels -- each level ordered inside its parent bucket only -- by their
+      * key columns (`levels`, every level of the GROUP BY): every row is sorted.
+      */
+    case class Sorted(levels: Seq[String]) extends Presorted
+
+    /** The rows of ONE level, by its key column: they come as Elasticsearch orders the level's
+      * buckets, then the row of its NULL group, which the reader appends after them. That LAST row
+      * alone is placed among the others, by the ORDER BY; the others keep their order, the ORDER
+      * BY's wherever Elasticsearch orders the level by it -- a level it orders otherwise (by its
+      * key alone, a date histogram; by the aggregates in another order; ties broken by the key
+      * ascending) keeps that order, as 0.25.0 answered it, the NULL row between a row it follows
+      * and one it precedes.
+      */
+    case class Placed(level: String) extends Presorted
+  }
 
   /** The OFFSET of `request`, when it skips at least one group. */
   private def offsetOf(request: SingleSearch): Option[Int] =
@@ -971,14 +1083,40 @@ object GroupedRowOrder {
     case _               => false
   }
 
-  def of(request: SingleSearch): Option[GroupedRowOrder] = {
+  def of(request: SingleSearch): Option[GroupedRowOrder] =
+    ordered(request).orElse(nullGroupCut(request))
+
+  /** TF-2c (R0-2) -- the cut a LIMIT needs once a level -- at the root or inside an UNNEST -- keeps
+    * its NULL group and [[ordered]] gives the rows no order: a sort key that is neither a level nor
+    * an aggregate (`ORDER BY LENGTH(pz)`), a window function beside the GROUP BY, a level over an
+    * UNNEST element. Elasticsearch's `terms` size was the only cut there, and each NULL group comes
+    * on top of it, so the rows are taken as they come -- each NULL group after its level's buckets
+    * -- and cut to the LIMIT: the answer is the one 0.25.0 gave, or one with the NULL group in it.
+    * No OFFSET: where [[ordered]] skips none, the OFFSET is refused ([[offsetRefusal]]).
+    */
+  private def nullGroupCut(request: SingleSearch): Option[GroupedRowOrder] =
+    request.limit
+      .filter(_ =>
+        request.groupBy
+          .exists(_.buckets.exists(level => request.nullGroupOf(level) == NullGroup.Keep))
+      )
+      .map(limit => GroupedRowOrder(Nil, Some(limit.limit)))
+
+  /** The order and the cut the levels' own buckets cannot give the rows (the class's doc), or
+    * `None` when they answer the rows as the statement asks -- or when the statement's order cannot
+    * be resolved to its levels and aggregates.
+    */
+  private def ordered(request: SingleSearch): Option[GroupedRowOrder] = {
     val buckets = BucketPath.emissionOrder(request.groupBy.map(_.buckets).getOrElse(Nil))
     val levels = buckets.filterNot(_.nested)
     // the groups of a key over an UNNEST element are flattened from inside each document: an
     // OFFSET is not skipped there (refused, `offsetRefusal`)
     val offset = offsetOf(request).filter(_ => levels.size == buckets.size)
     if (request.windowFunctions.exists(_.isWindowing)) None
-    else if (levels.size < 2)
+    else if (
+      levels.size < 2 && !(buckets.size == 1 && levels.size == 1 &&
+      placesItsNullGroup(request, levels.head))
+    )
       offset
         .filter(_ => levels.nonEmpty)
         .map(m => GroupedRowOrder(Nil, request.limit.map(_.limit), Some(m)))
@@ -986,11 +1124,13 @@ object GroupedRowOrder {
       val sorts = request.orderBy.map(_.sorts).getOrElse(Nil)
       val honoured = sorts.zipWithIndex.forall { case (sort, i) => levelOf(levels, sort) == i }
       // a sort key as the rows carry it: (its column, its NULL below every value, carried only
-      // until the sort)
+      // until the sort). TF-2c (D5): a level's NULL group is LAST under both directions, as DuckDB
+      // places it -- a level key sorted DESC reads its NULL below every value, so the flip leaves
+      // it last.
       def columnOf(sort: FieldSort): Option[(String, Boolean, Boolean)] =
         levels
           .find(b => b.identifier.identifierName == sort.name || b.name == sort.name)
-          .map(b => (b.name, false, false))
+          .map(b => (b.name, sort.direction == Desc, false))
           .orElse(aggregationOf(request, sort).map { a =>
             if (a.auxiliary) (a.aggName, isMax(a), true) else (a.field, isMax(a), false)
           })
@@ -1008,13 +1148,45 @@ object GroupedRowOrder {
               limit,
               offset,
               lowNulls = resolved.collect { case ((column, true, _), _) => column }.toSet,
-              carried = resolved.collect { case ((column, _, true), _) => column }.toSet
+              carried = resolved.collect { case ((column, _, true), _) => column }.toSet,
+              presorted = presortedOf(buckets, levels)
             )
           )
         }
       }
     }
   }
+
+  /** TF-2c (AC10f, A-14) -- what the rows of `buckets` have of the order when they come
+    * ([[Presorted]]): ONE level's rows but its NULL row, in Elasticsearch's order, are kept; the
+    * rows of several levels are sorted. `buckets` are every level of the GROUP BY, an UNNEST
+    * element's included (its NULL group's rows are NULL groups' rows too), `levels` the root ones.
+    */
+  private def presortedOf(buckets: Seq[Bucket], levels: Seq[Bucket]): Presorted =
+    levels match {
+      case Seq(level) if buckets.size == 1 => Presorted.Placed(level.name)
+      case _                               => Presorted.Sorted(buckets.map(_.name))
+    }
+
+  /** TF-2c (D5) -- does the ONE level of `request` answer a NULL group the rows must place? Its
+    * group comes back after the level's own buckets (`ElasticConversion` reads it last), which is
+    * its place under a key ORDER BY; under an aggregate ORDER BY, a LIMIT or an OFFSET its row is
+    * placed among the others ([[Presorted.Placed]]), then skipped and cut with them.
+    */
+  private def placesItsNullGroup(request: SingleSearch, level: Bucket): Boolean =
+    request.nullGroupOf(level) == NullGroup.Keep && (request.limit.isDefined || {
+      val sorts = request.orderBy.map(_.sorts).getOrElse(Nil)
+      sorts.exists(sort => levelOf(Seq(level), sort) < 0)
+    })
+
+  /** TF-2c (A-9) -- [[of]] where the order needs the rows of SEVERAL levels: what a `UNION ALL` leg
+    * cannot get from the one-shot `_msearch` parse. A one-level order is applied by that parse
+    * (`LegProjection.order`), so such a leg keeps its `_msearch`; so is the cut of the NULL groups
+    * alone (`nullGroupCut`, R0-2), which sorts and skips nothing, so a statement that had no order
+    * keeps its route and its strict projection (`HitReading`).
+    */
+  def ofSeveralLevels(request: SingleSearch): Option[GroupedRowOrder] =
+    ordered(request).filter(_ => levelsOf(request).size >= 2)
 
   /** The aggregations of `request` as its rows are READ: an aggregate only the ORDER BY reads is
     * read as a column until the rows are sorted ([[GroupedRowOrder.carried]]), every other one as
@@ -1070,6 +1242,10 @@ object GroupedRowOrder {
   def levelSize(request: SingleSearch): Bucket => Option[Int] =
     of(request).filter(_.sorts) match {
       case None => _ => None
+      // TF-2c (D5, A-14) -- ONE level keeps its n + m under any order: its rows keep the order
+      // Elasticsearch gives its buckets, so the answer is its own best n + m, plus the NULL group
+      // the rows place among them
+      case Some(_) if levelsOf(request).size < 2 => _ => None
       case Some(_) =>
         val levels = levelsOf(request)
         val sorts = request.orderBy.map(_.sorts).getOrElse(Nil)

@@ -118,10 +118,11 @@ class SortUnmappedTypeSpec extends AnyFlatSpec with Matchers {
       "SELECT id, FIRST_VALUE(num) OVER (PARTITION BY id ORDER BY name) AS fv FROM t"
     )
     windowSorts should not be empty
-    windowSorts shouldBe Seq("name" -> Some("keyword"))
+    // the partition's top_hits and its NULL group's copy of it (TF-2c)
+    windowSorts shouldBe Seq.fill(2)("name" -> Some("keyword"))
     sorts(
       "SELECT id, LAST_VALUE(num) OVER (PARTITION BY id ORDER BY ts DESC) AS lv FROM t"
-    ) shouldBe Seq("ts" -> Some("date"))
+    ) shouldBe Seq.fill(2)("ts" -> Some("date"))
   }
 
   "a sort the schema cannot type" should "keep its bytes" in {

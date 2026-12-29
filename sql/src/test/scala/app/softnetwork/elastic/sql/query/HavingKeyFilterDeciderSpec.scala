@@ -149,8 +149,9 @@ class HavingKeyFilterDeciderSpec extends AnyFlatSpec with Matchers {
 
   private val keyed = "SELECT k AS g, COUNT(*) AS c FROM t GROUP BY k HAVING "
 
-  "a key IS NOT NULL" should "keep every group, as a level builds no NULL group" in {
-    // DuckDB keeps every non-NULL group; Elasticsearch builds no bucket for a NULL key
+  "a key IS NOT NULL" should "keep every group but the NULL one, which is dropped" in {
+    // DuckDB keeps every non-NULL group; the level's NULL group is dropped (TF-2c, D6:
+    // `SingleSearch.nullGroups`), so no list is sent and no NULL group emitted
     Seq(
       keyed + "k IS NOT NULL",
       keyed + "ISNOTNULL(k)",
@@ -160,6 +161,7 @@ class HavingKeyFilterDeciderSpec extends AnyFlatSpec with Matchers {
       withClue(sql) {
         val ss = parsed(sql).fold(reason => fail(s"refused: $reason"), identity)
         lists(ss) shouldBe ((none, none))
+        ss.nullGroupOf(ss.buckets.head) shouldBe NullGroup.Drop
       }
     }
   }
@@ -190,7 +192,7 @@ class HavingKeyFilterDeciderSpec extends AnyFlatSpec with Matchers {
     )
   }
 
-  "a key IS NULL" should "stay refused: it keeps only the NULL group, which no level builds" in {
+  "a key IS NULL" should "stay refused: it keeps only the NULL group, filtered in WHERE" in {
     Seq(
       keyed + "k IS NULL",
       keyed + "ISNULL(k)",
@@ -310,7 +312,7 @@ class HavingKeyFilterDeciderSpec extends AnyFlatSpec with Matchers {
   }
 
   "a key IS NOT NULL alone" should "keep every group on a level of any kind, as it sends no list" in {
-    // DuckDB 1.5.5 keeps every non-NULL group, and a level builds no bucket for a NULL key
+    // DuckDB 1.5.5 keeps every non-NULL group, and the level's NULL group is dropped (TF-2c, D6)
     Seq(
       grouped("d", "d IS NOT NULL"),
       grouped("d", "ISNOTNULL(d)"),

@@ -225,14 +225,16 @@ class SubqueryResolverSpec extends AnyFlatSpec with Matchers {
     ) shouldBe a[GenericExpression]
   }
 
-  it should "fail LOUDLY on a null produced by mode P (a terms bucket never yields one)" in {
-    val err = errorOf(
+  it should "read a NULL produced by mode P as its NULL group: IN ignores it, never a 400 (TF-2c, D13)" in {
+    // a terms level answers its NULL group (both bridges' `withNullGroups`): the NULL cell is the
+    // set's NULL, which `IN` ignores -- DuckDB: `a IN (NULL)` holds for no row. A naming defect
+    // stays loud: the column is then ABSENT, which `strict` refuses (the test above)
+    whereOf(
       SubqueryResolver.resolve(
         single("SELECT id FROM t WHERE a IN (SELECT a FROM u)"),
         new Recording({ case _ => rows("a", null) }).execute
       )
-    )
-    err.message should include("naming defect")
+    ) shouldBe MatchNoneCriteria()
   }
 
   it should "flatten the row-path array wrap and multi-valued cells" in {
@@ -269,7 +271,8 @@ class SubqueryResolverSpec extends AnyFlatSpec with Matchers {
     whereOf(
       SubqueryResolver.resolve(
         single("SELECT id FROM t WHERE a NOT IN (SELECT a FROM u)"),
-        // mode P cannot see a NULL, so `NOT IN` probes for one: the probe answers no row here
+        // a body that carried no NULL group (here `{}`; at run time an R-2c-1 retry) reads no
+        // NULL, so `NOT IN` probes for one: the probe answers no row here
         new Recording({
           case s if s.groupBy.isDefined              => rows("a")
           case s if s.limit.contains(Limit(1, None)) => rows("a")
@@ -317,6 +320,62 @@ class SubqueryResolverSpec extends AnyFlatSpec with Matchers {
     whereOf(SubqueryResolver.resolve(outer, rec2.execute))
       .asInstanceOf[InExpr[_, _]]
       .maybeNot shouldBe Some(NOT)
+  }
+
+  /** Mode P's answer to a body that carried its NULL group (both bridges' `withNullGroups`): the
+    * NUL-led name as a JSON body writes it.
+    */
+  private def withNullGroup(column: String, values: Any*): ElasticResult[ElasticResponse] =
+    ElasticSuccess(
+      ElasticResponse(
+        None,
+        """{"aggs":{"a":{"terms":{"field":"a"}},""" + "\"\\u0000null:a\":{\"filters\":{}}}}",
+        values.map(v => ListMap[String, Any](column -> v)),
+        ListMap.empty,
+        ListMap.empty
+      )
+    )
+
+  it should "read NOT IN's NULL from mode P's NULL group, with no probe (TF-2c, D13, AC10k)" in {
+    val outer = single("SELECT id FROM t WHERE a NOT IN (SELECT a FROM u WHERE b = 1)")
+    // the NULL group answered a row: zero rows, ONE request
+    val seen = new Recording({ case s if s.groupBy.isDefined => withNullGroup("a", 1L, null) })
+    whereOf(SubqueryResolver.resolve(outer, seen.execute)) shouldBe MatchNoneCriteria()
+    seen.executed should have size 1
+    // no NULL row (its group held no document): the ordinary NOT IN, ONE request
+    val none = new Recording({ case s if s.groupBy.isDefined => withNullGroup("a", 1L, 2L) })
+    whereOf(SubqueryResolver.resolve(outer, none.execute))
+      .asInstanceOf[InExpr[_, _]]
+      .maybeNot shouldBe Some(NOT)
+    none.executed should have size 1
+    // IN unchanged: one request, the NULL ignored
+    val in = new Recording({ case s if s.groupBy.isDefined => withNullGroup("a", 1L, null) })
+    SubqueryResolver.resolve(single("SELECT id FROM t WHERE a IN (SELECT a FROM u)"), in.execute)
+    in.executed should have size 1
+  }
+
+  it should "read > ALL's NULL from mode P's NULL group, with no probe (TF-2c, D13)" in {
+    val seen = new Recording({ case s if s.groupBy.isDefined => withNullGroup("a", 1L, null) })
+    whereOf(
+      SubqueryResolver.resolve(
+        single("SELECT id FROM t WHERE amount > ALL (SELECT a FROM u WHERE b = 1)"),
+        seen.execute
+      )
+    ) shouldBe MatchNoneCriteria()
+    seen.executed should have size 1
+  }
+
+  it should "not probe where the inner WHERE drops the NULL group: it holds no NULL (TF-2c, D6)" in {
+    // `a > 3` is FALSE or UNKNOWN on a NULL `a`: the level is Drop, its set has no NULL, and the
+    // body carries no NULL group -- main's probe (`a > 3 AND a IS NULL`) could answer no row
+    val dropped = new Recording({ case s if s.groupBy.isDefined => rows("a", 5L) })
+    whereOf(
+      SubqueryResolver.resolve(
+        single("SELECT id FROM t WHERE a NOT IN (SELECT a FROM u WHERE a > 3)"),
+        dropped.execute
+      )
+    ).asInstanceOf[InExpr[_, _]].maybeNot shouldBe Some(NOT)
+    dropped.executed should have size 1
   }
 
   // ── EXISTS ───────────────────────────────────────────────────────────────────────────────────
@@ -549,23 +608,33 @@ class SubqueryResolverSpec extends AnyFlatSpec with Matchers {
     ) shouldBe a[ElasticSuccess[_]]
   }
 
-  it should "translate an inner too_many_buckets_exception into the same bound message" in {
-    val err = errorOf(
-      SubqueryResolver.resolve(
-        single("SELECT id FROM t WHERE a IN (SELECT a FROM u)"),
-        new Recording({ case _ =>
-          ElasticFailure(
-            ElasticError(
-              "all shards failed: too_many_buckets_exception: Trying to create too many buckets",
-              None,
-              Some(400)
-            )
-          )
-        }).execute
+  it should "translate an inner too_many_buckets_exception into the bound message of the cluster's setting" in {
+    def refused(message: String): ElasticError =
+      errorOf(
+        SubqueryResolver.resolve(
+          single("SELECT id FROM t WHERE a IN (SELECT a FROM u)"),
+          new Recording({ case _ =>
+            ElasticFailure(ElasticError(message, None, Some(400)))
+          }).execute
+        )
       )
+    val err = refused(
+      "all shards failed: too_many_buckets_exception: Trying to create too many buckets"
     )
-    err.message should include("index.max_terms_count")
+    err.statusCode shouldBe Some(400)
+    err.message should include("search.max_buckets allows")
     err.message should include("JOIN")
+    // TF-2c (F3): no count of values the resolver did not see
+    err.message should not include "65537"
+    // the limit Elasticsearch states (MEASURED on 8.18.3, the setting lowered to 39), as it states
+    // it, in the message or its cause
+    val stated = refused(
+      "search_phase_execution_exception - ; Trying to create too many buckets. Must be less than " +
+      "or equal to: [39] but this number of buckets was exceeded. This limit can be set by " +
+      "changing the [search.max_buckets] cluster level setting."
+    )
+    stated.message should include("search.max_buckets (39) allows")
+    stated.message should not include "65537"
   }
 
   it should "propagate an inner failure with ITS status and cause (#184)" in {

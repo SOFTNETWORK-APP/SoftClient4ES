@@ -146,7 +146,8 @@ class GroupByKeyLevelSpec extends AnyFlatSpec with Matchers {
   }
 
   "a bare keyword or number key" should "be the terms level on its field it always was" in {
-    // byte-pinned: the class this change does not touch
+    // byte-pinned: the class this change does not touch -- beside it, the NULL group of the
+    // documents with no value for the key (TF-2c)
     val expected = Map(
       "s" -> """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"s":{"terms":{"field":"s","size":65536,"min_doc_count":1},"aggs":{"c":{"value_count":{"field":"_index"}}}}}}""",
       "n" -> """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"n":{"terms":{"field":"n","size":65536,"min_doc_count":1},"aggs":{"c":{"value_count":{"field":"_index"}}}}}}"""
@@ -154,7 +155,9 @@ class GroupByKeyLevelSpec extends AnyFlatSpec with Matchers {
     expected.foreach { case (column, bytes) =>
       queries(s"SELECT $column, COUNT(*) AS c FROM t GROUP BY $column").foreach {
         case (resolution, q) =>
-          withClue(s"$resolution: $q") { q.replaceAll("\\s+", "") shouldBe bytes }
+          withClue(s"$resolution: $q") {
+            q.replaceAll("\\s+", "") shouldBe NullGroupPins.withNullGroup(bytes, column, column)
+          }
       }
     }
   }

@@ -794,11 +794,14 @@ trait WindowLimitsSpec extends AnyFlatSpecLike with ElasticDockerTestKit with Ma
 
   it should "leave a GROUP BY over the list and a scalar partition alone (L7, L8)" in {
     val tags = arrDocs.flatMap(_._3).distinct
+    // one group per element, and the NULL group of the documents with no element (a5), as WHERE
+    // `tags IS NULL` reads them (TF-2c)
     answers(
       s"SELECT tags, COUNT(*) AS c FROM $arr GROUP BY tags",
       "tags",
       "c",
-      tags.map(t => t -> list(Seq(arrDocs.count(_._3.contains(t)).toString))).toMap
+      tags.map(t => t -> list(Seq(arrDocs.count(_._3.contains(t)).toString))).toMap +
+      ("NULL" -> list(Seq(arrDocs.count(_._3.isEmpty).toString)))
     )
     answers(
       s"SELECT id, n, COUNT(*) OVER (PARTITION BY n) AS c FROM $arr",

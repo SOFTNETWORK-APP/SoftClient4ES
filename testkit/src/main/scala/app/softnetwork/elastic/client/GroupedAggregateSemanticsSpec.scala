@@ -202,32 +202,34 @@ trait GroupedAggregateSemanticsSpec
   // A scripted GROUP BY key
   // ---------------------------------------------------------------------------------------------
 
-  /** The keys of `sql` in the order they come back, each a number. The NULL group is not asserted
-    * here: the levels build no bucket for it (L-7).
+  /** The keys of `sql` in the order they come back, each a number, the NULL group's key `None`
+    * (TF-2c: a level answers its NULL group, LAST under either direction, as DuckDB places it).
     */
-  private def numericKeys(sql: String): Seq[Double] =
-    rowsOf(sql).map(r => cell(r, "kk")).filter(_ != null).map {
-      case n: java.lang.Number => n.doubleValue()
+  private def numericKeys(sql: String): Seq[Option[Double]] =
+    rowsOf(sql).map(r => cell(r, "kk")).map {
+      case null                => None
+      case n: java.lang.Number => Some(n.doubleValue())
       case other => fail(s"[$sql] key [$other] (${other.getClass.getName}) is not a number")
     }
 
   "a scripted GROUP BY key that reports a number" should "come back as a number, in numeric order" in {
-    // DuckDB: 900, 7, 5, 0, -4, -900 (then the NULL group)
+    // DuckDB: 900, 7, 5, 0, -4, -900, then the NULL group (a5, a6)
     numericKeys(
       s"SELECT n + 0 AS kk, COUNT(*) AS c FROM $index GROUP BY n + 0 ORDER BY kk DESC"
-    ) shouldBe Seq(900.0, 7.0, 5.0, 0.0, -4.0, -900.0)
-    // DuckDB: -1800, -8, 0, 10, 14, 1800
+    ) shouldBe Seq(900.0, 7.0, 5.0, 0.0, -4.0, -900.0).map(Some(_)) :+ None
+    // DuckDB: -1800, -8, 0, 10, 14, 1800, then the NULL group
     numericKeys(
       s"SELECT n * 2 AS kk, COUNT(*) AS c FROM $index GROUP BY n * 2 ORDER BY kk ASC"
-    ) shouldBe Seq(-1800.0, -8.0, 0.0, 10.0, 14.0, 1800.0)
+    ) shouldBe Seq(-1800.0, -8.0, 0.0, 10.0, 14.0, 1800.0).map(Some(_)) :+ None
     // the control: the field key
     numericKeys(
       s"SELECT n AS kk, COUNT(*) AS c FROM $index GROUP BY n ORDER BY n DESC"
-    ) shouldBe Seq(900.0, 7.0, 5.0, 0.0, -4.0, -900.0)
+    ) shouldBe Seq(900.0, 7.0, 5.0, 0.0, -4.0, -900.0).map(Some(_)) :+ None
   }
 
   it should "come back as a number, in numeric order, beside a HAVING key filter" in {
-    def keys(sql: String): Seq[Any] = rowsOf(sql).map(r => cell(r, "kk")).filter(_ != null)
+    // a HAVING key filter is UNKNOWN on the NULL group, which it removes (TF-2c, D6): no NULL key
+    def keys(sql: String): Seq[Any] = rowsOf(sql).map(r => cell(r, "kk"))
     // DuckDB: 900, 7, 0, -4, -900
     val excluded =
       keys(
@@ -248,28 +250,27 @@ trait GroupedAggregateSemanticsSpec
     // A date part renders NUMERIC and reports BIGINT: sent as a `double` level, its keys came back
     // as Doubles (2024.0). `==` holds between a Long and a Double of one value, so the class is
     // asserted on its own.
-    def wholeKeys(sql: String)(expected: (Long, Double)*): Unit =
+    def wholeKeys(sql: String)(expected: (Any, Double)*): Unit =
       withClue(s"[$sql] ") {
-        val actual =
-          rowsOf(sql).map(r => (cell(r, "kk"), number(cell(r, "c")))).filter(_._1 != null)
-        actual.foreach { case (key, _) => key shouldBe a[java.lang.Long] }
+        val actual = rowsOf(sql).map(r => (cell(r, "kk"), number(cell(r, "c"))))
+        actual.foreach { case (key, _) => if (key != null) key shouldBe a[java.lang.Long] }
         actual shouldBe expected.map { case (key, count) => (key, Some(count)) }
       }
-    // DuckDB: (2024, 8)
+    // DuckDB: (2024, 8) -- every row has a `d`: no NULL group
     wholeKeys(s"SELECT YEAR(d) AS kk, COUNT(*) AS c FROM $index GROUP BY YEAR(d)")(2024L -> 8.0)
-    // DuckDB: (2024, 3), (2025, 2), then the NULL group
+    // DuckDB: (2024, 3), (2025, 2), then the NULL group (a4, a5, a6)
     wholeKeys(
       s"SELECT YEAR(ts) AS kk, COUNT(*) AS c FROM $index GROUP BY YEAR(ts) ORDER BY kk"
-    )(2024L -> 3.0, 2025L -> 2.0)
+    )(2024L -> 3.0, 2025L -> 2.0, (null: Any) -> 3.0)
     // DuckDB: (12, 1), (5, 2), (3, 2), (1, 3) -- in numeric order, where texts put 5 and 3 first
     wholeKeys(
       s"SELECT MONTH(d) AS kk, COUNT(*) AS c FROM $index GROUP BY MONTH(d) ORDER BY kk DESC"
     )(12L -> 1.0, 5L -> 2.0, 3L -> 2.0, 1L -> 3.0)
-    // DuckDB: (12, 1), (10, 1), (0, 3), then the NULL group
+    // DuckDB: (12, 1), (10, 1), (0, 3), then the NULL group (a4, a5, a6)
     wholeKeys(
       s"SELECT EXTRACT(HOUR FROM ts) AS kk, COUNT(*) AS c FROM $index " +
       "GROUP BY EXTRACT(HOUR FROM ts) ORDER BY kk DESC"
-    )(12L -> 1.0, 10L -> 1.0, 0L -> 3.0)
+    )(12L -> 1.0, 10L -> 1.0, 0L -> 3.0, (null: Any) -> 3.0)
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -936,11 +937,13 @@ trait GroupedAggregateSemanticsSpec
 
   "a GROUP BY key that answers an infinite number" should "answer it as the Double it is" in {
     // DuckDB: exp(n) per row -- 148.41.. (5), 0.0 (-900), inf (900), 1.0 (0), 1096.63.. (7),
-    // 0.0183.. (-4), and the NULL group of `z`, which a terms level does not return. JSON has no
-    // number for an infinite double: Elasticsearch 6.8 wrote the key "Infinity", read back as a
-    // String beside Doubles.
-    val keys = rowsOf(s"SELECT EXP(n) AS kk, COUNT(*) AS c FROM $index GROUP BY EXP(n)")
+    // 0.0183.. (-4), and the NULL group of `z` (TF-2c: answered, last). JSON has no number for an
+    // infinite double: Elasticsearch 6.8 wrote the key "Infinity", read back as a String beside
+    // Doubles.
+    val all = rowsOf(s"SELECT EXP(n) AS kk, COUNT(*) AS c FROM $index GROUP BY EXP(n)")
       .map(r => cell(r, "kk"))
+    all.last shouldBe (null: Any)
+    val keys = all.init
     keys.foreach(k => withClue(s"[$k] ")(k shouldBe a[java.lang.Double]))
     keys.map(_.asInstanceOf[java.lang.Double].doubleValue()).toSet shouldBe Set(
       Math.exp(5),
@@ -962,12 +965,12 @@ trait GroupedAggregateSemanticsSpec
 
   "a GROUP BY key over a field the mapping does not hold" should
   "read that field NULL, and fail no shard" in {
-    // DuckDB (`sd` a VARCHAR NULL in every row): one NULL group of 8, which a terms level does not
-    // return. Every shard failed: "No field found for [sd] in mapping".
+    // DuckDB (`sd` a VARCHAR NULL in every row): one NULL group of 8 (TF-2c: answered). Every
+    // shard failed: "No field found for [sd] in mapping".
     rowsOf(
       s"SELECT TO_DATE(sd, 'yyyy-MM-dd') AS k, COUNT(*) AS c FROM $index " +
       "GROUP BY TO_DATE(sd, 'yyyy-MM-dd')"
-    ) shouldBe empty
+    ).map(r => (cell(r, "k"), number(cell(r, "c")))) shouldBe Seq(((null: Any), Some(8.0)))
     // the field beside a mapped one: DuckDB's groups of (g1, k)
     rowsOf(
       s"SELECT g1, COALESCE(sd, k) AS kk, COUNT(*) AS c FROM $index GROUP BY g1, COALESCE(sd, k)"

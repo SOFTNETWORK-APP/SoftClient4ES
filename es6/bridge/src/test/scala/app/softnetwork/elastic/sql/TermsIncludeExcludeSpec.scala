@@ -19,7 +19,7 @@ package app.softnetwork.elastic.sql
 import app.softnetwork.elastic.sql.Es68TermsFilterOracle._
 import app.softnetwork.elastic.sql.bridge._
 import app.softnetwork.elastic.sql.parser.Parser
-import app.softnetwork.elastic.sql.query.{BucketIncludesExcludes, SingleSearch}
+import app.softnetwork.elastic.sql.query.{BucketIncludesExcludes, NullGroup, SingleSearch}
 import com.sksamuel.elastic4s.http.search.SearchBodyBuilderFn
 import com.sksamuel.elastic4s.searches.aggs.{NestedAggregation, TermsAggregation}
 import org.apache.lucene.util.BytesRef
@@ -252,15 +252,17 @@ class TermsIncludeExcludeSpec extends AnyFlatSpec with Matchers {
     keptBy(terms, KeywordKey, Seq("a.b", "axb", "a")) shouldBe Kept(Set("a.b"))
   }
 
-  "a GROUP BY level" should "be emitted without a NULL group, as Bucket.hasNullBucket states" in {
-    // `HAVING <key> IS NOT NULL` is answered as TRUE on every group, with no key filter, because
-    // a level builds no bucket for a NULL key (`Bucket.hasNullBucket` = false). A fix that emits
-    // the NULL group (`missing` on the level) must flip that premise: this row fails first.
+  "a GROUP BY level" should "be emitted without a NULL group where a HAVING key filter drops it" in {
+    // TF-2c (D6): `HAVING <key> IS NOT NULL` is answered as TRUE on every group, with no key
+    // filter, because a HAVING leaf on the key drops the level's NULL group
+    // (`SingleSearch.nullGroupOf`): nothing is emitted for it -- no `missing` on the level, no
+    // `filters` sibling beside it.
     Seq(keyed("sval", "sval IS NOT NULL"), keyed("sval", "sval = 'a'")).foreach { sql =>
       withClue(sql) {
-        termsBody(queryOf(sql), "sval").has("missing") shouldBe single(
-          sql
-        ).buckets.head.hasNullBucket
+        val ss = single(sql)
+        ss.nullGroupOf(ss.buckets.head) shouldBe NullGroup.Drop
+        termsBody(queryOf(sql), "sval").has("missing") shouldBe false
+        queryOf(sql) should not include "\\u0000null"
       }
     }
   }

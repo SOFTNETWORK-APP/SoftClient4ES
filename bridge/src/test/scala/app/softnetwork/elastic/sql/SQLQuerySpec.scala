@@ -1077,7 +1077,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "match_all": {}
         |  },
@@ -1113,21 +1114,24 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-      .replaceAll("==", " == ")
-      .replaceAll("ChronoUnit", " ChronoUnit")
-      .replaceAll("!=", " != ")
-      .replaceAll("&&", " && ")
-      .replaceAll(">", " > ")
-      .replaceAll(",ZoneId.of", ", ZoneId.of")
-      .replaceAll("\\?false:", " ? false : ")
-      .replace(
-        "((def)(params.lastSeen == null||Double.isNaN(params.lastSeen)||Double.isInfinite(params.lastSeen)?null:params.lastSeen))",
-        "((def) (params.lastSeen == null || Double.isNaN(params.lastSeen) || Double.isInfinite(params.lastSeen) ? null : params.lastSeen))"
-      )
+        .replaceAll("\\s", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("==", " == ")
+        .replaceAll("ChronoUnit", " ChronoUnit")
+        .replaceAll("!=", " != ")
+        .replaceAll("&&", " && ")
+        .replaceAll(">", " > ")
+        .replaceAll(",ZoneId.of", ", ZoneId.of")
+        .replaceAll("\\?false:", " ? false : ")
+        .replace(
+          "((def)(params.lastSeen == null||Double.isNaN(params.lastSeen)||Double.isInfinite(params.lastSeen)?null:params.lastSeen))",
+          "((def) (params.lastSeen == null || Double.isNaN(params.lastSeen) || Double.isInfinite(params.lastSeen) ? null : params.lastSeen))"
+        ),
+      "userId",
+      "userId"
+    )
   }
 
   it should "handle group by with having and date time functions" in {
@@ -1296,7 +1300,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "bool": {
         |      "filter": [
@@ -1339,28 +1344,31 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-      .replaceAll("defp", "def p")
-      .replaceAll("defe", "def e")
-      .replaceAll("if\\(", "if (")
-      .replaceAll("=\\(", " = (")
-      .replaceAll("\\?", " ? ")
-      .replaceAll(":null", " : null")
-      .replaceAll("null:", "null : ")
-      .replaceAll("return", " return ")
-      .replaceAll(";", "; ")
-      .replaceAll(",ChronoUnit", ", ChronoUnit")
-      .replaceAll("=DateTimeFormatter", " = DateTimeFormatter")
-      .replaceAll(",DateTimeFormatter", ", DateTimeFormatter")
-      .replaceAll("==", " == ")
-      .replaceAll("!=", " != ")
-      .replaceAll("&&", " && ")
-      .replaceAll("\\|\\|", " || ")
-      .replaceAll(">", " > ")
-      .replaceAll(",LocalDate", ", LocalDate")
+        .replaceAll("\\s", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("defp", "def p")
+        .replaceAll("defe", "def e")
+        .replaceAll("if\\(", "if (")
+        .replaceAll("=\\(", " = (")
+        .replaceAll("\\?", " ? ")
+        .replaceAll(":null", " : null")
+        .replaceAll("null:", "null : ")
+        .replaceAll("return", " return ")
+        .replaceAll(";", "; ")
+        .replaceAll(",ChronoUnit", ", ChronoUnit")
+        .replaceAll("=DateTimeFormatter", " = DateTimeFormatter")
+        .replaceAll(",DateTimeFormatter", ", DateTimeFormatter")
+        .replaceAll("==", " == ")
+        .replaceAll("!=", " != ")
+        .replaceAll("&&", " && ")
+        .replaceAll("\\|\\|", " || ")
+        .replaceAll(">", " > ")
+        .replaceAll(",LocalDate", ", LocalDate"),
+      "identifier",
+      "identifier"
+    )
   }
 
   it should "handle date_format function" in {
@@ -1519,7 +1527,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "bool": {
         |      "filter": [
@@ -1562,28 +1571,31 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-      .replaceAll("defp", "def p")
-      .replaceAll("defe", "def e")
-      .replaceAll("if\\(", "if (")
-      .replaceAll("=\\(", " = (")
-      .replaceAll("\\?", " ? ")
-      .replaceAll(":null", " : null")
-      .replaceAll("null:", "null : ")
-      .replaceAll("return", " return ")
-      .replaceAll(";", "; ")
-      .replaceAll("==", " == ")
-      .replaceAll("!=", " != ")
-      .replaceAll("&&", " && ")
-      .replaceAll("\\|\\|", " || ")
-      .replaceAll(">", " > ")
-      .replaceAll(",ZonedDateTime", ", ZonedDateTime")
-      .replaceAll("=DateTimeFormatter", " = DateTimeFormatter")
-      .replaceAll(",DateTimeFormatter", ", DateTimeFormatter")
-      .replaceAll("ddHH", "dd HH")
+        .replaceAll("\\s", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("defp", "def p")
+        .replaceAll("defe", "def e")
+        .replaceAll("if\\(", "if (")
+        .replaceAll("=\\(", " = (")
+        .replaceAll("\\?", " ? ")
+        .replaceAll(":null", " : null")
+        .replaceAll("null:", "null : ")
+        .replaceAll("return", " return ")
+        .replaceAll(";", "; ")
+        .replaceAll("==", " == ")
+        .replaceAll("!=", " != ")
+        .replaceAll("&&", " && ")
+        .replaceAll("\\|\\|", " || ")
+        .replaceAll(">", " > ")
+        .replaceAll(",ZonedDateTime", ", ZonedDateTime")
+        .replaceAll("=DateTimeFormatter", " = DateTimeFormatter")
+        .replaceAll(",DateTimeFormatter", ", DateTimeFormatter")
+        .replaceAll("ddHH", "dd HH"),
+      "identifier",
+      "identifier"
+    )
   }
 
   it should "handle datetime_format function" in {
@@ -1694,7 +1706,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "match_all": {}
         |  },
@@ -1720,30 +1733,33 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-      .replaceAll("defp", "def p")
-      .replaceAll("defe", "def e")
-      .replaceAll("defa", "def a")
-      .replaceAll("defleft", "def left")
-      .replaceAll("false:", "false : ")
-      .replaceAll("if\\(", "if (")
-      .replaceAll("=\\(", " = (")
-      .replaceAll("\\?", " ? ")
-      .replaceAll(":null", " : null")
-      .replaceAll("null:", "null : ")
-      .replaceAll("return", " return ")
-      .replaceAll(",p", ", p")
-      .replaceAll(";", "; ")
-      .replaceAll("==", " == ")
-      .replaceAll("!=", " != ")
-      .replaceAll("&&", " && ")
-      .replaceAll("\\|\\|", " || ")
-      .replaceAll("=DateTimeFormatter", " = DateTimeFormatter")
-      .replaceAll(",DateTimeFormatter", ", DateTimeFormatter")
-      .replaceAll("ddHH", "dd HH")
+        .replaceAll("\\s", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("defp", "def p")
+        .replaceAll("defe", "def e")
+        .replaceAll("defa", "def a")
+        .replaceAll("defleft", "def left")
+        .replaceAll("false:", "false : ")
+        .replaceAll("if\\(", "if (")
+        .replaceAll("=\\(", " = (")
+        .replaceAll("\\?", " ? ")
+        .replaceAll(":null", " : null")
+        .replaceAll("null:", "null : ")
+        .replaceAll("return", " return ")
+        .replaceAll(",p", ", p")
+        .replaceAll(";", "; ")
+        .replaceAll("==", " == ")
+        .replaceAll("!=", " != ")
+        .replaceAll("&&", " && ")
+        .replaceAll("\\|\\|", " || ")
+        .replaceAll("=DateTimeFormatter", " = DateTimeFormatter")
+        .replaceAll(",DateTimeFormatter", ", DateTimeFormatter")
+        .replaceAll("ddHH", "dd HH"),
+      "identifier",
+      "identifier"
+    )
   }
 
   it should "handle date_add function as script field" in {
@@ -2259,7 +2275,11 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"department":{"terms":{"field":"department","size":65536,"min_doc_count":1},"aggs":{"rn":{"top_hits":{"size":100,"sort":[{"salary":{"order":"desc"}}],"_source":{"includes":["salary"]}}}}}}}"""
+    NullGroupPins.withNullGroup(
+      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"department":{"terms":{"field":"department","size":65536,"min_doc_count":1},"aggs":{"rn":{"top_hits":{"size":100,"sort":[{"salary":{"order":"desc"}}],"_source":{"includes":["salary"]}}}}}}}""",
+      "department",
+      "department"
+    )
   }
 
   it should "emit top_hits for ROW_NUMBER without PARTITION BY" in {
@@ -2275,7 +2295,11 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"department":{"terms":{"field":"department","size":65536,"min_doc_count":1},"aggs":{"r":{"top_hits":{"size":100,"sort":[{"salary":{"order":"desc"}}],"_source":{"includes":["salary"]}}}}}}}"""
+    NullGroupPins.withNullGroup(
+      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"department":{"terms":{"field":"department","size":65536,"min_doc_count":1},"aggs":{"r":{"top_hits":{"size":100,"sort":[{"salary":{"order":"desc"}}],"_source":{"includes":["salary"]}}}}}}}""",
+      "department",
+      "department"
+    )
   }
 
   it should "emit top_hits for DENSE_RANK per-department" in {
@@ -2283,7 +2307,11 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"department":{"terms":{"field":"department","size":65536,"min_doc_count":1},"aggs":{"dr":{"top_hits":{"size":100,"sort":[{"salary":{"order":"desc"}}],"_source":{"includes":["salary"]}}}}}}}"""
+    NullGroupPins.withNullGroup(
+      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"department":{"terms":{"field":"department","size":65536,"min_doc_count":1},"aggs":{"dr":{"top_hits":{"size":100,"sort":[{"salary":{"order":"desc"}}],"_source":{"includes":["salary"]}}}}}}}""",
+      "department",
+      "department"
+    )
   }
 
   it should "push LIMIT N inside OVER into top_hits.size for ranking (top-N per group)" in {
@@ -2291,7 +2319,11 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"department":{"terms":{"field":"department","size":65536,"min_doc_count":1},"aggs":{"r":{"top_hits":{"size":3,"sort":[{"salary":{"order":"desc"}}],"_source":{"includes":["salary"]}}}}}}}"""
+    NullGroupPins.withNullGroup(
+      """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"department":{"terms":{"field":"department","size":65536,"min_doc_count":1},"aggs":{"r":{"top_hits":{"size":3,"sort":[{"salary":{"order":"desc"}}],"_source":{"includes":["salary"]}}}}}}}""",
+      "department",
+      "department"
+    )
   }
 
   it should "handle GREATEST 2-arg as script field" in {
@@ -3172,7 +3204,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     // TF-2d (D1) -- `employees`' top_hits asks for 100 values (the default
     // `index.max_inner_result_window`), never the statement's LIMIT 1000, which Elasticsearch refused
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "match_all": {}
         |  },
@@ -3248,40 +3281,43 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-      .replaceAll("defp", "def p")
-      .replaceAll("defa", "def a")
-      .replaceAll("defleft", "def left")
-      .replaceAll("false:", "false : ")
-      .replaceAll("defe", "def e")
-      .replaceAll("defl", "def l")
-      .replaceAll("def_", "def _")
-      .replaceAll("=_", " = _")
-      .replaceAll(",_", ", _")
-      .replaceAll(",\\(", ", (")
-      .replaceAll("if\\(", "if (")
-      .replaceAll("=\\(", " = (")
-      .replaceAll(":\\(", " : (")
-      .replaceAll(",(\\d)", ", $1")
-      .replaceAll("\\?", " ? ")
-      .replaceAll(":null", " : null")
-      .replaceAll("null:", "null : ")
-      .replaceAll("return", " return ")
-      .replaceAll(";", "; ")
-      .replaceAll("; if", ";if")
-      .replaceAll("==", " == ")
-      .replaceAll("\\+", " + ")
-      .replaceAll("-", " - ")
-      .replaceAll("\\*", " * ")
-      .replaceAll("/", " / ")
-      .replaceAll(">", " > ")
-      .replaceAll("<", " < ")
-      .replaceAll("!=", " != ")
-      .replaceAll("&&", " && ")
-      .replaceAll("\\|\\|", " || ")
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("defp", "def p")
+        .replaceAll("defa", "def a")
+        .replaceAll("defleft", "def left")
+        .replaceAll("false:", "false : ")
+        .replaceAll("defe", "def e")
+        .replaceAll("defl", "def l")
+        .replaceAll("def_", "def _")
+        .replaceAll("=_", " = _")
+        .replaceAll(",_", ", _")
+        .replaceAll(",\\(", ", (")
+        .replaceAll("if\\(", "if (")
+        .replaceAll("=\\(", " = (")
+        .replaceAll(":\\(", " : (")
+        .replaceAll(",(\\d)", ", $1")
+        .replaceAll("\\?", " ? ")
+        .replaceAll(":null", " : null")
+        .replaceAll("null:", "null : ")
+        .replaceAll("return", " return ")
+        .replaceAll(";", "; ")
+        .replaceAll("; if", ";if")
+        .replaceAll("==", " == ")
+        .replaceAll("\\+", " + ")
+        .replaceAll("-", " - ")
+        .replaceAll("\\*", " * ")
+        .replaceAll("/", " / ")
+        .replaceAll(">", " > ")
+        .replaceAll("<", " < ")
+        .replaceAll("!=", " != ")
+        .replaceAll("&&", " && ")
+        .replaceAll("\\|\\|", " || "),
+      "dept",
+      "department"
+    )
   }
 
   it should "handle last day function" in {
@@ -4229,7 +4265,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGuard(
+      """{
         |  "query": {
         |    "match_all": {}
         |  },
@@ -4274,14 +4311,16 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-      .replaceAll("==", " == ")
-      .replaceAll("&&", " && ")
-      .replaceAll(">", " > ")
-      .replaceAll("\\?false:", " ? false : ")
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("==", " == ")
+        .replaceAll("&&", " && ")
+        .replaceAll(">", " > ")
+        .replaceAll("\\?false:", " ? false : "),
+      Seq("Country" -> "Country", "City" -> "City")
+    )
   }
 
   it should "handle HAVING COUNT(*) without alias combined with aliased aggregation" in {
@@ -4294,7 +4333,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "match_all": {}
         |  },
@@ -4333,19 +4373,22 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-      .replaceAll("==", " == ")
-      .replaceAll("&&", " && ")
-      .replaceAll(">=", " >= ")
-      .replaceAll("(?<!>)>(?!=)", " > ")
-      .replaceAll("\\?false:", " ? false : ")
-      .replace(
-        "((def)(params.avg_age == null||Double.isNaN(params.avg_age)||Double.isInfinite(params.avg_age)?null:params.avg_age))",
-        "((def) (params.avg_age == null || Double.isNaN(params.avg_age) || Double.isInfinite(params.avg_age) ? null : params.avg_age))"
-      )
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("==", " == ")
+        .replaceAll("&&", " && ")
+        .replaceAll(">=", " >= ")
+        .replaceAll("(?<!>)>(?!=)", " > ")
+        .replaceAll("\\?false:", " ? false : ")
+        .replace(
+          "((def)(params.avg_age == null||Double.isNaN(params.avg_age)||Double.isInfinite(params.avg_age)?null:params.avg_age))",
+          "((def) (params.avg_age == null || Double.isNaN(params.avg_age) || Double.isInfinite(params.avg_age) ? null : params.avg_age))"
+        ),
+      "Country",
+      "Country"
+    )
   }
 
   it should "handle HAVING COUNT(*) only in HAVING clause not in SELECT" in {
@@ -4358,7 +4401,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "match_all": {}
         |  },
@@ -4396,14 +4440,17 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-      .replaceAll("==", " == ")
-      .replaceAll("&&", " && ")
-      .replaceAll(">", " > ")
-      .replaceAll("\\?false:", " ? false : ")
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("==", " == ")
+        .replaceAll("&&", " && ")
+        .replaceAll(">", " > ")
+        .replaceAll("\\?false:", " ? false : "),
+      "Country",
+      "Country"
+    )
   }
 
   // === Issue #52: ORDER BY on aggregation alias ===
@@ -4419,7 +4466,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "match_all": {}
         |  },
@@ -4450,10 +4498,13 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("(?m)^\\s+", "")
-      .replaceAll("\\n", "")
-      .replaceAll(":\\s+", ":")
-      .replaceAll(",\\s+", ",")
+        .replaceAll("(?m)^\\s+", "")
+        .replaceAll("\\n", "")
+        .replaceAll(":\\s+", ":")
+        .replaceAll(",\\s+", ","),
+      "Country",
+      "Country"
+    )
   }
 
   it should "handle ORDER BY on aggregation not in SELECT (issue #52)" in {
@@ -4466,7 +4517,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "match_all": {}
         |  },
@@ -4492,10 +4544,13 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\""),
+      "Country",
+      "Country"
+    )
   }
 
   it should "handle HAVING COUNT(DISTINCT *) without alias" in {
@@ -4508,7 +4563,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "match_all": {}
         |  },
@@ -4541,14 +4597,17 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-      .replaceAll("==", " == ")
-      .replaceAll("&&", " && ")
-      .replaceAll(">", " > ")
-      .replaceAll("\\?false:", " ? false : ")
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("==", " == ")
+        .replaceAll("&&", " && ")
+        .replaceAll(">", " > ")
+        .replaceAll("\\?false:", " ? false : "),
+      "Country",
+      "Country"
+    )
   }
 
   it should "handle HAVING COUNT(DISTINCT *) only in HAVING clause not in SELECT" in {
@@ -4561,7 +4620,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": {
         |    "match_all": {}
         |  },
@@ -4599,14 +4659,17 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-      .replaceAll("==", " == ")
-      .replaceAll("&&", " && ")
-      .replaceAll(">", " > ")
-      .replaceAll("\\?false:", " ? false : ")
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("==", " == ")
+        .replaceAll("&&", " && ")
+        .replaceAll(">", " > ")
+        .replaceAll("\\?false:", " ? false : "),
+      "Country",
+      "Country"
+    )
   }
 
   it should "count documents for COUNT(DISTINCT *) and COUNT(DISTINCT _id), exactly as for COUNT(*)" in {
@@ -4634,10 +4697,14 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
   it should "keep COUNT(DISTINCT _type) the cardinality of _index" in {
     // The number of mapping types is 1: COUNT(DISTINCT _type) is not a count of documents. Each
     // request is pinned to the bytes emitted before COUNT(DISTINCT _id) became one.
-    val perCountry =
+    // TF-2c: the per-Country requests carry the NULL group of their level, a partition's too
+    val perCountry = NullGroupPins.withNullGroup(
       """{"query":{"match_all":{}},"size":0,"_source":false,"aggs":{"Country":{"terms":""" +
       """{"field":"Country","size":65536,"min_doc_count":1},""" +
-      """"aggs":{"n":{"cardinality":{"field":"_index"}}}}}}"""
+      """"aggs":{"n":{"cardinality":{"field":"_index"}}}}}}""",
+      "Country",
+      "Country"
+    )
     Seq(
       "SELECT Country, COUNT(DISTINCT _type) AS n FROM Customers GROUP BY Country" -> perCountry,
       "SELECT COUNT(DISTINCT _type) AS n FROM Customers" ->
@@ -4701,7 +4768,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": { "match_all": {} },
         |  "size": 0,
         |  "_source": false,
@@ -4714,10 +4782,13 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\""),
+      "department",
+      "department"
+    )
   }
 
   it should "translate STDDEV_SAMP(salary) to extended_stats (alias of STDDEV)" in {
@@ -4753,7 +4824,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": { "match_all": {} },
         |  "size": 0,
         |  "_source": false,
@@ -4766,10 +4838,13 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\""),
+      "department",
+      "department"
+    )
   }
 
   it should "translate VAR_SAMP(salary) to extended_stats (alias of VARIANCE)" in {
@@ -4820,7 +4895,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": { "match_all": {} },
         |  "size": 0,
         |  "_source": false,
@@ -4833,10 +4909,13 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\""),
+      "department",
+      "department"
+    )
   }
 
   it should "translate the PERCENTILE_CONT(salary, 0.95) shorthand to percentiles" in {
@@ -4848,7 +4927,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       )
     val query = select.query
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": { "match_all": {} },
         |  "size": 0,
         |  "_source": false,
@@ -4861,10 +4941,13 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\""),
+      "department",
+      "department"
+    )
   }
 
   it should "translate PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY salary) to percentiles" in {
@@ -4915,7 +4998,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     // merged percents; p95 / p99 read from p50's `values` at extraction time and
     // are returned under their own aliases.
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": { "match_all": {} },
         |  "size": 0,
         |  "_source": false,
@@ -4928,11 +5012,15 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s+", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
-    "\"percentiles\"".r.findAllIn(query).length shouldBe 1
+        .replaceAll("\\s+", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\""),
+      "department",
+      "department"
+    )
+    // ONE per copy of the level's sub-aggregations: the level's, and its NULL group's (TF-2c)
+    "\"percentiles\"".r.findAllIn(query).length shouldBe 2
   }
 
   // ── #252 / story 21.1 — quoted identifiers must not reach Elasticsearch ─────────────────────
@@ -4990,7 +5078,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": { "match_all": {} },
         |  "size": 0,
         |  "_source": false,
@@ -5000,10 +5089,13 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("\\s", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\""),
+      "category",
+      "category"
+    )
   }
 
   it should "size an aggregate-free GROUP BY from an explicit LIMIT" in {
@@ -5020,7 +5112,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{
+    NullGroupPins.withNullGuard(
+      """{
         |  "query": { "match_all": {} },
         |  "size": 0,
         |  "_source": false,
@@ -5035,10 +5128,12 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("\\s", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\""),
+      Seq("country" -> "country", "category" -> "category")
+    )
   }
 
   it should "order an aggregate-free GROUP BY by the bucket key, not by a document sort" in {
@@ -5088,7 +5183,8 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
     val query = select.query
     println(query)
     query shouldBe
-    """{
+    NullGroupPins.withNullGroup(
+      """{
         |  "query": { "match_all": {} },
         |  "size": 0,
         |  "_source": false,
@@ -5103,10 +5199,13 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |    }
         |  }
         |}""".stripMargin
-      .replaceAll("\\s", "")
-      .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
-      .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
-      .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\"")
+        .replaceAll("\\s", "")
+        .replace("NANO_OF_SECOND,0,9,true", "NANO_OF_SECOND, 0, 9, true")
+        .replace(",newDateTimeFormatterBuilder", ", new DateTimeFormatterBuilder")
+        .replace("\\\"/\\\",\\\"-\\\"", "\\\"/\\\", \\\"-\\\""),
+      "category",
+      "category"
+    )
   }
 
   it should "order buckets by the METRIC when the ordinal names an aggregate" in {

@@ -891,9 +891,16 @@ private[client] object HitReading {
             }
             if (byField.isEmpty) None else Some(hit -> byField)
         }
+    // TF-2c (D5): the order of ONE level a kept NULL group gets under a LIMIT sorts nothing here
+    // (no aggregate), so it reads no column the projection leaves out: such a statement keeps the
+    // strict projection it had, as does every statement with no order
     val strict =
       !document && schema.isDefined && !single.windowRowQuery && single.sqlAggregations.isEmpty &&
-      GroupedRowOrder.of(single).isEmpty && !fields.exists(isStar)
+      GroupedRowOrder
+        .of(single)
+        .forall(order =>
+          !order.sorts && order.offset.isEmpty && GroupedRowOrder.ofSeveralLevels(single).isEmpty
+        ) && !fields.exists(isStar)
     // `_id` when it is kept, and every inner hit the row explosion reads AFTER the scroll's
     // normalizer -- an UNNEST its WHERE filters per element included (`UnnestScope.rowExplosion`)
     val keep: Set[String] = Set(ElasticConversion.DocumentIdField) ++

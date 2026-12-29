@@ -122,11 +122,16 @@ class MinMaxValueCountEmissionSpec extends AnyFlatSpec with Matchers {
 
   it should "run a script once for the count of every aggregate of that script" in {
     val request = body("SELECT g1, MIN(n + 0) AS lo, MAX(n + 0) AS hi FROM t GROUP BY g1", es8)
-    valueCounts(request) should have size 1
+    // one count in each copy of the level's sub-aggregations: the group's and its NULL group's
+    // (TF-2c)
+    valueCounts(request) should have size 2
+    valueCounts(request).distinct should have size 1
     siblingsOf(request, "lo") shouldBe Seq("hi", "lo", "lo__value_count")
-    // the control: two expressions, two counts
-    valueCounts(body("SELECT g1, MIN(n) AS lo, MAX(n * 2) AS hi FROM t GROUP BY g1", es8)) should
-    have size 2
+    // the control: two expressions, two counts in each copy
+    val control =
+      valueCounts(body("SELECT g1, MIN(n) AS lo, MAX(n * 2) AS hi FROM t GROUP BY g1", es8))
+    control should have size 4
+    control.distinct should have size 2
   }
 
   behavior of "an AVG of a number, on Elasticsearch 8"
