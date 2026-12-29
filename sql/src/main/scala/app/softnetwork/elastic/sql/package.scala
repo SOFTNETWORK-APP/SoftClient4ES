@@ -2204,18 +2204,27 @@ package object sql {
       * then. Stating it as `metricPathKey` keeps ONE notion of metric identity across this
       * derivation and `Expression.bucketMetrics`.
       */
-    lazy val referencedAggregates: Seq[Identifier] = {
-      val fromChain = FunctionUtils.funIdentifiers(this).filter(_.isAggregation)
-      val fromCaseConditions = function.cond.Case
-        .conditionsOf(this)
-        .flatMap(_.referencedIdentifiers)
-        .flatMap(id => if (id.isAggregation) Seq(id) else id.referencedAggregates)
+    lazy val referencedAggregates: Seq[Identifier] =
       // Deduplicated by [[metricPathKey]] -- the SAME key `Expression.bucketMetrics` dedups by,
       // so the two cannot disagree about what "the same metric" means.
-      (fromChain ++ fromCaseConditions).foldLeft(Seq.empty[Identifier]) { (acc, id) =>
+      referencedAggregatesWalk.foldLeft(Seq.empty[Identifier]) { (acc, id) =>
         if (acc.exists(_.metricPathKey == id.metricPathKey)) acc else acc :+ id
       }
-    }
+
+    /** The walk behind [[referencedAggregates]], before its deduplication: every aggregate this
+      * identifier references, in walk order -- its chain and the arguments of every function in it
+      * first, then a `CASE`'s `WHEN` conditions, each read the same way. ONE walk, two readers: the
+      * memo deduplicates it by metric identity; a rule that asks only WHETHER an aggregate (of some
+      * kind) is there reads it directly and stops at the first answer (TF-2b R4), so it never
+      * derives the metric names the deduplication compares.
+      */
+    def referencedAggregatesWalk: Iterator[Identifier] =
+      FunctionUtils.funIdentifiers(this).iterator.filter(_.isAggregation) ++
+      function.cond.Case
+        .conditionsOf(this)
+        .iterator
+        .flatMap(_.referencedIdentifiers)
+        .flatMap(id => if (id.isAggregation) Iterator.single(id) else id.referencedAggregatesWalk)
 
     /** The aggregations a bucket pipeline reading THIS identifier addresses, in order -- the ONE
       * derivation behind `Criteria.bucketMetrics` (what `buckets_path` publishes and a view's pivot
@@ -2815,7 +2824,10 @@ package object sql {
 
     def hasWindow: Boolean = windows.nonEmpty
 
-    def isWindowing: Boolean = windows.exists(_.partitionBy.nonEmpty)
+    /** Whether this identifier's window is one (TF-2b D4): `WindowFunction.isWindowing`, the ONE
+      * definition (#292), never a second reading of the partition.
+      */
+    def isWindowing: Boolean = windows.exists(_.isWindowing)
 
     def painlessScriptRequired: Boolean = functions.nonEmpty && !hasAggregation && bucket.isEmpty
 

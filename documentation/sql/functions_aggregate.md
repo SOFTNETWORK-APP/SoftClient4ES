@@ -338,15 +338,20 @@ GROUP BY category
 ORDER BY inventory_value DESC;
 ```
 
-**3. Running total (with window function):**
+**3. Totals beside each row (with window function):**
 ```sql
 SELECT 
   order_date,
   amount,
-  SUM(amount) OVER (ORDER BY order_date) AS running_total
+  SUM(amount) OVER () AS grand_total,
+  SUM(amount) OVER (PARTITION BY customer_id) AS customer_total
 FROM orders
 ORDER BY order_date;
 ```
+
+`SUM(...) OVER ()` repeats the whole result's total on every row, `OVER (PARTITION BY ...)` its
+partition's. A running total (`SUM(amount) OVER (ORDER BY order_date)`) is not computed: an `ORDER BY`
+inside a `SUM` window is refused with a `400` (*since `0.26.0`*; it used to be ignored silently).
 
 ---
 

@@ -821,6 +821,10 @@ class HelpCorpusSpec extends AnyFlatSpec with Matchers {
     //     `SingleSearch` (or a `MultiSearch` for a `UNION ALL` outer), both already enumerated.
     // Both facts are re-checked mechanically by the superset assertion below and by this file's
     // parser -> doc gate, which stays green with no new document.
+    // `unorderedBody` (a SELECT whose order nobody can see: a derived, CTE or WHERE-subquery body,
+    // the SELECT of INSERT ... AS and of CTAS) is `searchStatement ^^ SingleSearch.unordered`,
+    // typed `SearchStatement`: it maps a `SingleSearch` to a `SingleSearch` and a `MultiSearch` to
+    // a `MultiSearch`, both already enumerated, so it names no new statement leaf either.
     val expectedAbstract =
       Set(
         "statement",
@@ -831,6 +835,7 @@ class HelpCorpusSpec extends AnyFlatSpec with Matchers {
         "derivedTableBodyInner",
         "cteBody",
         "withQuery",
+        "unorderedBody",
         "app$softnetwork$elastic$sql$parser$WhereParser$$subqueryBody"
       )
     withClue(

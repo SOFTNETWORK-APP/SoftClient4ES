@@ -189,9 +189,9 @@ class RowRouteSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
     "SELECT COUNT(*) OVER (PARTITION BY g) AS cg FROM rr_t" -> None,
     "SELECT g, MAX(d) AS m, DATEDIFF(MAX(d) OVER (), '2024-01-01') AS x FROM rr_t GROUP BY g" ->
     None,
-    // the R4 shapes (D10): fields projected, no LIMIT -- paged, as the query
-    "SELECT a, MAX(a) AS m FROM rr_t"      -> Some(RowRoute.Paged),
-    "SELECT c FROM rr_t ORDER BY COUNT(*)" -> Some(RowRoute.Paged),
+    // a whole-result window beside a column: a window row statement like any other
+    "SELECT id, COUNT(*) OVER () AS c FROM rr_t"       -> Some(RowRoute.Paged),
+    "SELECT id, MAX(n) OVER () AS m FROM rr_t LIMIT 3" -> Some(RowRoute.WindowSearch),
     // UNNEST, with and without an element WHERE
     "SELECT t.id, ch.name FROM rr_t AS t JOIN UNNEST(t.children) AS ch"                -> None,
     "SELECT t.id, ch.name FROM rr_t AS t JOIN UNNEST(t.children) AS ch WHERE ch.q > 1" -> None,
@@ -247,6 +247,25 @@ class RowRouteSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
     Seq(None, Some(Limit(10000, None)), Some(Limit(10001, None)), Some(Limit(0, None))).foreach {
       limit =>
         RowRoute.requiresScrollPaging(limit) shouldBe oldRequiresScrollPaging(limit)
+    }
+  }
+
+  it should "never reach a route for a plain aggregate beside a column, nor a row-varying window sort" in {
+    // the two shapes population R used to route as paged queries: refused by the parser now
+    Seq("SELECT a, MAX(a) AS m FROM rr_t", "SELECT c FROM rr_t ORDER BY COUNT(*)").foreach { sql =>
+      withClue(s"[$sql] ") {
+        val select = SelectStatement(sql)
+        select.statement shouldBe None
+        select.parseError.getOrElse("") should include("cannot be selected beside the aggregate")
+      }
+    }
+    // a window whose value varies by row, written only in ORDER BY: refused before any request
+    val sorted = parsed("SELECT c FROM rr_t ORDER BY SUM(n) OVER (PARTITION BY g)")
+    client().resolveWithSchema(sorted) match {
+      case ElasticSuccess(resolved) => fail(s"expected a refusal, got ${resolved.sql}")
+      case failure =>
+        failure.error.map(_.statusCode) shouldBe Some(Some(400))
+        failure.error.map(_.message).getOrElse("") should include("cannot be a sort key")
     }
   }
 

@@ -496,10 +496,11 @@ class CoreDqlExtension extends ExtensionSpi {
                 // `QueryStructured`; it does not. `DqlRouterExecutor` routes a `SingleSearch` on
                 // `RowRoute.streams` (no LIMIT, fields projected), and `fields` is empty only
                 // under GROUP BY or windowing — so a leg that is NOT row-shaped, carries no LIMIT
-                // and projects fields (`SELECT amount, MAX(amount) AS m FROM r`, `SELECT category
-                // FROM l ORDER BY COUNT(*)`) is answered as `QueryStream(api.scroll(single))`.
-                // The arm is what keeps those statements working; the pin below it now uses one of
-                // those two shapes, so it fails for the reason it names.
+                // and projects fields (a calculation over a window beside a column, `SELECT amount,
+                // COUNT(*) OVER () * 2 AS m FROM r`: no top-level window, an aggregation kept) is
+                // answered as `QueryStream(api.scroll(single))`. A column beside a plain aggregate,
+                // or ordered by one, with no GROUP BY no longer gets here: the parser refuses it.
+                // The pin below the arm uses that shape, so it fails for the reason it names.
                 case ElasticSuccess(q: QueryStream) =>
                   q.stream.map(_._1).take(probe).runWith(Sink.seq).map { rows =>
                     ElasticResult.success(keep(rows))
@@ -543,9 +544,10 @@ class CoreDqlExtension extends ExtensionSpi {
     * what "never paged, never materialised beyond a row" means here. So exactly the shape that
     * would otherwise scroll — no `LIMIT` of its own, fields projected — is given `LIMIT 1` and
     * becomes a one-shot `"size": 1` request. That covers a plain row leg AND the
-    * aggregation-BEARING-but-not-grouped shape (`SELECT amount, MAX(amount) AS m FROM y`, whose
-    * `fields` is `List(amount)` because `fields` drops the aggregates), which `SearchExecutor`
-    * answers as `QueryStream(api.scroll(…))` — MEASURED: a `returnsRows` gate left it SCROLLED.
+    * aggregation-BEARING-but-not-grouped shape (`SELECT amount, COUNT(*) OVER () * 2 AS m FROM y`,
+    * whose `fields` is `List(amount)` because `fields` drops the calculation over the window),
+    * which `SearchExecutor` answers as `QueryStream(api.scroll(…))` — MEASURED: a `returnsRows`
+    * gate left it SCROLLED.
     *
     * Everything else is executed AS ITSELF, and neither case reaches a scroll:
     *

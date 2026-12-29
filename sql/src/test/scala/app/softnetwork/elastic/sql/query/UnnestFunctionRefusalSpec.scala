@@ -396,6 +396,8 @@ class UnnestFunctionRefusalSpec extends AnyFlatSpec with Matchers {
       s"SELECT id, i.k AS k, UPPER(i.s) AS c, SUM(i.n) OVER (PARTITION BY id) AS tot $u LIMIT 100",
       s"SELECT id, YEAR(i.d) AS y, ROW_NUMBER() OVER (PARTITION BY id ORDER BY i.n) AS rn $u",
       s"SELECT UPPER(i.s) AS c, SUM(i.n) OVER (PARTITION BY id) AS tot $u",
+      // a whole-result window is a window too: its row query carries the projection
+      s"SELECT id, UPPER(i.s) AS c, SUM(i.n) OVER () AS tot $u",
       // a window argument with no nested carrier: its aggregation reads the parent (0.0 at RUN)
       s"SELECT id, i.k AS k, SUM(ABS(i.n)) OVER (PARTITION BY id) AS tot $u"
     ).foreach { sql =>
@@ -411,12 +413,13 @@ class UnnestFunctionRefusalSpec extends AnyFlatSpec with Matchers {
       s"SELECT id, i.k AS k, SUM(i.n) OVER (PARTITION BY id) AS tot $u",
       s"SELECT id, i.k AS k, SUM(i.n * 1) OVER (PARTITION BY t.id) AS tot $u",
       // a PARENT function beside a window: the row query reads the parent, where it is visible
-      s"SELECT id, i.k AS k, UPPER(t.name) AS c, SUM(i.n) OVER (PARTITION BY id) AS tot $u",
-      // beside a whole-table aggregate the statement is aggregation-shaped: the function is not
-      // evaluated at all, on a flat index alike (recorded, not this rule's)
-      s"SELECT UPPER(i.s) AS c, COUNT(*) AS n $u",
-      s"SELECT id, UPPER(i.s) AS c, SUM(i.n) OVER () AS tot $u"
+      s"SELECT id, i.k AS k, UPPER(t.name) AS c, SUM(i.n) OVER (PARTITION BY id) AS tot $u"
     ).foreach(sql => withClue(s"[$sql] ")(verdict(sql) shouldBe Right(None)))
+    // beside a plain whole-table aggregate, with no GROUP BY, the projection has no value for the
+    // whole table: refused by the aggregate rule before this one is asked, on a flat index alike
+    verdict(s"SELECT UPPER(i.s) AS c, COUNT(*) AS n $u").swap.toOption.getOrElse("") should include(
+      "cannot be selected beside the aggregate"
+    )
   }
 
   it should "refuse a WHERE condition evaluated per element that reads a PARENT column" in {

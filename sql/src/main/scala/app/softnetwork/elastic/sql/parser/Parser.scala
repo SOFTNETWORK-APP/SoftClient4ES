@@ -100,7 +100,21 @@ object Parser
             "TOP and LIMIT both bound the number of rows -- use one of them, not both. TOP " +
             "carries no OFFSET, so paging needs the LIMIT n OFFSET m spelling"
           )
-        else success(SingleSearch(s, f, w, g, h, o, t.orElse(l), onConflict = oc).update())
+        else
+          success(
+            SingleSearch(
+              s,
+              f,
+              w,
+              g,
+              h,
+              // TF-2b (D11) -- a sort that is, or names, a window of one value per result row
+              // orders nothing: dropped here, the one construction, so every reader sees one AST
+              SingleSearch.withoutWholeResultSorts(s, o),
+              t.orElse(l),
+              onConflict = oc
+            ).update()
+          )
     }
   }
 
@@ -537,7 +551,7 @@ object Parser
   lazy val createOrReplaceTable: PackratParser[CreateTable] =
     (keyword("CREATE") ~ keyword("OR") ~ keyword("REPLACE") ~ keyword(
       "TABLE"
-    )) ~ identRef ~ (columnsWithPartitionBy | (keyword("AS") ~> searchStatement)) ^^ {
+    )) ~ identRef ~ (columnsWithPartitionBy | (keyword("AS") ~> unorderedBody)) ^^ {
       case _ ~ name ~ lr =>
         lr match {
           case (
@@ -572,7 +586,7 @@ object Parser
       "TABLE"
     )) ~ ifNotExists ~ identRef ~ (columnsWithPartitionBy | (keyword(
       "AS"
-    ) ~> searchStatement)) ^^ { case _ ~ ine ~ name ~ lr =>
+    ) ~> unorderedBody)) ^^ { case _ ~ ine ~ name ~ lr =>
       lr match {
         case (
               cols: List[Column],
@@ -1441,7 +1455,17 @@ object Parser
     * `FromlessSelect`; their common supertype is `DqlStatement`.
     */
   override lazy val derivedTableBodyInner: PackratParser[DqlStatement] =
-    (searchStatement: PackratParser[DqlStatement]) | fromlessSelect
+    (unorderedBody: PackratParser[DqlStatement]) | fromlessSelect
+
+  /** TF-2b (NF-1) -- a SELECT whose rows' order nobody can see: the body of a derived table, of a
+    * CTE and of a WHERE subquery ([[derivedTableBodyInner]]), and the SELECT of `INSERT INTO ...
+    * AS` and of `CREATE [OR REPLACE] TABLE ... AS`. A window varying by row as its sort key, with
+    * no LIMIT, is dropped here ([[SingleSearch.unordered]]): it orders nothing, where the same key
+    * at the top of a statement is refused before any request (A-11). Every other statement keeps
+    * its very AST.
+    */
+  lazy val unorderedBody: PackratParser[SearchStatement] =
+    searchStatement ^^ SingleSearch.unordered
 
   /** Story 22.5 — the NAME of a CTE: ONE part, bare or quoted (`identRef` normalises a single bare
     * part to `parts = Nil`, so `WITH "My CTE" AS (…)` and `WITH my_cte AS (…)` spell exactly what
@@ -1615,7 +1639,7 @@ object Parser
       lparen ~> repsep(identName, comma) <~ rparen
     ) ~
     ((keyword("VALUES") ~> rows) ^^ { vs => Right(vs) }
-    | keyword("AS").? ~> searchStatement ^^ { q => Left(q) }) ~ opt(onConflict) ^^ {
+    | keyword("AS").? ~> unorderedBody ^^ { q => Left(q) }) ~ opt(onConflict) ^^ {
       case _ ~ table ~ colsOpt ~ vals ~ conflict =>
         conflict match {
           case Some(c) => Insert(table._1, colsOpt.getOrElse(Nil), vals, Some(c), parts = table._2)

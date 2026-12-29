@@ -996,7 +996,9 @@ package object query {
       * call, the operand): the SELECT list, WHERE, HAVING and ORDER BY ([[scriptedExpressions]]),
       * at any depth of each. Read by the window rule in `validate()`.
       *
-      * A window function written `OVER ()` partitions and orders nothing: it IS its aggregate.
+      * A metric aggregate written `OVER ()` is such a window too (TF-2b D2): its value is computed
+      * by the window aggregation and merged into every row, so a call over it has no group to run
+      * in either.
       */
     private[query] lazy val dateDiffOverWindow: Option[(Identifier, Identifier)] =
       scriptedExpressions.iterator
@@ -1009,6 +1011,136 @@ package object query {
             })
         }
         .collectFirst { case found => found }
+
+    /** TF-2b (D6, R4; D-TF-6) -- the refusal of a PLAIN aggregate selected beside a column with no
+      * GROUP BY (`SELECT id, SUM(n) AS s FROM t`), or `None`.
+      *
+      * Standard SQL has no such statement -- the aggregate is one value of the whole table, the
+      * column one value per row, and DuckDB refuses it -- and the engine answered it two silent
+      * ways: a NULL beside an internal key (`sum#s`) on Elasticsearch 7+, the whole table's value
+      * on every row on 6.8 (`jsonToRows` Case 4). It fires when all hold:
+      *   - no GROUP BY;
+      *   - a SELECT item or an ORDER BY key holds, at any depth (`Identifier.referencedAggregates`,
+      *     #389: inside COALESCE, CASE, arithmetic), an aggregate that is not a window
+      *     (`isWindowing`, the one predicate, #292) -- never `hasAggregation` (blind inside a
+      *     function's arguments), never `hasOver` (LAST_VALUE without OVER is a window,
+      *     documented), never `hasWindow` (every metric aggregate is a `WindowFunction`);
+      *   - some SELECT item holds no aggregate (`*` included) and reads a row value
+      *     ([[SingleSearch.readsRowValue]]): an item naming no column and no row-variant value -- a
+      *     literal, `CURRENT_DATE`, `1 + 1` -- is excused (A-3's fallback, T0-13: arrow's JOIN
+      *     planner answers those statements right through DuckDB). An item holding only windows is
+      *     neither kind (R4f, LV0).
+      *
+      * Each SELECT item and ORDER BY key is read by [[SingleSearch.firstPlainAggregate]], which
+      * decides the common items -- a column, one aggregate over a column, a window included --
+      * without walking them (COST AC10 f).
+      */
+    private[query] lazy val plainAggregateBesideRows: Option[String] =
+      if (groupBy.isDefined) None
+      else
+        select.fields.iterator
+          .map(f => SingleSearch.firstPlainAggregate(f.identifier))
+          .collectFirst { case Some(aggregate) => aggregate }
+          .orElse(
+            orderBy.flatMap(
+              _.sorts.iterator
+                .map(s => SingleSearch.firstPlainAggregate(s.field))
+                .collectFirst { case Some(aggregate) => aggregate }
+            )
+          )
+          .flatMap { aggregate =>
+            val columns = select.fields.filter { f =>
+              val id = f.identifier
+              if (id.functions.isEmpty) id.name.nonEmpty
+              else
+                !id.isAggregation && !id.referencedAggregatesWalk.hasNext &&
+                SingleSearch.readsRowValue(id)
+            }
+            if (columns.isEmpty) None
+            else {
+              val named = aggregate.sql
+              Some(
+                s"Non-aggregated fields ${columns.map(_.sql).mkString(", ")} cannot be selected " +
+                s"beside the aggregate $named without GROUP BY: add a GROUP BY, or write " +
+                s"the aggregate as a window ($named OVER ())"
+              )
+            }
+          }
+
+    /** TF-2b (A-11, lead 12-28) -- the refusal of an ORDER BY key that IS a window function whose
+      * value varies by row (a partitioned aggregate or FIRST_VALUE, LAST_VALUE, ARRAY_AGG, a
+      * ranking), with no GROUP BY: `SELECT id FROM t ORDER BY SUM(n) OVER (PARTITION BY pz)`,
+      * selected or not -- the window written again in ORDER BY, or its position (`ORDER BY 2`,
+      * which `FieldSort.update` resolves to the selected window before this is read).
+      *
+      * Such a key is computed by no row the engine reads: it became an auxiliary aggregation, no
+      * sort was sent and the rows came back in index order beside a whole-table value (`jsonToRows`
+      * Case 4, now the internal error that guards UNENUMERATED producers). A SELECTED window gives
+      * no exception: its per-row value is joined onto the rows AFTER Elasticsearch has paged and
+      * sorted them, so the sort cannot read it either. A key constant over the result is dropped by
+      * the parser instead ([[SingleSearch.withoutWholeResultSorts]]). The alias of a selected
+      * window (`ORDER BY s`) holds no window: Elasticsearch refuses the sort on a field it does not
+      * hold, with its own 400 (out of family, recorded).
+      *
+      * Raised by core where it runs a statement on Elasticsearch, before any request -- NEVER in
+      * `validate()`: arrow's JOIN planner parses with the validated parser and answers the JOIN
+      * form through DuckDB. A body whose order nobody can see -- a write's SELECT, a derived
+      * table's, a CTE's, a WHERE subquery's, with no LIMIT -- never reaches it with such a key: the
+      * parser drops the key there ([[withoutRowVaryingWindowSorts]]).
+      *
+      * Read on EVERY statement core runs on Elasticsearch, so a `def` (no lazy-val initialisation
+      * per statement; one reader).
+      */
+    def rowVaryingWindowSort: Option[String] =
+      orderBy match {
+        case Some(ob) =>
+          ob.sorts
+            .find(isRowVaryingWindowKey)
+            .map(sort =>
+              s"ORDER BY ${sort.field.sql} is not supported: a window function whose value " +
+              "varies by row cannot be a sort key. Remove it from ORDER BY."
+            )
+        case None => None
+      }
+
+    /** TF-2b (A-11, NF-1) -- whether `sort` is a window function whose value varies by row, as a
+      * sort key of this statement with no GROUP BY: the window written in ORDER BY, or a selected
+      * one named by its position (`FieldSort.update` resolves `ORDER BY 2` to the item first). A
+      * window over the whole result never gets here (the parser dropped it,
+      * [[SingleSearch.withoutWholeResultSorts]]), and the alias of a selected window holds no
+      * function (OB1: Elasticsearch's own 400).
+      *
+      * The ONE predicate (#292) of the refusal ([[rowVaryingWindowSort]]) and of the drop where no
+      * order can be seen ([[withoutRowVaryingWindowSorts]]). A key with no function -- a column,
+      * the usual sort key -- is decided by one field read, without initialising its `windows` memo.
+      */
+    private def isRowVaryingWindowKey(sort: FieldSort): Boolean =
+      groupBy.isEmpty && sort.field.functions.nonEmpty && sort.field.isWindowing
+
+    /** TF-2b (NF-1) -- this statement as a BODY whose rows' order nobody can see: without each sort
+      * key A-11 refuses ([[isRowVaryingWindowKey]]), an ORDER BY left empty being `None`; `this`
+      * when it has none, or when it has a LIMIT (OFFSET and TOP included), whose rows depend on the
+      * order.
+      *
+      * The parser applies it where it builds such a body ([[SingleSearch.unordered]]): the SELECT
+      * of `INSERT INTO ... AS SELECT` and of `CREATE [OR REPLACE] TABLE ... AS SELECT` (its rows
+      * are written as documents, a set), and the body of a derived table, of a CTE and of a WHERE
+      * subquery (the statement around it reads its rows as a relation, in no order). There the key
+      * orders nothing anyone can see, so dropping it is exact: the body answers what it answers
+      * with no ORDER BY. A-11's refusal there turned writes that stored the right rows into a 400
+      * (a CTAS sorted by `ROW_NUMBER()`), and keeping the key is no answer either: it becomes an
+      * auxiliary aggregation (an extra `sum#s` column written, or `jsonToRows` Case 4). Dropped at
+      * parse, before a CTAS renders its SELECT again as `INSERT INTO t AS <select>`, so the
+      * position form (`ORDER BY 3`, rendered as the window's alias) is gone from that text too. The
+      * statement's own ORDER BY, at the top, is still refused (A-11).
+      */
+    def withoutRowVaryingWindowSorts: SingleSearch =
+      orderBy match {
+        case Some(ob) if limit.isEmpty && ob.sorts.exists(isRowVaryingWindowKey) =>
+          val kept = ob.sorts.filterNot(isRowVaryingWindowKey)
+          this.copy(orderBy = if (kept.isEmpty) None else Some(ob.copy(sorts = kept)))
+        case _ => this
+      }
 
     /** This statement with `original` resolved as its WHERE, against this statement ([[update]]).
       *
@@ -3649,6 +3781,9 @@ package object query {
             case _ => Right(())
           }
         }
+        // TF-2b (R4, D6) -- a plain aggregate beside a column without GROUP BY: AFTER the HAVING
+        // rule, which keeps its own message for the HAVING form (R4q)
+        _ <- plainAggregateBesideRows.map(Left(_)).getOrElse(Right(()))
         _ <- {
           // NULLS FIRST / NULLS LAST cannot be honored when the query is an
           // aggregation / GROUP BY query: Elasticsearch terms aggregations have
@@ -3893,6 +4028,130 @@ package object query {
           }
         case _ => false
       })
+
+    /** TF-2b -- every identifier `identifier` reads, at any depth: itself, the arguments of every
+      * function in it (`FunctionUtils.funIdentifiers`) and the conditions of every CASE in it
+      * (`Case.conditionsOf`, which `funIdentifiers` does not see), each read the same way.
+      */
+    private def readOperands(identifier: Identifier): Seq[Identifier] =
+      FunctionUtils.funIdentifiers(identifier) ++
+      Case.conditionsOf(identifier).flatMap(_.referencedIdentifiers).flatMap(readOperands)
+
+    /** A value that varies by row or is not bound when the statement is translated: a `?`, RANDOM,
+      * `_id`, the ingest time (the members [[isRowInvariantLiteral]] keeps out on purpose).
+      */
+    private def rowVariantValue(f: function.Function): Boolean =
+      f match {
+        case ParamValue | RandomValue | IdValue | IngestTimestampValue => true
+        case _                                                         => false
+      }
+
+    /** TF-2b -- whether `identifier` reads only the columns `columns` accepts and no row-variant
+      * value: ONE walk for the two rules that ask it (#292) --
+      *   - R4's excusal ([[readsRowValue]], A-3's fallback): an item reading no column and no
+      *     row-variant value is one value per statement;
+      *   - R3's inert ORDER BY (A-2, T0-14): a window key reading only its plain PARTITION BY
+      *     columns is constant in its partition.
+      */
+    def readsOnly(identifier: Identifier, columns: String => Boolean): Boolean =
+      readOperands(identifier).forall { operand =>
+        (operand.name.isEmpty || columns(operand.name)) &&
+        !operand.functions.exists(rowVariantValue)
+      }
+
+    /** TF-2b (R4, A-3's fallback) -- whether `identifier` reads a column (`*` included) or a
+      * row-variant value. Its complement -- a literal, `CURRENT_DATE`, `1 + 1`, `CAST(1 AS INT)`,
+      * `UPPER('x')` -- is one value per statement, which R4 excuses beside an aggregate.
+      */
+    def readsRowValue(identifier: Identifier): Boolean = !readsOnly(identifier, _ => false)
+
+    /** TF-2b (R4) -- whether `id`'s own aggregate is a plain one: an aggregate that is not a window
+      * (`isWindowing`, the one predicate, #292).
+      */
+    private[query] def isPlainAggregate(id: Identifier): Boolean =
+      id.aggregateFunction.exists(!_.isWindowing)
+
+    /** TF-2b (R4) -- the first plain aggregate ([[isPlainAggregate]]) `id` holds at any depth, or
+      * `None`: what the walk behind `referencedAggregates` (`Identifier.referencedAggregatesWalk`)
+      * finds first, its common shapes decided without the walk (COST AC10 f), each exactly:
+      *   - an item with no function is a column, `*` or nothing: it holds no aggregate;
+      *   - an item whose chain is ONE aggregate over a column with no function (`SUM(n)`, `COUNT(*)
+      *     OVER ()`, `SUM(n) OVER (PARTITION BY pz)`): its walk yields the item itself and that
+      *     column (`FunctionUtils.funIdentifiers`), which has no function and so no aggregate, and
+      *     no CASE condition (the chain holds no CASE). The item is a plain aggregate iff its
+      *     aggregate is not a window; a window item is decided by one test, never walked;
+      *   - any other item whose own aggregate is plain: the walk yields the item itself first.
+      *     Every other item reads the walk and stops at its first plain aggregate, so it never
+      *     derives the metric names `referencedAggregates`' deduplication compares. A unit spec
+      *     pins every shape decided without the walk to the walk's own answer: a change to the walk
+      *     that this reading does not follow fails there.
+      */
+    private[query] def firstPlainAggregate(id: Identifier): Option[Identifier] =
+      id.functions match {
+        case Nil => None
+        case (aggregate: WindowFunction) :: Nil if aggregate.identifier.functions.isEmpty =>
+          if (aggregate.isWindowing) None else Some(id)
+        case _ =>
+          if (isPlainAggregate(id)) Some(id)
+          else id.referencedAggregatesWalk.find(isPlainAggregate)
+      }
+
+    /** TF-2b (D11, A-1) -- `orderBy` without each sort that is, or names, a window answering one
+      * value on every row of the result (`WindowFunction.wholeResult`: a metric aggregate with
+      * `OVER ()`, FIRST_VALUE with no PARTITION BY): such a key orders nothing, so dropping it is
+      * exact (`ORDER BY c, id` IS `ORDER BY id`); an ORDER BY left empty is `None`.
+      *
+      * A sort names a SELECT item by its explicit alias (a bare name, no function) or by its
+      * position (`Bucket.ordinalOf` / `Bucket.selectItem`, the ONE definition of "position n"). The
+      * explicit alias, never `Field.outputName`: an UN-aliased window's output name is the column
+      * it reads (`SUM(n) OVER ()` -> `n`), so `ORDER BY n` -- a sort on the column -- was dropped
+      * as if it named the window, and the rows came back unsorted (200, no warning). An un-aliased
+      * window is still dropped when the sort IS the window or names its position. Applied by the
+      * parser where the statement is built (`Parser.single`), so every reader of `orderBy` -- the
+      * auxiliary aggregations, both bridges' sort arm, `withoutWindows`, `GroupedRowOrder`, the
+      * render -- sees one AST (#292). Without it the window became an auxiliary aggregation with no
+      * sort sent, or a sort on a field nobody holds (OB1's cause). A partitioned window,
+      * LAST_VALUE, ARRAY_AGG, a ranking and a window in a calculation vary by row and are kept.
+      */
+    def withoutWholeResultSorts(select: Select, orderBy: Option[OrderBy]): Option[OrderBy] =
+      orderBy.flatMap { ob =>
+        def wholeResult(id: Identifier): Boolean = id.windows.exists(_.wholeResult)
+        // a key that NAMES an item (alias, position) can only name such a window when the SELECT
+        // list holds one: usually it does not, and the key is decided without reading any name
+        lazy val selectsWholeResult = select.fields.exists(f => wholeResult(f.identifier))
+        def constant(sort: FieldSort): Boolean =
+          wholeResult(sort.field) || (selectsWholeResult && (Bucket.ordinalOf(sort.field) match {
+            case Some(position) =>
+              Bucket.selectItem(position, select.fields).exists(f => wholeResult(f.identifier))
+            case None =>
+              sort.field.functions.isEmpty && sort.field.name.nonEmpty &&
+                select.fields.exists(f =>
+                  wholeResult(f.identifier) && f.fieldAlias.exists(_.alias == sort.field.name)
+                )
+          }))
+        if (!ob.sorts.exists(constant)) Some(ob)
+        else {
+          val kept = ob.sorts.filterNot(constant)
+          if (kept.isEmpty) None else Some(ob.copy(sorts = kept))
+        }
+      }
+
+    /** TF-2b (NF-1) -- `body` as the parser builds a body whose rows' order nobody can see (the
+      * SELECT of a write, the body of a derived table, a CTE or a WHERE subquery): each SELECT of
+      * it without the row-varying window sort keys its order would need
+      * ([[SingleSearch.withoutRowVaryingWindowSorts]]), each branch of a set operation alike (such
+      * a body is a relation as a whole). `body` itself when nothing is dropped: every other
+      * statement keeps its very AST.
+      */
+    def unordered(body: SearchStatement): SearchStatement =
+      body match {
+        case single: SingleSearch => single.withoutRowVaryingWindowSorts
+        case multi: MultiSearch =>
+          val requests = multi.requests.map(_.withoutRowVaryingWindowSorts)
+          if (requests.corresponds(multi.requests)(_ eq _)) multi
+          else multi.copy(requests = requests)
+        case other => other
+      }
   }
 
   /** Two or more `SELECT` branches combined by set operators (story 22.6; before it, `UNION ALL`

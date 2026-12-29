@@ -213,6 +213,16 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
       return ElasticResult.failure(
         RelationalClosureGuard.rejection(single, operation = "search")
       )
+    // TF-2b (A-11) -- a sort key that is a window varying by row is computed by no row read here:
+    // refused by name on every direct-API path, before any request (never in `validate()`, so
+    // arrow's JOIN planner keeps DuckDB's answer for the JOIN form)
+    single.rowVaryingWindowSort match {
+      case Some(reason) =>
+        return ElasticResult.failure(
+          ElasticError(message = reason, statusCode = Some(400), operation = Some("search"))
+        )
+      case None =>
+    }
     // Story 22.2 — PHASE ONE. Every UNCORRELATED WHERE subquery is executed and its predicate is
     // rewritten into the literal form Elasticsearch already runs (`terms` / a literal comparison /
     // `match_all` / `match_none`) BEFORE the schema attach and the temporal resolution below, so
@@ -1147,7 +1157,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     searchTree(elasticQuery) match {
       case ElasticSuccess(response) =>
         val aggs = toClientAggregations(aggregations)
-        ElasticResult.fromTry(
+        parsedRows(
           parseResponseTree(
             response,
             fieldAliases,
@@ -1189,6 +1199,17 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     }
 
   }
+
+  /** TF-2b (D8) -- the rows a response was read to, as a result: a failure the reading raised with
+    * a message and a status of its own (an [[ElasticError]]: the internal error of a statement's
+    * mixed response, `ElasticConversion.mixedRowsRefusal`) keeps them; any other failure is
+    * `ElasticResult.fromTry`'s, as before.
+    */
+  private def parsedRows[T](parsed: Try[T]): ElasticResult[T] =
+    parsed match {
+      case scala.util.Failure(named: ElasticError) => ElasticFailure(named)
+      case other                                   => ElasticResult.fromTry(other)
+    }
 
   /** The response of ONE search, as Elasticsearch answers it: the body validated, a failed shard a
     * failure (`failedShardsAsFailure`), each error mapped as every search maps it. The one
@@ -1301,7 +1322,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
           s"✅ Successfully executed multi-search for query \n$elasticQueries"
         )
         val aggs = toClientAggregations(aggregations)
-        ElasticResult.fromTry(
+        parsedRows(
           parseResponseTree(
             response,
             fieldAliases,
@@ -1478,7 +1499,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
             s"✅ Successfully executed asynchronous search for query \n$elasticQuery\nin indices '$indices'"
           )
           val aggs = toClientAggregations(aggregations)
-          ElasticResult.fromTry(
+          parsedRows(
             parseResponseTree(
               response,
               fieldAliases,
@@ -1607,7 +1628,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
             s"✅ Successfully executed asynchronous multi-search for query \n$elasticQueries"
           )
           val aggs = toClientAggregations(aggregations)
-          ElasticResult.fromTry(
+          parsedRows(
             parseResponseTree(
               response,
               fieldAliases,

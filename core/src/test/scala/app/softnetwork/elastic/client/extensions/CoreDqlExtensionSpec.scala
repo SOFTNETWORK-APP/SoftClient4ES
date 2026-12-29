@@ -1215,22 +1215,35 @@ class CoreDqlExtensionSpec extends AnyFlatSpec with Matchers {
   }
 
   /** 🔴 "A leg the budget cannot pay for is never SCROLLED", on the shape a `returnsRows` test
-    * cannot see. `SELECT amount, MAX(amount) AS m FROM y` is NOT row-shaped, carries no LIMIT and
-    * projects fields, so `SearchExecutor` answers it as `QueryStream(api.scroll(single))` — the
-    * probe has to bound it or it opens a scroll on a leg the budget already refused. The gate is
-    * `SearchExecutor`'s own predicate for exactly that reason.
+    * cannot see. `SELECT amount, COUNT(*) OVER () * 2 AS m FROM y` is NOT row-shaped (a window
+    * inside a calculation is no top-level window: the statement keeps an aggregation and is no
+    * window row query), carries no LIMIT and projects fields, so `SearchExecutor` answers it as
+    * `QueryStream(api.scroll(single))` — the probe has to bound it or it opens a scroll on a leg
+    * the budget already refused. The gate is `SearchExecutor`'s own predicate for exactly that
+    * reason.
+    *
+    * The shape that stood here before, a column beside a plain aggregate with no GROUP BY (`SELECT
+    * amount, MAX(amount) AS m FROM y`), is refused by the parser now; a window written only in
+    * ORDER BY whose value varies by row is refused at the UNION ALL seam. A calculation over a
+    * window beside a column is the class that still reaches this arm: Elasticsearch answers it with
+    * a 400 today (its `bucket_script` sits outside any aggregation), and the stub serves rows,
+    * which is what makes the bound observable.
     */
   it should "bound an aggregation-BEARING dropped leg too, never scrolling it" in {
     val client = new PerLegRowsClient(Seq(5, 3))
     val res = runWith(
-      "SELECT amount, category FROM x UNION ALL SELECT amount, MAX(amount) AS m FROM y",
+      "SELECT amount, category FROM x UNION ALL SELECT amount, COUNT(*) OVER () * 2 AS m FROM y",
       Quota.Community.copy(maxQueryResults = Some(5)),
       client
     )
     res shouldBe a[ElasticSuccess[_]]
     // leg 1 spent the budget and is the ONLY scroll; leg 2 was probed one-shot, bounded to a row
     client.scrolls.map(_._1.sql) shouldBe Seq("SELECT amount, category FROM x")
-    client.executed.map(_.sql) shouldBe Seq("SELECT amount, MAX(amount) AS m FROM y LIMIT 1")
+    client.executed.map(_.sql) should have size 1
+    // the leg as written -- its window keeps its OVER in the render -- with LIMIT 1
+    client.executed.head.sql should startWith("SELECT amount, ")
+    client.executed.head.sql should include("COUNT(*) OVER ()")
+    client.executed.head.sql should endWith("FROM y LIMIT 1")
   }
 
   /** …and a GROUPED dropped leg is executed as itself: its rows are BUCKETS, a `LIMIT` on it would
@@ -1476,9 +1489,12 @@ class CoreDqlExtensionSpec extends AnyFlatSpec with Matchers {
       "SELECT a FROM x LIMIT 2",
       "SELECT a FROM x LIMIT 20000",
       "SELECT COUNT(*) AS a FROM x",
+      "SELECT a FROM x",
+      "SELECT a, SUM(a) OVER () AS m FROM x",
       // 🔴 the shape my refutation never asked about: NOT row-shaped, no LIMIT, fields projected
-      "SELECT a, MAX(a) AS m FROM x",
-      "SELECT a FROM x ORDER BY COUNT(*)"
+      // (a window inside a calculation is no top-level window, so the statement keeps an
+      // aggregation and is no window row query)
+      "SELECT a, COUNT(*) OVER () * 2 AS m FROM x"
     )
     shapes.foreach { sql =>
       val leg = legOf(sql)
@@ -1491,6 +1507,16 @@ class CoreDqlExtensionSpec extends AnyFlatSpec with Matchers {
     // …and the set is not degenerate: BOTH variants really occur among these shapes, so a fold that
     // handled only one of them cannot pass this row by accident.
     shapes.map(variantOf).distinct.sorted shouldBe Seq("QueryStream", "QueryStructured")
+    // the two shapes that used to stand here -- a column beside a plain aggregate, and a column
+    // ordered by one, with no GROUP BY -- are refused by the parser now, naming the aggregate
+    Seq("SELECT a, MAX(a) AS m FROM x", "SELECT a FROM x ORDER BY COUNT(*)").foreach { sql =>
+      withClue(s"[$sql] ") {
+        Parser(sql) match {
+          case Left(error) => error.msg should include("cannot be selected beside the aggregate")
+          case Right(st)   => fail(s"expected a refusal, got $st")
+        }
+      }
+    }
   }
 
   /** …and the fold MATERIALISES that stream: bounded by the budget, normalised like every other
@@ -1513,8 +1539,9 @@ class CoreDqlExtensionSpec extends AnyFlatSpec with Matchers {
     val client = new NamedRowsClient
     val res = runWith(
       // leg 1 is row-shaped and un-LIMITed (that is what puts the statement on the cap path);
-      // leg 2 is the `QueryStream` shape — not row-shaped, no LIMIT, fields projected
-      "SELECT amount, category FROM x UNION ALL SELECT amount, MAX(amount) AS m FROM y",
+      // leg 2 is the `QueryStream` shape — not row-shaped, no LIMIT, fields projected (a window
+      // inside a calculation; Elasticsearch refuses its `bucket_script` today, the stub serves it)
+      "SELECT amount, category FROM x UNION ALL SELECT amount, COUNT(*) OVER () * 2 AS m FROM y",
       Quota.Community.copy(maxQueryResults = Some(50)),
       client
     )
@@ -1833,8 +1860,9 @@ class CoreDqlExtensionSpec extends AnyFlatSpec with Matchers {
       new FailingBranchClient(fromY, () => new RuntimeException("window computation failed"))
     val error = handledFailureOf(
       // leg 1 is row-shaped and un-LIMITed (the cap path); leg 2 is the `QueryStream` shape: not
-      // row-shaped, no LIMIT, fields projected
-      "SELECT amount, category FROM x UNION ALL SELECT amount, MAX(amount) AS m FROM y",
+      // row-shaped, no LIMIT, fields projected (a window inside a calculation, whose stream
+      // Elasticsearch fails today with a 400 -- this arm is where that failure lands)
+      "SELECT amount, category FROM x UNION ALL SELECT amount, COUNT(*) OVER () * 2 AS m FROM y",
       client
     )
     error.statusCode shouldBe Some(500)

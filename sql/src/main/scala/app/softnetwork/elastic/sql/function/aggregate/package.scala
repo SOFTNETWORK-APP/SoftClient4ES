@@ -210,7 +210,30 @@ package object aggregate {
     def window: Window
     def limit: Option[Limit]
 
-    override def isWindowing: Boolean = buckets.nonEmpty || orderBy.isDefined
+    /** TF-2b (D1) -- whether an OVER clause is written on this metric aggregate, `OVER ()`
+      * included: the one fact `OVER ()` carries, which a missing OVER does not. The parser sets it
+      * on the seven metric aggregates only ([[CountAgg]], [[MinAgg]], [[MaxAgg]], [[AvgAgg]],
+      * [[SumAgg]], [[ExtendedStatsAgg]], [[PercentileAgg]]), never on a percentile whose OVER holds
+      * only its value column's ORDER BY (the WITHIN GROUP spelling, D7). FIRST_VALUE, LAST_VALUE,
+      * ARRAY_AGG and the rankings answer [[isWindowing]] by their ORDER BY, so they never need it.
+      */
+    def hasOver: Boolean = false
+
+    /** THE "is a window" predicate (TF-2b D2, #292): an aggregate written with OVER, partitioned or
+      * not, or one carrying an ORDER BY (FIRST_VALUE, LAST_VALUE, ARRAY_AGG). Every consumer reads
+      * it -- the row route, both bridges, the writes, the refusals, the downstream readers -- so an
+      * `OVER ()` aggregate is a window everywhere, its value merged into every row.
+      */
+    override def isWindowing: Boolean = hasOver || buckets.nonEmpty || orderBy.isDefined
+
+    /** TF-2b (D11) -- whether this window answers ONE value on every row of the result under
+      * DuckDB's default frame: a metric aggregate written `OVER ()` (its value is the whole
+      * result's). A sort key that is, or names, such a window orders nothing, so the parser drops
+      * it (`SingleSearch.withoutWholeResultSorts`). FIRST_VALUE overrides it (the frame's first row
+      * is the partition's first row); LAST_VALUE, ARRAY_AGG and the rankings vary by row and keep
+      * it false.
+      */
+    def wholeResult: Boolean = hasOver && partitionBy.isEmpty
 
     // Partition buckets never pass Bucket.update (no LIMIT applies to the partition
     // count), so the explicit size must be set here — without it the partition terms
@@ -235,8 +258,11 @@ package object aggregate {
 
     override def sql: String = {
       (partitionBy, orderBy) match {
-        case (Nil, None) => s"$window($identifier)"
-        case _           =>
+        // TF-2b (D3) -- `OVER ()` is rendered: a dropped one re-parsed as the plain aggregate, which
+        // a materialized view stores and arrow's JOIN planner hands to DuckDB
+        case (Nil, None) =>
+          if (hasOver) s"$window($identifier) $OVER ()" else s"$window($identifier)"
+        case _ =>
           // OrderBy.sql carries a leading space — strip it when there is
           // no PARTITION BY ahead so the OVER clause does not start with
           // `OVER ( ORDER BY ...)`.
@@ -286,6 +312,8 @@ package object aggregate {
   ) extends WindowFunction {
     override def limit: Option[Limit] = Some(Limit(1, None))
     override def window: Window = FIRST_VALUE
+    // TF-2b (D11) -- the first row of every frame is its partition's first row
+    override def wholeResult: Boolean = partitionBy.isEmpty
     override def withPartitionBy(partitionBy: Seq[Identifier]): WindowFunction =
       this.copy(partitionBy = partitionBy)
     override def withFields(fields: Seq[Field]): WindowFunction = this.copy(fields = fields)
@@ -375,7 +403,8 @@ package object aggregate {
   case class CountAgg(
     identifier: Identifier,
     partitionBy: Seq[Identifier] = Seq.empty,
-    fields: Seq[Field] = Seq.empty
+    fields: Seq[Field] = Seq.empty,
+    override val hasOver: Boolean = false
   ) extends WindowFunction {
     override def baseType: SQLType = SQLTypes.BigInt
 
@@ -439,7 +468,8 @@ package object aggregate {
   case class MinAgg(
     identifier: Identifier,
     partitionBy: Seq[Identifier] = Seq.empty,
-    fields: Seq[Field] = Seq.empty
+    fields: Seq[Field] = Seq.empty,
+    override val hasOver: Boolean = false
   ) extends WindowFunction {
     override def limit: Option[Limit] = None
 
@@ -463,7 +493,8 @@ package object aggregate {
   case class MaxAgg(
     identifier: Identifier,
     partitionBy: Seq[Identifier] = Seq.empty,
-    fields: Seq[Field] = Seq.empty
+    fields: Seq[Field] = Seq.empty,
+    override val hasOver: Boolean = false
   ) extends WindowFunction {
     override def limit: Option[Limit] = None
 
@@ -487,7 +518,8 @@ package object aggregate {
   case class AvgAgg(
     identifier: Identifier,
     partitionBy: Seq[Identifier] = Seq.empty,
-    fields: Seq[Field] = Seq.empty
+    fields: Seq[Field] = Seq.empty,
+    override val hasOver: Boolean = false
   ) extends WindowFunction {
     override def limit: Option[Limit] = None
 
@@ -511,7 +543,8 @@ package object aggregate {
   case class SumAgg(
     identifier: Identifier,
     partitionBy: Seq[Identifier] = Seq.empty,
-    fields: Seq[Field] = Seq.empty
+    fields: Seq[Field] = Seq.empty,
+    override val hasOver: Boolean = false
   ) extends WindowFunction {
     override def limit: Option[Limit] = None
 
@@ -582,7 +615,8 @@ package object aggregate {
     identifier: Identifier,
     kind: ExtendedStatsKind,
     partitionBy: Seq[Identifier] = Seq.empty,
-    fields: Seq[Field] = Seq.empty
+    fields: Seq[Field] = Seq.empty,
+    override val hasOver: Boolean = false
   ) extends WindowFunction {
     override def baseType: SQLType = SQLTypes.Double
 
@@ -620,7 +654,8 @@ package object aggregate {
     cont: Boolean,
     p: Double,
     partitionBy: Seq[Identifier] = Seq.empty,
-    fields: Seq[Field] = Seq.empty
+    fields: Seq[Field] = Seq.empty,
+    override val hasOver: Boolean = false
   ) extends WindowFunction {
     override def baseType: SQLType = SQLTypes.Double
 
@@ -663,6 +698,9 @@ package object aggregate {
       val base = s"$fn($p) WITHIN GROUP (ORDER BY ${identifier.sql})"
       if (partitionBy.nonEmpty)
         s"$base $OVER ($PARTITION_BY ${partitionBy.map(_.sql).mkString(", ")})"
+      // TF-2b (D3, D7) -- the whole-table window keeps its `OVER ()`; a percentile written
+      // `OVER (ORDER BY col)` alone is the WITHIN GROUP spelling (no OVER) and renders as such
+      else if (hasOver) s"$base $OVER ()"
       else base
     }
   }
