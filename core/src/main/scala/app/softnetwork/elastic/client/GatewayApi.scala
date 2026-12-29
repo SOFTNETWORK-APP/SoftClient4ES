@@ -535,7 +535,16 @@ class PipelineExecutor(api: PipelineApi, logger: Logger) extends Executor[Pipeli
 }
 
 class TableExecutor(
-  api: IndicesApi with PipelineApi with TemplateApi with SettingsApi with MappingApi with AliasApi,
+  // `SearchApi`: a `CREATE TABLE … AS SELECT` resolves its population's SELECT through the run's
+  // own resolve body before it touches the target (`ctasTargetTable`) -- required by the type, so no
+  // composition can skip that check
+  api: IndicesApi
+    with PipelineApi
+    with TemplateApi
+    with SettingsApi
+    with MappingApi
+    with AliasApi
+    with SearchApi,
   logger: Logger
 ) extends Executor[TableStatement] {
   override def execute(
@@ -672,22 +681,23 @@ class TableExecutor(
             // back (issue #385 review, B-1): measured on `CREATE OR REPLACE TABLE t AS SELECT
             // UPPER(d) AS d, c FROM src` -- a statement that succeeded before the rule existed.
             // The check is pure and cheap; nothing about it belongs downstream of a destructive
-            // call.
+            // call. So is the judgement of an AS SELECT's population statement (TF-2d-F6), which
+            // the route then runs as judged.
             ctasTargetTable(indexName, create, single, replacing = true) match {
-              case Left(error)  => Future.successful(ElasticFailure(error))
-              case Right(table) =>
+              case Left(error)                => Future.successful(ElasticFailure(error))
+              case Right((table, population)) =>
                 // proceed with replacement
                 logger.info(s"♻️ Replacing index $indexName.")
-                replaceExistingIndex(indexName, table, partitioned, single)
+                replaceExistingIndex(indexName, table, partitioned, population)
             }
 
           // 4) Index not exists → creation
           case ElasticSuccess(false) =>
             ctasTargetTable(indexName, create, single, replacing = false) match {
-              case Left(error)  => Future.successful(ElasticFailure(error))
-              case Right(table) =>
+              case Left(error)                => Future.successful(ElasticFailure(error))
+              case Right((table, population)) =>
                 // proceed with creation
-                createNonExistentIndex(indexName, table, partitioned, single)
+                createNonExistentIndex(indexName, table, partitioned, population)
             }
 
           // 5) Error on indexExists
@@ -1004,7 +1014,7 @@ class TableExecutor(
     indexName: String,
     table: Table,
     partitioned: Boolean,
-    single: Option[SingleSearch]
+    population: Option[Insert]
   )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
 
     logger.info(s"♻️ Replacing existing index $indexName.")
@@ -1024,14 +1034,18 @@ class TableExecutor(
     }
 
     // 2. Recreate index using the same logic as createNonExistentIndex
-    createNonExistentIndex(indexName, table, partitioned, single)
+    createNonExistentIndex(indexName, table, partitioned, population)
   }
 
-  /** The table a `CREATE TABLE` will create, VALIDATED — the single place both CREATE routes get
-    * their target from, and the only place either of them may be refused.
+  /** The table a `CREATE TABLE` will create, VALIDATED, and -- `AS SELECT` -- the population
+    * statement it will run, JUDGED ([[judgedPopulation]]) — the single place both CREATE routes get
+    * their target and their population from, and the only place either of them may be refused
+    * before the target is touched. What the judgement cannot see -- a WHERE subquery's own query
+    * and answer among it -- is raised after (see [[judgedPopulation]]).
     *
     * 🔴 It is called BEFORE `replaceExistingIndex`'s `deleteIndex`, which is the whole point: this
-    * method is pure (a schema read plus a merge) and a refusal must not cost the user their index.
+    * method writes nothing (schema reads, a parse, a resolve and a merge) and a refusal must not
+    * cost the user their index.
     *
     * 🔴 The validation covers BOTH shapes — the AS-SELECT merge, whose scripts `CreateTable
     * .validate()` never looks at (`case Left(select) => select.validate()` validates the QUERY),
@@ -1045,7 +1059,7 @@ class TableExecutor(
     create: CreateTable,
     single: Option[SingleSearch],
     replacing: Boolean
-  ): Either[ElasticError, Table] = {
+  ): Either[ElasticError, (Table, Option[Insert])] = {
     // 🔴 A self-referential CTAS must FAIL, and this guard is what keeps it failing now that the
     // target table is built BEFORE `replaceExistingIndex` deletes the index. On `main`
     // `CREATE OR REPLACE TABLE src AS SELECT c FROM src` failed -- after destroying `src`, because
@@ -1096,27 +1110,25 @@ class TableExecutor(
         return Left(error)
       }
 
-    val table: Table =
+    val (table, population): (Table, Option[Insert]) =
       single match {
         case Some(single) =>
           single.from.tables.map(_.name).toSet.headOption match {
             case Some(from) =>
               api.loadSchema(from) match {
                 case ElasticSuccess(fromSchema) =>
-                  // 🔴 A TYPE refusal (`MAX(d) / 1000`, `d + d2`, `n + 'x'`) is asked HERE, once
-                  // the source's column types are known, before the target is created or -- `OR
-                  // REPLACE` -- the existing one deleted. Its SELECT is refused anyway when it runs
-                  // (`validateResolved`), but that runs after the destructive step, and since no
-                  // type is refused when a statement is parsed (the lead's ruling of 2026-10-05),
-                  // a type error would otherwise lose the user's index and put nothing back.
-                  single.update(Some(fromSchema)).validateResolved().left.foreach { reason =>
-                    val error = ElasticError(
-                      message = reason,
-                      statusCode = Some(400),
-                      operation = Some("schema")
-                    )
-                    logger.error(s"❌ ${error.message}")
-                    return Left(error)
+                  // 🔴 The refusals of the SELECT the population runs -- a TYPE refusal (`MAX(d)
+                  // / 1000`, `d + d2`), a partition key or an `ARRAY_AGG` LIMIT over a list of
+                  // indices, an invalid date literal, a list member that does not exist -- are
+                  // asked HERE, before the target is created or -- `OR REPLACE` -- the existing one
+                  // deleted: no type is refused when a statement is parsed (the lead's ruling of
+                  // 2026-10-05), so a refusal raised only when it runs loses the user's index and
+                  // puts nothing back. NOT a WHERE subquery's own refusals: describe's mode leaves
+                  // its body unresolved, so they still come after the delete or the create
+                  // (`judgedPopulation`).
+                  val insert: Insert = judgedPopulation(indexName, single) match {
+                    case Right(statement) => statement
+                    case Left(error)      => return Left(error)
                   }
                   // we update the schema based on the DQL select clause
                   val merged = fromSchema.mergeWithSearch(single)
@@ -1135,7 +1147,7 @@ class TableExecutor(
                       logger.error(s"❌ ${error.message}")
                       return Left(error)
                     }
-                  merged
+                  val target = merged
                     .copy(
                       name = indexName, // set index name
                       settings = copyableSettings(
@@ -1144,6 +1156,7 @@ class TableExecutor(
                         - "default_pipeline"
                         - "final_pipeline"
                     )
+                  (target, Some(insert))
                 case ElasticFailure(elasticError) =>
                   val error = ElasticError(
                     message =
@@ -1165,7 +1178,7 @@ class TableExecutor(
               return Left(error)
           }
         case _ =>
-          create.schema
+          (create.schema, None)
       }
 
     validateScriptReferences(table) match {
@@ -1177,7 +1190,71 @@ class TableExecutor(
             operation = Some("ddl")
           )
         )
-      case Right(_) => Right(table)
+      case Right(_) => Right((table, population))
+    }
+  }
+
+  /** TF-2d-F6 -- the population statement of `CREATE TABLE <target> AS <select>`, JUDGED before
+    * either route touches the target, then RUN as judged: `INSERT INTO <target> AS <select> ON
+    * CONFLICT DO NOTHING`, parsed once ([[IndicesApi.parseInsertQuery]], the run's own parse -- a
+    * rendering the parser rejects is refused here) and its SELECT resolved by the run's own resolve
+    * body ([[SearchApi.resolveWithSchema]]) in `describe`'s mode, which executes nothing: the
+    * merged schema of a list of indices or a pattern, the temporal literals, a WHERE subquery's
+    * shape (a body that is no query, a correlation -- not the body itself: below), an explicit
+    * path's reload, and the refusals of each. A refusal answers `operation = "schema"`, its status
+    * and message unchanged. The routes hand the returned statement to the AST `insertByQuery`: the
+    * statement judged is the statement run (#292).
+    *
+    * Before, a second derivation stood here -- the SELECT validated against its FIRST source's
+    * schema alone -- so a refusal only the run raised (over `a,b`, an invalid date literal, a
+    * missing list member) came after `OR REPLACE` had deleted the target.
+    *
+    * Still raised AFTER `OR REPLACE`'s delete, or after a plain CTAS's create (whose index no
+    * failure removes, `createNonExistentIndex`):
+    *   - a WHERE subquery's own refusals. Describe's mode never resolves its body
+    *     (`SubqueryResolver.resolveOne`, `case None if !executes`), so the body's resolve refusals
+    *     (a type, a date literal: the inner search's own resolve, surfaced by
+    *     `SubqueryResolver.run`), `SubqueryResolver.bounded`'s LIMIT/OFFSET window beyond
+    *     `MaxTerms` (decided without executing) and the refusals of its answer (too many values; a
+    *     scalar subquery's several rows or multi-valued cell) come only when phase one executes.
+    *     MEASURED on Elasticsearch 8.18.3 for a type, a date literal, a window and a multi-valued
+    *     cell: each refused 400 (the first three before any search), the target left empty -- as
+    *     before this judgement existed;
+    *   - a client module's translation refusal (Elasticsearch 6);
+    *   - Elasticsearch's own errors on the query or while copying.
+    */
+  private def judgedPopulation(
+    indexName: String,
+    single: SingleSearch
+  ): Either[ElasticError, Insert] = {
+    def refused(error: ElasticError): Either[ElasticError, Insert] = {
+      val refusal = error.copy(operation = Some("schema"))
+      logger.error(s"❌ ${refusal.message}")
+      Left(refusal)
+    }
+    api.parseInsertQuery(
+      indexName,
+      s"INSERT INTO $indexName AS ${single.sql} ON CONFLICT DO NOTHING"
+    ) match {
+      case ElasticFailure(error) => refused(error)
+      case ElasticSuccess(insert) =>
+        insert.values match {
+          case Left(select: SingleSearch) =>
+            api.resolveWithSchema(select, executeSubqueries = false) match {
+              case ElasticSuccess(_)     => Right(insert)
+              case ElasticFailure(error) => refused(error)
+            }
+          // the rendering of a SELECT re-parsed as something else: what the run refuses
+          // (`runInsertByQuery`), refused before the target is touched
+          case _ =>
+            refused(
+              ElasticError(
+                message = "INSERT AS SELECT requires a SELECT statement",
+                statusCode = Some(400),
+                index = Some(indexName)
+              )
+            )
+        }
     }
   }
 
@@ -1187,7 +1264,7 @@ class TableExecutor(
     indexName: String,
     validatedTable: Table,
     partitioned: Boolean,
-    single: Option[SingleSearch]
+    population: Option[Insert]
   )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
     implicit val ec: ExecutionContext = system.dispatcher
     // index does not exist, proceed with creation
@@ -1249,18 +1326,13 @@ class TableExecutor(
     createIndexOrTemplate(table, partitioned = partitioned) match {
       case ElasticSuccess(_) =>
         // index / template created successfully
-        single match {
-          case Some(single) =>
-            // populate index based on DQL
+        population match {
+          case Some(insert) =>
+            // populate index based on DQL: the statement `ctasTargetTable` judged, not re-parsed
             logger.info(
               s"🚚 Populating index $indexName based on DQL."
             )
-            val query =
-              s"""INSERT INTO ${table.name} AS ${single.sql} ON CONFLICT DO NOTHING"""
-            val result = api.insertByQuery(
-              index = indexName,
-              query = query
-            )
+            val result = api.insertByQuery(indexName, insert, refresh = true)
             result.map {
               case ElasticSuccess(res) =>
                 logger.info(
@@ -2335,7 +2407,8 @@ trait GatewayApi extends IndicesApi with ElasticClientHelpers {
     * SCHEMA-17 (A-160) -- the contract, one rule for every consumer:
     *   - `ElasticSuccess(Some(schema))`: every column typed, at every depth, before any row -- an
     *     alias or a data stream over several indices by its members' merge, a `SELECT *` leg of a
-    *     `UNION ALL` by its mapping, a source of `*` parts matching no index as an empty table;
+    *     `UNION ALL` by its mapping, a source of `*` parts (exclusions after them included)
+    *     matching no index as an empty table;
     *   - a failure: refused, with the status `run` would answer -- an unknown index is its 404, a
     *     lookup that failed otherwise keeps its status (`operation = "describe"`);
     *   - `ElasticSuccess(None)`: ONLY for a statement another extension than core's handles, whose

@@ -399,6 +399,19 @@ trait DescribeRunParitySpec extends AnyFlatSpecLike with ElasticDockerTestKit wi
     parity("SELECT * FROM p17nomatch_*,p17gone")
   }
 
+  it should "answer what run answers where exclusions after a wildcard leave no index (A3, TF-2d-F6)" in {
+    // an exclusion names no index (Elasticsearch reads a `-` part after a wildcard so): the
+    // wildcard's indices all excluded, an empty table and 0 rows on both -- describe answered a 404
+    val excluded = s"p17x_*,-$idxA,-$idxB"
+    parity(s"SELECT * FROM $excluded")
+    parity(s"SELECT k, n FROM $excluded")
+    parity("SELECT k FROM p17x_*,-p17x_*")
+    described(s"SELECT * FROM $excluded") shouldBe ResultSchema(Nil)
+    described("SELECT k FROM p17x_*,-p17x_*").columns.map(c => c.name -> c.sqlType) shouldBe
+    Seq("k" -> SQLTypes.Any)
+    rowsOf(run(s"SELECT k, n FROM $excluded").get) shouldBe empty
+  }
+
   // -------------------------------------------------------------------------------------------
   // R-169 -- a remembered 404: describe looks the source up again, run keeps its negative cache
   // -------------------------------------------------------------------------------------------

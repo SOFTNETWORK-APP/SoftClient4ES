@@ -94,6 +94,14 @@ class DescribeSpec extends AnyFlatSpec with Matchers with ScalaFutures with Befo
     override private[client] def executeVersion(): ElasticResult[String] =
       ElasticResult.success("8.18.3")
 
+    /** An expression with an exclusion (`e*,-e1`) is read from `_field_caps` alone (its `-` part
+      * sends no `GET`), answered as Elasticsearch answers it over indices it does not hold: none.
+      */
+    override private[client] def executeFieldCaps(source: String): ElasticResult[Option[String]] =
+      if (source.split(",").exists(_.trim.startsWith("-")))
+        ElasticResult.success(Some("""{"indices":[],"fields":{}}"""))
+      else super.executeFieldCaps(source)
+
     override private[client] def executeSingleSearch(
       elasticQuery: ElasticQuery
     ): ElasticResult[Option[JsonNode]] = {
@@ -284,7 +292,13 @@ class DescribeSpec extends AnyFlatSpec with Matchers with ScalaFutures with Befo
 
   it should "refuse an unknown concrete index with 404, as run does (A-163 a)" in {
     val c = new CountingClient // no seed: every lookup misses
-    Seq("SELECT id FROM nowhere_t", "SELECT * FROM nowhere_t", "SELECT * FROM nomatch_*,gone_t")
+    Seq(
+      "SELECT id FROM nowhere_t",
+      "SELECT * FROM nowhere_t",
+      "SELECT * FROM nomatch_*,gone_t",
+      // TF-2d-F6: a `-` part FIRST is no exclusion -- Elasticsearch reads it as a name
+      "SELECT k FROM -gone_t,nomatch_*"
+    )
       .foreach { sql =>
         withClue(s"[$sql] ") {
           c.describe(sql) match {
@@ -316,6 +330,74 @@ class DescribeSpec extends AnyFlatSpec with Matchers with ScalaFutures with Befo
     runSchema(new CountingClient, "SELECT * FROM nomatch_*") shouldBe
     ElasticSuccess(Some(ResultSchema(Nil)))
     c.searches.get() shouldBe 0
+  }
+
+  it should "read an exclusion after a wildcard as Elasticsearch does: no index named, an EMPTY table (TF-2d-F6)" in {
+    val c = new CountingClient
+    c.describe("SELECT * FROM nomatch_*,-gone_*") shouldBe ElasticSuccess(Some(ResultSchema(Nil)))
+    c.describe("SELECT k FROM nomatch_*,-gone_t") match {
+      case ElasticSuccess(Some(schema)) =>
+        schema.columns.map(col => col.name -> col.sqlType) shouldBe Seq("k" -> SQLTypes.Any)
+      case other => fail(s"$other")
+    }
+    c.searches.get() shouldBe 0
+    // run carries the same schema, in both shapes (before, it attached none)
+    Seq(
+      "SELECT * FROM nomatch_*,-gone_*",
+      "SELECT k FROM nomatch_*,-gone_t",
+      "SELECT k FROM nomatch_*,-gone_t,other_*"
+    ).foreach { sql =>
+      withClue(s"[$sql] ") {
+        runSchema(new CountingClient, sql) shouldBe c.describe(sql)
+      }
+    }
+    // a concrete part beside them is still the search's 404 (`ignore_unavailable = false`)
+    c.describe("SELECT k FROM nomatch_*,-gone_t,gone_u") match {
+      case ElasticFailure(error) => error.statusCode shouldBe Some(404)
+      case other                 => fail(s"expected a 404, got $other")
+    }
+  }
+
+  /** TF-2d-F6 -- an exclusion sends no `GET` (its `-` part is refused client-side), so only
+    * `_field_caps` says whether the expression matches an index. Its failure is NOT "no index
+    * matches": an expression whose indices hold documents would be typed as an empty table (no
+    * column for `*`), and `run` would remember the miss for its TTL.
+    */
+  it should "keep _field_caps's own failure for an exclusion: no empty table, no remembered miss (TF-2d-F6)" in {
+    val caps = new AtomicInteger(0)
+    val failing = new CountingClient {
+      override private[client] def executeFieldCaps(
+        source: String
+      ): ElasticResult[Option[String]] = {
+        caps.incrementAndGet()
+        ElasticFailure(
+          ElasticError(
+            message = s"cluster unavailable for $source",
+            statusCode = Some(503),
+            index = Some(source)
+          )
+        )
+      }
+    }
+    val sql = "SELECT k FROM e_*,-e_1"
+    failing.describe(sql) match {
+      case ElasticFailure(error) =>
+        error.statusCode shouldBe Some(503)
+        error.operation shouldBe Some("describe")
+      case other => fail(s"expected the 503, got $other")
+    }
+    failing.searches.get() shouldBe 0
+    // run sends the statement as it did before the exclusion was read: unresolved, no schema
+    def typedByRun(): Boolean =
+      failing.resolveWithSchema(single(sql)) match {
+        case ElasticSuccess(sent) => sent.schema.isDefined
+        case other                => fail(s"run refused [$sql]: $other")
+      }
+    typedByRun() shouldBe false
+    val afterFirstRun = caps.get()
+    // ... and remembers no miss: the next run asks Elasticsearch again
+    typedByRun() shouldBe false
+    caps.get() should be > afterFirstRun
   }
 
   it should "refuse with the lookup's own status when the mapping read fails otherwise (A-163 c)" in {

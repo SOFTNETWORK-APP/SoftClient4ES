@@ -374,7 +374,9 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     * it (403: a user who may search the index but not read its mapping), or when a pattern matches
     * no index, the schema is typed from `_field_caps` instead ([[fetchFieldCapsSchema]]), in the
     * same `compute`, cached under the same key, TTL and invalidation. A `_field_caps` answer naming
-    * no index is the 404 main answered, remembered as one.
+    * no index is the 404 main answered, remembered as one. An expression with an exclusion
+    * (`e*,-e1`, [[IndicesApi.hasExclusion]]) is read from `_field_caps` alone, so a `_field_caps`
+    * failure is its lookup's failure, its status kept (TF-2d-F6).
     *
     * DDL never reads here: [[loadSchema]] reads a `_field_caps` entry as a miss, and keeps its 403.
     */
@@ -420,6 +422,14 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
                     result = success
                     cached(schema)
                   case ElasticFailure(capsError) if capsError.statusCode.contains(404) =>
+                    result = ElasticFailure(capsError)
+                    existing
+                  // TF-2d-F6 -- an expression with an exclusion (`e*,-e1`) sent no `GET`: `error`,
+                  // its 404, is the client's own refusal of the `-` part and says nothing of the
+                  // indices. `_field_caps` alone asked Elasticsearch, so its failure is the
+                  // lookup's: a transient 5xx stays one -- never read as "no index matches", which
+                  // `run` would remember and both modes would type as an EMPTY table
+                  case ElasticFailure(capsError) if pattern && IndicesApi.hasExclusion(source) =>
                     result = ElasticFailure(capsError)
                     existing
                   case _ =>
@@ -2317,6 +2327,10 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
 
   /** Parse an SQL INSERT query.
     *
+    * Also the parse of a `CREATE TABLE … AS SELECT`'s population statement, which `TableExecutor`
+    * judges before it touches the target and then runs through the AST [[insertByQuery]]
+    * (TF-2d-F6): one parse, one statement.
+    *
     * @param index
     *   - the name of the index to insert into
     * @param query
@@ -2324,7 +2338,7 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     * @return
     *   the parsed Insert statement
     */
-  private def parseInsertQuery(
+  private[client] def parseInsertQuery(
     index: String,
     query: String
   ): ElasticResult[Insert] = {
@@ -2480,9 +2494,32 @@ object IndicesApi {
   /** SCHEMA-17 (A-163 b) -- a FROM expression every comma part of which holds a `*`: one that
     * matches no index is searched as Elasticsearch's `allow_no_indices` answers it, 0 rows, never a
     * 404 -- a concrete part matching no index is the search's 404 (`ignore_unavailable = false`).
+    *
+    * TF-2d-F6 -- an EXCLUSION part (`-logs-old`) names no index, so it keeps the expression one of
+    * wildcards only, read as Elasticsearch reads it (`IndexNameExpressionResolver`): a `-` part
+    * excludes only after a wildcard part, so the FIRST part must be a wildcard (`-x,e*` names the
+    * index `-x`). Before, `describe` answered `e*,-e1` matching no index with a concrete part's 404
+    * where the search answers 0 rows -- a refusal a `CREATE TABLE … AS SELECT`, which judges its
+    * population in describe's mode, would have inherited.
     */
-  private[client] def wildcardsOnly(source: String): Boolean =
-    source.split(",").map(_.trim).forall(_.contains("*"))
+  private[client] def wildcardsOnly(source: String): Boolean = {
+    val parts = source.split(",").map(_.trim)
+    parts.headOption.exists(first => first.contains("*") && !exclusion(first)) &&
+    parts.forall(part => part.contains("*") || exclusion(part))
+  }
+
+  /** TF-2d-F6 -- a FROM expression holding an EXCLUSION part, wherever it stands: the pattern read
+    * sends no `GET` for it (`fetchPatternSchema` refuses a `-` part client-side), so only
+    * `_field_caps` asks Elasticsearch which indices it matches -- its failure is the lookup's
+    * (`loadQuerySchema`).
+    */
+  private[client] def hasExclusion(source: String): Boolean =
+    source.split(",").exists(part => exclusion(part.trim))
+
+  /** An exclusion part of a FROM expression, as Elasticsearch writes one (`-logs-old`): ONE test
+    * for [[wildcardsOnly]] and [[hasExclusion]] (#292).
+    */
+  private def exclusion(part: String): Boolean = part.startsWith("-")
 
   /** SCHEMA-7 (D7) -- a cache entry typed from `_field_caps`, which types a query and never DDL. */
   private[client] def fromFieldCaps(entry: CachedSchema): Boolean =

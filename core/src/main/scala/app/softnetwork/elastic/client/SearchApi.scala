@@ -110,10 +110,10 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     * Elasticsearch's `search_phase_execution_exception`.
     *
     * SCHEMA-17 (A-163) -- where no schema is found, the answer is decided here, in the mode of the
-    * call: a source of `*` parts only that matches no index is typed as an EMPTY table in both
-    * modes (`run` answers 0 rows); in `describe`'s mode (`executeSubqueries = false`) an unknown
-    * concrete source is its 404 and any other lookup failure keeps its status (`operation =
-    * "describe"`); `run` sends the statement verbatim.
+    * call: a source of `*` parts only (exclusions after them included, `e*,-e1`) that matches no
+    * index is typed as an EMPTY table in both modes (`run` answers 0 rows); in `describe`'s mode
+    * (`executeSubqueries = false`) an unknown concrete source is its 404 and any other lookup
+    * failure keeps its status (`operation = "describe"`); `run` sends the statement verbatim.
     *
     * The cache keeps successes only, so a source it cannot resolve -- an unknown index without a
     * template -- would otherwise cost one failed lookup (two round trips + WARN lines) per
@@ -307,11 +307,13 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
         def noSchema(error: ElasticError): ElasticResult[SingleSearch] =
           if (
             error.statusCode.contains(404) && IndicesApi.wildcardsOnly(source) &&
-            source.split(",").forall(part => validateIndexName(part.trim, pattern = true).isEmpty)
+            source
+              .split(",")
+              .forall(part => validateIndexName(part.trim.stripPrefix("-"), pattern = true).isEmpty)
           )
-            // (b) a source of `*` parts only that matches no index (Elasticsearch's
-            // `allow_no_indices`: 0 rows, never a 404) is typed as an EMPTY table, in both modes:
-            // `*` has no column, a named column no type
+            // (b) a source of `*` parts only -- exclusions after them included (`e*,-e1`) -- that
+            // matches no index (Elasticsearch's `allow_no_indices`: 0 rows, never a 404) is typed
+            // as an EMPTY table, in both modes: `*` has no column, a named column no type
             attach(app.softnetwork.elastic.sql.schema.Table(source, columns = Nil).update())
           else if (!executeSubqueries)
             // (a) / (c) describe answers what run would: a concrete source Elasticsearch does not

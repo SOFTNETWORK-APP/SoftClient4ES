@@ -77,10 +77,14 @@ class PatternLoadSchemaSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       ElasticResult.success(true)
     }
 
+    /** `logs_*` matches `logs_0` and `logs_1`. */
     override private[client] def executeGetIndex(index: String): ElasticResult[Option[String]] = {
       gets = gets :+ index
       index match {
-        case "logs_*" => ElasticResult.success(Some(s"""{"logs_1":${document("")}}"""))
+        case "logs_*" =>
+          ElasticResult.success(
+            Some(s"""{"logs_0":${document("")},"logs_1":${document("")}}""")
+          )
         case name @ ("other" | "other2") =>
           ElasticResult.success(Some(s"""{"$name":${document("")}}"""))
         case "logs-*" | "logs-1,logs-2" =>
@@ -94,6 +98,23 @@ class PatternLoadSchemaSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
         case _ => ElasticResult.success(None)
       }
     }
+
+    /** `logs_*,-logs_1` -- whose `-` part no `GET` is sent for (`validateIndexName`) -- is read
+      * from `_field_caps`, as Elasticsearch answers it: `logs_0` alone. A CTAS's SELECT is read
+      * before the target is touched since TF-2d-F6.
+      */
+    override private[client] def executeFieldCaps(source: String): ElasticResult[Option[String]] =
+      source match {
+        case "logs_*,-logs_1" =>
+          ElasticResult.success(
+            Some(
+              """{"indices":["logs_0"],"fields":{""" +
+              """"id":{"keyword":{"type":"keyword","metadata_field":false}},""" +
+              """"event_ts":{"date":{"type":"date","metadata_field":false}}}}"""
+            )
+          )
+        case _ => super.executeFieldCaps(source)
+      }
   }
 
   "loadSchema of an index pattern or a list" should "answer the merged schema on a cold cache" in {

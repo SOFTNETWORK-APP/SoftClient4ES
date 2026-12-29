@@ -129,12 +129,17 @@ class CtasComputedColumnSpec
       ElasticResult.success(true)
     }
 
-    /** The CTAS population step (`INSERT INTO … AS SELECT`), which a stub cannot really perform —
-      * without it every accepted CTAS ends in a `Resource not found` from the search it runs, and
-      * the acceptance assertions below could only ever be "not THIS failure", which tolerates any
-      * other. Stubbed so a success is assertable as a success.
+    /** The CTAS population step (`INSERT INTO … AS SELECT`, the parsed statement the CTAS judged:
+      * the AST overload), which a stub cannot really perform — without it every accepted CTAS ends
+      * in a `Resource not found` from the search it runs, and the acceptance assertions below could
+      * only ever be "not THIS failure", which tolerates any other. Stubbed so a success is
+      * assertable as a success.
       */
-    override def insertByQuery(index: String, query: String, refresh: Boolean)(implicit
+    override def insertByQuery(
+      index: String,
+      insert: app.softnetwork.elastic.sql.query.Insert,
+      refresh: Boolean
+    )(implicit
       system: ActorSystem
     ): scala.concurrent.Future[ElasticResult[DmlResult]] =
       scala.concurrent.Future.successful(ElasticResult.success(DmlResult(inserted = 1L)))
