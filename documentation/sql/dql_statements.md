@@ -1602,7 +1602,11 @@ ORDER BY COUNT(*) DESC;
   `COUNT(*) * 2`, `MAX(created) + 1` (a `DATE`), `DATEDIFF(MAX(created), MIN(created))`. A
   calculation is evaluated as it is per group, with the same rules — a `GREATEST` / `LEAST` over an
   aggregate that can be NULL (`GREATEST(MAX(created), MAX(updated))`) is refused, as per group.
-  Every `SELECT` item must then be an aggregate, a calculation over aggregates or a constant.
+  Every `SELECT` item must then be an aggregate, a calculation over aggregates or a constant. A
+  column beside a plain aggregate (`SELECT id, SUM(n) FROM t`, `SELECT id FROM t ORDER BY COUNT(*)`)
+  is refused with a `400` naming both (*since `0.26.0`*; it used to answer a NULL, or the whole table's
+  value on every row): add a `GROUP BY`, or write the aggregate as a window (`SUM(n) OVER ()`) to
+  repeat the whole table's value on every row.
 - Over **no matching document**, with no `GROUP BY`: a `MAX`, a `MIN` or an `AVG` is NULL, and so
   is a calculation that reads one; `COUNT(*)` is `0` (`COUNT(*) * 2` is `0`, and
   `HAVING COUNT(*) = 0` keeps the one row). A calculation over `COUNT(column)`,
@@ -1954,16 +1958,18 @@ ORDER BY o.id ASC;
 
 ## Window Functions
 
-Window functions operate over a logical window of rows defined by `OVER (PARTITION BY ... ORDER BY ...)`.
+Window functions operate over a logical window of rows defined by `OVER (...)`: the whole result with
+`OVER ()`, a partition with `OVER (PARTITION BY ...)`, and, for the value and ranking functions, an order
+with `ORDER BY`.
 
 Supported window functions include:
 
-- `SUM(expr) OVER (PARTITION BY ...)`
-- `AVG(expr) OVER (PARTITION BY ...)`
-- `MIN(expr) OVER (PARTITION BY ...)` / `MAX(expr) OVER (PARTITION BY ...)`
-- `COUNT(expr) OVER (PARTITION BY ...)`, including `COUNT(DISTINCT expr) OVER (PARTITION BY ...)`
-- `STDDEV(expr) OVER (PARTITION BY ...)` and its `_SAMP` / `_POP` variants
-- `VARIANCE(expr) OVER (PARTITION BY ...)` and its `_SAMP` / `_POP` variants
+- `SUM(expr) OVER ()` / `SUM(expr) OVER (PARTITION BY ...)`
+- `AVG(expr) OVER ()` / `AVG(expr) OVER (PARTITION BY ...)`
+- `MIN(expr)` / `MAX(expr)`, `OVER ()` or `OVER (PARTITION BY ...)`
+- `COUNT(expr)`, including `COUNT(*)` and `COUNT(DISTINCT expr)`, `OVER ()` or `OVER (PARTITION BY ...)`
+- `STDDEV(expr)` and its `_SAMP` / `_POP` variants, `OVER ()` or `OVER (PARTITION BY ...)`
+- `VARIANCE(expr)` and its `_SAMP` / `_POP` variants, `OVER ()` or `OVER (PARTITION BY ...)`
 - `FIRST_VALUE(expr) OVER (...)`
 - `LAST_VALUE(expr) OVER (...)`
 - `ARRAY_AGG(expr) OVER (...)`
@@ -1977,6 +1983,37 @@ form above, `WITHIN GROUP (ORDER BY column)`, the two combined, and the `(column
 **normalize to the same canonical rendering**, `PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY column) [OVER
 (PARTITION BY ...)]`, so a statement round-tripped through the engine comes back in that form rather than
 the one you typed. See [Percentiles](#percentiles--percentile_cont--percentile_disc) below for the spellings themselves, and [Aggregate Functions](functions_aggregate.md#function-percentile_cont--percentile_disc) for the full reference.
+
+A metric aggregate window (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, the `STDDEV` / `VARIANCE` families and
+the percentiles) answers **one value per partition**, the whole result's under `OVER ()`, repeated on
+every row of it (*since `0.26.0`*: `OVER ()` is a window; it used to be read as a plain aggregate). Its
+`OVER` takes `PARTITION BY` only:
+
+- an `ORDER BY`, a frame (`ROWS` / `RANGE` / `GROUPS`) or a `LIMIT` inside it is refused with a `400` —
+  no running total is computed (they used to be ignored silently). An `ORDER BY` that cannot change the
+  value is accepted and ignored: a key reading only the `PARTITION BY` columns, or the aggregate's own
+  column first, descending for `MAX` and ascending for `MIN`, without `NULLS FIRST`
+  (`MAX(x) OVER (PARTITION BY g ORDER BY x DESC)`).
+  A percentile's `OVER` `ORDER BY` names its value column and stays; only a frame or a `LIMIT` is refused;
+- `PERCENTILE_CONT(p) OVER (ORDER BY column)` with no `PARTITION BY` is the `WITHIN GROUP` spelling — an
+  aggregate, not a window. Beside a column, write `PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY column) OVER ()`.
+
+`FIRST_VALUE`, `LAST_VALUE`, `ARRAY_AGG` and the ranking functions keep their `ORDER BY` (and
+`ARRAY_AGG` its `LIMIT`).
+
+In the statement's own `ORDER BY`, a window over the whole result (`ORDER BY COUNT(*) OVER ()`, or the
+alias or position of a selected one) is the same on every row and is ignored. Any other window varies
+by row (a partitioned aggregate or `FIRST_VALUE`, `LAST_VALUE`, `ARRAY_AGG`, a ranking) and cannot be
+a sort key: written in `ORDER BY` (`ORDER BY SUM(n) OVER (PARTITION BY g)`), or named by the position
+of a selected one (`ORDER BY 2`), it is refused with a `400` before any request; sorting on the alias
+of a selected one is refused by Elasticsearch, also with a `400`.
+
+Where the order of the rows cannot be seen, such a key (the window itself or its position) is ignored
+instead, as long as there is no `LIMIT`: in the `SELECT` of `INSERT INTO … AS SELECT` and of
+`CREATE TABLE … AS SELECT` (the rows are written as documents), and in the body of a derived table,
+a CTE or a `WHERE` subquery (the statement around it reads its rows in no order). The rows written or
+read are the ones the body answers without that key. With a `LIMIT`, the order decides which rows
+are kept, and the statement is refused with a `400`.
 
 #### Basic window example
 

@@ -483,6 +483,16 @@ trait ElasticConversion {
 
       case (Some(hits), Some(aggs)) if hits.nonEmpty =>
         // Case 4 : Hits + global aggregations + top_hits aggregations
+        // TF-2b (D8, A-TF2) -- no validated SQL statement builds its rows this way any more: an
+        // aggregate written OVER () is a window (its value joined per row), a plain aggregate beside
+        // a column is refused at parse (R4), a constant sort key is dropped (D11) and a sort key
+        // varying by row is refused before any request (A-11). A statement's response reaching
+        // this arm would put one whole-table value on every row, so it fails loudly here; a raw
+        // DSL caller (native, entity, a bare document context) keeps the arm.
+        context match {
+          case _: SchemaColumns => throw ElasticConversion.mixedRowsRefusal()
+          case _                =>
+        }
         val globalMetrics = extractGlobalMetricsWith(aggs, aggregations, reading)
         val allTopHits = extractAggregationValues(
           extractAllTopHitsWith(aggs, fieldAliases, aggregations, reading),
@@ -2561,6 +2571,26 @@ object ElasticConversion extends ElasticConversion {
     * `elastic.include-document-id` is enabled.
     */
   val DocumentIdField: String = "_id"
+
+  /** TF-2b (D8, A-TF2) -- the message of a statement's response holding document rows and
+    * aggregations together (`jsonToRows` Case 4 under a statement context): no statement the engine
+    * translates asks for it, and merging the two would put one whole-table value on every row.
+    */
+  private[client] val MixedRowsMessage: String =
+    "Internal error: Elasticsearch answered this statement with document rows and aggregations " +
+    "together, which the engine never asks for; merging them would put one whole-table value on " +
+    "every row, so no row is returned. Please report the statement."
+
+  /** The internal error (HTTP 500) [[MixedRowsMessage]] names, thrown where the rows are built: the
+    * one-shot route answers it as is (`SearchApi`'s parse arms keep a named failure's status), a
+    * paged route fails its stream on the first page, before any row.
+    */
+  private[client] def mixedRowsRefusal(): result.ElasticError =
+    result.ElasticError(
+      message = MixedRowsMessage,
+      statusCode = Some(500),
+      operation = Some("search")
+    )
 
   /** `current` (a map, or nothing) with `value` placed at `path` (SCHEMA-2, A-3: a flat dotted key
     * folded into its parent).

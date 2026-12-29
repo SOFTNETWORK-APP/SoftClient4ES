@@ -27,7 +27,8 @@ import java.time.{LocalDate, LocalTime, ZoneOffset, ZonedDateTime}
 import scala.collection.immutable.ListMap
 
 /** SCHEMA-2b (B1-B6) -- an aggregation response read by its statement's declared types: bucket keys
-  * (B2), metrics exactly (B3 / B4), top_hits values (B5) and Case 4's global metrics (B6), on the
+  * (B2), metrics exactly (B3 / B4), top_hits values (B5) and Case 4 (B6: a statement's mixed
+  * response is refused since TF-2b, its global metrics read on the window join's path), on the
   * canned pages each client form answers (B13: Elasticsearch 6 / 7's raw JSON, the typed tree of
   * Elasticsearch 8 / 9 whose metrics are doubles). Network-free.
   */
@@ -318,27 +319,32 @@ class AggregateReadingSpec extends AnyFlatSpec with Matchers {
 
   behavior of "Case 4's global metrics (B6)"
 
-  it should "read a global metric by type under today's key, a temporal one without value_as_string as today" in {
+  it should "refuse a statement's mixed hits + aggregations response, and keep a raw DSL caller's" in {
+    // an aggregate written OVER () is a window now: its value is read on the window join's global
+    // path (`CaseFourSpec`), never merged onto the hits here. A statement's response that still
+    // carries both is an internal error, never one whole-table value on every row.
     val single =
       statement("SELECT id, COUNT(*) OVER () AS c, MAX(pt) OVER () AS m FROM s2b_t LIMIT 5")
-    val ctx = contextOf(single)
-    val aggs = clientAggregations(single)
-    def read(m: String): ListMap[String, Any] =
-      ElasticConversion
-        .parseResponse(
-          s"""{"hits": {"total": 1, "hits": [{"_id": "1", "_source": {"id": "1"}}]},
-             | "aggregations": {"c": {"value": 1.0}, "m": $m}}""".stripMargin,
-          single.fieldAliases,
-          aggs,
-          single.select.fieldsWithComputedAliases.map(_.outputName)
-        )(ctx)
-        .get
-        .head
-    val typed = read("""{"value": 1.7066592E12, "value_as_string": "2024-01-31T00:00:00.000Z"}""")
-    typed("c") shouldBe java.lang.Long.valueOf(1L)
-    typed("m") shouldBe utc(2024, 1, 31)
-    // ES 8's missing 0.0 must not become the epoch
-    read("""{"value": 0.0}""")("m") shouldBe 0.0
+    val mixed =
+      """{"hits": {"total": 1, "hits": [{"_id": "1", "_source": {"id": "1"}}]},
+        | "aggregations": {"c": {"value": 1.0},
+        |   "m": {"value": 1.7066592E12, "value_as_string": "2024-01-31T00:00:00.000Z"}}}""".stripMargin
+    def read(ctx: ConversionContext) =
+      ElasticConversion.parseResponse(
+        mixed,
+        single.fieldAliases,
+        clientAggregations(single),
+        single.select.fieldsWithComputedAliases.map(_.outputName)
+      )(ctx)
+    contextOf(single) shouldBe a[SchemaColumns]
+    read(contextOf(single)).failed.get match {
+      case e: result.ElasticError =>
+        e.message shouldBe ElasticConversion.MixedRowsMessage
+        e.statusCode shouldBe Some(500)
+      case other => fail(s"expected the named internal error, got $other")
+    }
+    // a raw DSL caller (no statement context) keeps the merge
+    read(NativeContext).get.map(_.get("id")) shouldBe Seq(Some("1"))
   }
 
   // -----------------------------------------------------------------------------------------------

@@ -19,9 +19,121 @@ package app.softnetwork.elastic.sql.parser.function
 import app.softnetwork.elastic.sql.Identifier
 import app.softnetwork.elastic.sql.function.aggregate._
 import app.softnetwork.elastic.sql.parser.{LimitParser, OrderByParser, Parser}
-import app.softnetwork.elastic.sql.query.{FieldSort, Limit, OrderBy}
+import app.softnetwork.elastic.sql.query.{
+  Asc,
+  Desc,
+  FieldSort,
+  Limit,
+  NullsFirst,
+  OrderBy,
+  SingleSearch
+}
 
 package object aggregate {
+
+  /** TF-2b (D5) -- the OVER clause written on a metric aggregate (COUNT, MIN, MAX, AVG, SUM, the
+    * STDDEV / VARIANCE family, PERCENTILE_CONT / PERCENTILE_DISC), as parsed: its PARTITION BY,
+    * ORDER BY, frame (`ROWS` / `RANGE` / `GROUPS` ...) and LIMIT. [[AggregateOver.resolve]] decides
+    * what of it the aggregate keeps.
+    */
+  final case class AggregateOver(
+    partitionBy: Seq[Identifier],
+    orderBy: Option[OrderBy],
+    frame: Option[String],
+    limit: Option[Limit]
+  ) {
+
+    /** The clause as the refusals quote it: `PARTITION BY pz ORDER BY id ASC LIMIT 2`. */
+    private[aggregate] def text: String =
+      Seq(
+        if (partitionBy.nonEmpty) Some(s"$PARTITION_BY ${partitionBy.map(_.sql).mkString(", ")}")
+        else None,
+        orderBy.map(_.sql.trim),
+        frame.map(_.trim),
+        limit.map(_.sql.trim)
+      ).flatten.mkString(" ")
+  }
+
+  object AggregateOver {
+
+    /** TF-2b (D5, R3; A-2, T0-14) -- THE decision on a metric aggregate's OVER clause: the
+      * PARTITION BY it keeps, or R3's refusal.
+      *
+      * An aggregate window takes PARTITION BY only: its value is the whole partition's, the value
+      * DuckDB answers under its default frame only when every row of the partition is a peer. So an
+      * ORDER BY is admitted -- and dropped, the aggregate keeping `hasOver` -- only where it
+      * changes nothing (A-2):
+      *   - a key constant in its partition (it reads only plain PARTITION BY columns, or equals a
+      *     PARTITION BY expression, and no row-variant value -- `SingleSearch.readsOnly`) makes
+      *     every row a peer (R3e, R3q);
+      *   - what is left is inert when it is empty, or led by the aggregate's own column DESC for
+      *     MAX, ASC for MIN, not NULLS FIRST: the extreme sorts first, so every frame holds it
+      *     (R3c, R3d, R3o, R3p, R3r). Any other ORDER BY, a frame, or a LIMIT is refused (`err`): a
+      *     running total, a frame or a row limit the engine does not compute would be answered as
+      *     the whole partition's value. Before TF-2b they were parsed and silently dropped (X1 ran
+      *     as `SUM(n)`).
+      *
+      * @param fn
+      *   the aggregate (`COUNT`, `MAX`, ...)
+      * @param argument
+      *   its argument as written (`x` of `MAX(x)`)
+      * @param over
+      *   the OVER clause written, if any
+      */
+    def resolve(
+      fn: AggregateFunction,
+      argument: Identifier,
+      over: Option[AggregateOver]
+    ): Either[String, Seq[Identifier]] =
+      over match {
+        case None                                              => Right(Seq.empty)
+        case Some(o) if o.limit.isDefined || o.frame.isDefined => Left(refusal(fn, argument, o))
+        case Some(o) =>
+          o.orderBy match {
+            case None => Right(o.partitionBy)
+            case Some(orderBy) =>
+              val plainPartitionColumns =
+                o.partitionBy.filter(_.functions.isEmpty).map(_.name).toSet
+              val partitionExpressions = o.partitionBy.map(_.identifierName).toSet
+              val rest = orderBy.sorts.filterNot { sort =>
+                partitionExpressions.contains(sort.field.identifierName) ||
+                SingleSearch.readsOnly(sort.field, plainPartitionColumns.contains)
+              }
+              if (inert(fn, argument, rest)) Right(o.partitionBy)
+              else Left(refusal(fn, argument, o))
+          }
+      }
+
+    private[this] def inert(fn: AggregateFunction, argument: Identifier, rest: Seq[FieldSort]) =
+      rest.headOption match {
+        case None => true
+        case Some(lead) =>
+          val ownColumn =
+            lead.field.functions.isEmpty && argument.functions.isEmpty &&
+            argument.name.nonEmpty && lead.field.name == argument.name
+          ownColumn && !lead.nullOrdering.contains(NullsFirst) && (fn match {
+            case MAX => lead.direction == Desc
+            case MIN => lead.direction == Asc
+            case _   => false
+          })
+      }
+
+    /** R3's message (D5): new text, no work-item id. */
+    def refusal(fn: AggregateFunction, argument: Identifier, over: AggregateOver): String =
+      s"$fn($argument) $OVER (${over.text}) is not supported: an aggregate window takes " +
+      "PARTITION BY only and its value is the whole partition's (no running total is computed). " +
+      "Remove ORDER BY / LIMIT from the OVER clause; FIRST_VALUE, LAST_VALUE and ARRAY_AGG " +
+      "accept them."
+
+    /** R3's message for a percentile (A-4): its OVER's ORDER BY names its value column, so only a
+      * LIMIT (or a frame) is refused.
+      */
+    def percentileRefusal(fn: AggregateFunction, p: Double, over: AggregateOver): String =
+      s"$fn($p) $OVER (${over.text}) is not supported: a percentile window takes PARTITION BY " +
+      "and the ORDER BY of its value column only, and its value is the whole partition's. Remove " +
+      (if (over.frame.isDefined) "the frame and any LIMIT" else "LIMIT") +
+      " from the OVER clause."
+  }
 
   trait AggregateParser { self: Parser with OrderByParser with LimitParser =>
 
@@ -112,54 +224,98 @@ package object aggregate {
         )
       }
 
+    /** TF-2b (D5) -- the OVER clause of the seven metric aggregates: `OVER ()`, PARTITION BY, and
+      * -- so that [[AggregateOver.resolve]] can refuse them by name rather than drop them (X1) or
+      * fail the parse (PO8) -- an ORDER BY, a frame and a LIMIT. Nullary, so a `lazy val`: one memo
+      * per parser instance (memory `project_packrat_memoisation_lazy_val`).
+      */
+    lazy val aggregate_over: PackratParser[AggregateOver] =
+      OVER.regex ~> start ~ partition_by.? ~ orderBy.? ~ window_frame.? ~ limit.? <~ end ^^ {
+        case _ ~ pb ~ ob ~ fr ~ l => AggregateOver(pb.getOrElse(Seq.empty), ob, fr, l)
+      }
+
+    /** A window frame (`ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, `RANGE ...`), read up to
+      * the closing parenthesis: only ever refused (R3), so its text is all it needs.
+      */
+    private[this] lazy val window_frame: PackratParser[String] =
+      """(?i)\b(rows|range|groups)\b[^()]*""".r ^^ (_.trim)
+
+    /** `(<argument>) [OVER (...)]` of a metric aggregate. */
+    private[this] def metric_window(
+      windowId: PackratParser[Identifier]
+    ): PackratParser[(Identifier, Option[AggregateOver])] =
+      start ~ windowId ~ end ~ aggregate_over.? ^^ { case _ ~ id ~ _ ~ o => (id, o) }
+
+    /** The aggregate `build` makes from the partition [[AggregateOver.resolve]] keeps and whether
+      * an OVER clause was written (`hasOver`, D1), or R3's refusal (`err`: it stops the
+      * alternation, memory `project_parser_rejection_semantics`).
+      */
+    private[this] def resolvedOver(
+      fn: AggregateFunction,
+      argument: Identifier,
+      over: Option[AggregateOver]
+    )(build: (Seq[Identifier], Boolean) => WindowFunction): Parser[WindowFunction] =
+      AggregateOver.resolve(fn, argument, over) match {
+        case Right(partitionBy) => success(build(partitionBy, over.isDefined))
+        case Left(refusal)      => err(refusal)
+      }
+
     /** The operand is normalised by [[CountAgg.rowCountingOperand]]: `COUNT(<non-null literal>)` is
       * `COUNT(*)` (ANSI), so it is rewritten here -- before the operand becomes BOTH the
       * `CountAgg`'s identifier and, via `identifierWithWindowFunction`, the outer identifier -- and
       * from then on it is indistinguishable from a `COUNT(*)` the user typed.
       */
     lazy val count_agg: PackratParser[WindowFunction] =
-      count ~ window_function(aggWithFunction) ^^ { case _ ~ top =>
-        CountAgg(CountAgg.rowCountingOperand(top._1), top._2)
+      count ~ metric_window(aggWithFunction) >> { case fn ~ ((argument, over)) =>
+        resolvedOver(fn, argument, over)((pb, ho) =>
+          CountAgg(CountAgg.rowCountingOperand(argument), pb, hasOver = ho)
+        )
       }
 
     lazy val min_agg: PackratParser[WindowFunction] =
-      min ~ window_function(aggWithFunction) ^^ { case _ ~ top =>
-        MinAgg(top._1, top._2)
+      min ~ metric_window(aggWithFunction) >> { case fn ~ ((argument, over)) =>
+        resolvedOver(fn, argument, over)((pb, ho) => MinAgg(argument, pb, hasOver = ho))
       }
 
     lazy val max_agg: PackratParser[WindowFunction] =
-      max ~ window_function(aggWithFunction) ^^ { case _ ~ top =>
-        MaxAgg(top._1, top._2)
+      max ~ metric_window(aggWithFunction) >> { case fn ~ ((argument, over)) =>
+        resolvedOver(fn, argument, over)((pb, ho) => MaxAgg(argument, pb, hasOver = ho))
       }
 
     lazy val avg_agg: PackratParser[WindowFunction] =
-      avg ~ window_function(aggWithFunction) ^^ { case _ ~ top =>
-        AvgAgg(top._1, top._2)
+      avg ~ metric_window(aggWithFunction) >> { case fn ~ ((argument, over)) =>
+        resolvedOver(fn, argument, over)((pb, ho) => AvgAgg(argument, pb, hasOver = ho))
       }
 
     lazy val sum_agg: PackratParser[WindowFunction] =
-      sum ~ window_function(aggWithFunction) ^^ { case _ ~ top =>
-        SumAgg(top._1, top._2)
+      sum ~ metric_window(aggWithFunction) >> { case fn ~ ((argument, over)) =>
+        resolvedOver(fn, argument, over)((pb, ho) => SumAgg(argument, pb, hasOver = ho))
       }
 
     lazy val stddev_agg: PackratParser[WindowFunction] =
-      (stddev_pop | stddev_samp | stddev) ~ window_function(aggWithFunction) ^^ { case fn ~ top =>
-        val kind = fn match {
-          case STDDEV_POP  => ExtendedStatsKind.StddevPop
-          case STDDEV_SAMP => ExtendedStatsKind.StddevSamp
-          case _           => ExtendedStatsKind.Stddev
-        }
-        ExtendedStatsAgg(top._1, kind, top._2)
+      (stddev_pop | stddev_samp | stddev) ~ metric_window(aggWithFunction) >> {
+        case fn ~ ((argument, over)) =>
+          val kind = fn match {
+            case STDDEV_POP  => ExtendedStatsKind.StddevPop
+            case STDDEV_SAMP => ExtendedStatsKind.StddevSamp
+            case _           => ExtendedStatsKind.Stddev
+          }
+          resolvedOver(fn, argument, over)((pb, ho) =>
+            ExtendedStatsAgg(argument, kind, pb, hasOver = ho)
+          )
       }
 
     lazy val variance_agg: PackratParser[WindowFunction] =
-      (var_pop | var_samp | variance) ~ window_function(aggWithFunction) ^^ { case fn ~ top =>
-        val kind = fn match {
-          case VAR_POP  => ExtendedStatsKind.VarPop
-          case VAR_SAMP => ExtendedStatsKind.VarSamp
-          case _        => ExtendedStatsKind.Variance
-        }
-        ExtendedStatsAgg(top._1, kind, top._2)
+      (var_pop | var_samp | variance) ~ metric_window(aggWithFunction) >> {
+        case fn ~ ((argument, over)) =>
+          val kind = fn match {
+            case VAR_POP  => ExtendedStatsKind.VarPop
+            case VAR_SAMP => ExtendedStatsKind.VarSamp
+            case _        => ExtendedStatsKind.Variance
+          }
+          resolvedOver(fn, argument, over)((pb, ho) =>
+            ExtendedStatsAgg(argument, kind, pb, hasOver = ho)
+          )
       }
 
     lazy val percentile_cont: PackratParser[AggregateFunction] =
@@ -188,20 +344,23 @@ package object aggregate {
       ))
 
     // value column(s) from OVER's ORDER BY, if present
-    private[this] def percentileOverValueCols(
-      ov: Option[(Seq[Identifier], Option[OrderBy], Option[Limit])]
-    ): Seq[Identifier] =
-      ov.flatMap(_._2).map(_.sorts.map(_.field)).getOrElse(Seq.empty)
+    private[this] def percentileOverValueCols(ov: Option[AggregateOver]): Seq[Identifier] =
+      ov.flatMap(_.orderBy).map(_.sorts.map(_.field)).getOrElse(Seq.empty)
 
     /** PERCENTILE_CONT / PERCENTILE_DISC — five forms, all normalizing to
       * `PercentileAgg(valueColumn, cont, p, partitionBy)`. The value column comes from exactly one
       * of: the `(col, p)` shorthand, `WITHIN GROUP (ORDER BY col)`, or `OVER (... ORDER BY col)`.
       * The `^?` guard rejects (parse failure) when there is no value column, more than one source,
       * or `p` outside `[0,1]`.
+      *
+      * TF-2b -- the OVER clause is the metric aggregates' ([[aggregate_over]]): its ORDER BY names
+      * the value column (A-4), a LIMIT or a frame is refused by name (R3, dropped silently before),
+      * and `hasOver` is set when an OVER is written, except `OVER (ORDER BY col)` alone, which is
+      * the WITHIN GROUP spelling (D7, dql_statements.md: the four spellings are equivalent).
       */
     lazy val percentile_agg: PackratParser[WindowFunction] =
-      ((percentile_cont | percentile_disc) ~ percentile_args ~
-      percentile_within_group.? ~ over.?) ^? ({
+      (((percentile_cont | percentile_disc) ~ percentile_args ~
+      percentile_within_group.? ~ aggregate_over.?) ^? ({
         case fn ~ ((shorthandCol, p)) ~ wg ~ ov if {
               // exactly one value-column SOURCE, and that source names exactly ONE
               // column (rejects no source, conflicting sources, and a multi-column
@@ -216,13 +375,27 @@ package object aggregate {
               .filter(_.nonEmpty)
               .head
               .head
-          val partitionBy = ov.map(_._1).getOrElse(Seq.empty)
-          PercentileAgg(valueCol, cont = fn == PERCENTILE_CONT, p, partitionBy)
+          (fn, valueCol, p, ov)
       }, { _ =>
         "PERCENTILE_CONT/DISC requires a literal percentile in [0,1] and exactly one value " +
         "column (a single column via (column, p), WITHIN GROUP (ORDER BY col), or " +
         "OVER (... ORDER BY col))"
-      })
+      })) >> { case (fn, valueCol, p, ov) =>
+        ov match {
+          case Some(o) if o.limit.isDefined || o.frame.isDefined =>
+            err(AggregateOver.percentileRefusal(fn, p, o))
+          case _ =>
+            success(
+              PercentileAgg(
+                valueCol,
+                cont = fn == PERCENTILE_CONT,
+                p,
+                ov.map(_.partitionBy).getOrElse(Seq.empty),
+                hasOver = ov.exists(o => o.partitionBy.nonEmpty || o.orderBy.isEmpty)
+              ): WindowFunction
+            )
+        }
+      }
 
     /** OVER clause variant used by ranking windows: ORDER BY is REQUIRED (ANSI). Falling through to
       * the optional-orderBy parser would let `ROW_NUMBER() OVER (PARTITION BY d)` parse and then

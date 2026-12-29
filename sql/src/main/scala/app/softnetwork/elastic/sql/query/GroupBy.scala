@@ -235,8 +235,14 @@ object Bucket {
     * range -- including 0 and negatives, which name nothing.
     */
   def selectItem(position: Long, request: SingleSearch): Option[Field] =
-    if (position >= 1 && position <= request.select.fields.size)
-      Some(request.select.fields((position - 1).toInt))
+    selectItem(position, request.select.fields)
+
+  /** [[selectItem]] over a SELECT list itself: the parser's view before the statement exists (TF-2b
+    * D11, `SingleSearch.withoutWholeResultSorts`).
+    */
+  def selectItem(position: Long, fields: Seq[Field]): Option[Field] =
+    if (position >= 1 && position <= fields.size)
+      Some(fields((position - 1).toInt))
     else
       None
 

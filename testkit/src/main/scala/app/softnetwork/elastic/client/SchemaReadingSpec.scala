@@ -593,7 +593,7 @@ trait SchemaReadingSpec extends AnyFlatSpecLike with ElasticDockerTestKit with M
       s"SELECT COUNT(*) AS c, SUM(n) AS s, MIN(n) AS m FROM $aggTable WHERE id = 'none'",
       s"SELECT k, SUM(n) AS s FROM $aggTable GROUP BY k HAVING SUM(n) > 1",
       s"SELECT k, MAX(n) - MIN(n) AS d, SUM(n) + 1 AS s1 FROM $aggTable GROUP BY k",
-      // Case 4: hits beside global metrics
+      // whole-result windows beside a column: their values joined onto each row (once Case 4)
       s"SELECT id, COUNT(*) OVER () AS c, MAX(pt) OVER () AS m FROM $windowTable LIMIT 5"
     ).foreach { sql =>
       aggregationRoutes.foreach { route =>
@@ -728,7 +728,7 @@ trait SchemaReadingSpec extends AnyFlatSpecLike with ElasticDockerTestKit with M
   // SCHEMA-2b -- describe = run's schema (AC1)
   // -------------------------------------------------------------------------------------------
 
-  "describe" should "answer run's schema over aggregate, top_hits, Case 4 and window statements (AC1)" in {
+  "describe" should "answer run's schema over aggregate, top_hits, whole-result window and window statements (AC1)" in {
     Seq(
       s"SELECT b, COUNT(*) AS c FROM $aggTable GROUP BY b",
       s"SELECT dc, SUM(n) AS s, MAX(n) AS m, MAX(dc) AS d FROM $aggTable GROUP BY dc",

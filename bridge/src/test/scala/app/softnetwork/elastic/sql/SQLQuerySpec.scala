@@ -3179,11 +3179,6 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
         |  "size": 0,
         |  "_source": false,
         |  "aggs": {
-        |    "cnt": {
-        |      "cardinality": {
-        |        "field": "salary"
-        |      }
-        |    },
         |    "dept": {
         |      "terms": {
         |        "field": "department",

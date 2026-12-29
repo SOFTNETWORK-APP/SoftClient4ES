@@ -91,10 +91,10 @@ class WholeTableCalculationSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "leave a statement it does not cover as it was" in {
-    // a column beside the calculation has no value for the whole table: unchanged, still refused
-    // by Elasticsearch -- not answered with a NULL calculation per document
-    val mixed = bodyOf("SELECT id, MAX(n) - MIN(n) AS v FROM t")
-    names(mixed.get("aggs")) shouldBe Seq("max_n", "min_n", "v")
+    // a column beside the calculation has no value for the whole table: refused before any request
+    // (it used to reach Elasticsearch, which refused it) -- never answered with a NULL calculation
+    SelectStatement("SELECT id, MAX(n) - MIN(n) AS v FROM t").parseError.getOrElse("") should
+    include("cannot be selected beside the aggregate")
     // per group: the GROUP BY bucket is the parent, as before
     names(bodyOf("SELECT g, MAX(n) - MIN(n) AS v FROM t GROUP BY g").get("aggs")) shouldBe Seq("g")
     // a plain aggregate needs no parent

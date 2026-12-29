@@ -434,11 +434,9 @@ trait ScrollApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     context: ConversionContext
   ): (Option[ResultSchema], Source[(ListMap[String, Any], ScrollMetrics), NotUsed]) = {
     implicit def timestamp: Long = System.currentTimeMillis()
-    if (
-      single.windowFunctions.exists(_.isWindowing) && (!single.select.fields.forall(
-        _.isAggregation
-      ) || single.scriptFields.nonEmpty)
-    )
+    // TF-2b (D4) -- the statement's own predicate (#292, #293): the inline copy it replaces lacked
+    // `groupBy.isEmpty`, unreachable here (a GROUP BY returns no rows, so `RowRoute` never pages it)
+    if (single.windowRowQuery)
       statementSchema(single) -> scrollWithWindowEnrichment(single, config)
     else {
       val requestedFields = extractOutputFieldNames(single)
