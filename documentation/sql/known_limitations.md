@@ -664,7 +664,17 @@ parent documents, not over the rows the `UNNEST` produces: `COUNT(*) OVER (PARTI
 
 A window `PARTITION BY` Elasticsearch cannot partition as SQL does is refused with a 400 naming the
 column, before anything runs (`run`, `DESCRIBE` and `CREATE TABLE … AS SELECT` alike; earlier
-versions answered NULL windows, per-element counts or Elasticsearch's own error):
+versions answered NULL windows, per-element counts or Elasticsearch's own error). A `CREATE [OR
+REPLACE] TABLE … AS SELECT` refused before anything runs leaves its target as it was (earlier
+versions could empty an `OR REPLACE` target, or leave a new one behind empty, before refusing). A
+`WHERE` subquery is the exception: its own query (a type refusal, an invalid date literal, a
+`LIMIT`/`OFFSET` window beyond 65536 rows) and its answer (more than 65536 distinct values; several
+rows, or a multi-valued cell, for a scalar subquery) are judged only when the statement runs.
+`CREATE OR REPLACE TABLE … AS SELECT` deletes its target before it copies, so such a refusal, or an
+Elasticsearch error on the query (on Elasticsearch 6.8, also a client-side refusal of the translated
+query), leaves the target empty, and an Elasticsearch error while copying leaves it with only the
+rows copied before the error; a plain `CREATE TABLE … AS SELECT` leaves its new table behind in the
+same state. The partition keys refused:
 
 - a column declared `ARRAY<X>`, or a field of a list of objects (`items.sku`): Elasticsearch puts
   a document in the partition of each of its values, where SQL partitions it by the whole list.
