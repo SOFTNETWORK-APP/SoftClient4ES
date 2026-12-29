@@ -452,16 +452,29 @@ class DocumentPlanSpec extends AnyFlatSpec with Matchers {
     )
     w34d.contains("obj") shouldBe false
     w34d.contains(WindowJoin.partKey("obj.a")) shouldBe false
-    // an uncovered level (a `date_histogram`) is read from `_source`: its key fetched, then
-    // dropped when not output
+    // TF-2e: a `date_histogram` level, covered by its field's doc value: no `d` fetched, the
+    // hidden key dropped
     val trunc =
       "SELECT LOWER(id) AS rid, COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS c FROM tf1a_dp"
     val truncRequest = statement(trunc)
     client.windowBaseSourceIncludes(
       plan(truncRequest, DocumentContext()),
       truncRequest.withoutWindows
+    ) shouldBe empty
+    val truncRow = projected(trunc, source + (WindowJoin.partKey("d") -> "1735689600000"))
+    truncRow.contains("d") shouldBe false
+    truncRow.contains(WindowJoin.partKey("d")) shouldBe false
+    // an uncovered level (two keys sharing the name `d`) is read from `_source`: its key fetched,
+    // then dropped when not output
+    val shared =
+      "SELECT LOWER(id) AS rid, COUNT(*) OVER (PARTITION BY d) AS c, " +
+      "COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS cm FROM tf1a_dp"
+    val sharedRequest = statement(shared)
+    client.windowBaseSourceIncludes(
+      plan(sharedRequest, DocumentContext()),
+      sharedRequest.withoutWindows
     ) shouldBe Seq("d")
-    projected(trunc, source + ("d" -> "2025-01-06")).contains("d") shouldBe false
+    projected(shared, source + ("cm" -> 1L) + ("d" -> "2025-01-06")).contains("d") shouldBe false
     // a selected `obj.b` keeps `obj`, a selected `g` keeps `g`
     projected(
       "SELECT LOWER(id) AS rid, obj.b, COUNT(*) OVER (PARTITION BY obj.a) AS c FROM tf1a_dp",

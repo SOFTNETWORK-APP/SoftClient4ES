@@ -145,15 +145,19 @@ class WindowJoinSpec extends AnyFlatSpec with Matchers {
 
   behavior of "the join plan's sources (D2)"
 
-  it should "leave uncovered a date_histogram, a nested level, a run without schema, a non-native context" in {
-    val trunc = plan(
-      statement("SELECT id, COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS c FROM wj")
+  it should "leave uncovered a shared name, a nested level, a run without schema, a non-native context" in {
+    // two keys sharing the name `d` (`PARTITION BY d` beside `PARTITION BY DATE_TRUNC(d, MONTH)`)
+    val shared = plan(
+      statement(
+        "SELECT id, COUNT(*) OVER (PARTITION BY d) AS c, " +
+        "COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS cm FROM wj"
+      )
     )
-    trunc.levels.map(l => l.name -> l.source) shouldBe Seq("d" -> WindowJoin.Uncovered)
+    shared.levels.map(l => l.name -> l.source) shouldBe Seq("d" -> WindowJoin.Uncovered)
     // ONE list for every reader of an uncovered level's `_source` path (#292)
-    trunc.uncovered.map(_.name) shouldBe Seq("d")
-    trunc.sourceColumns shouldBe Seq("d")
-    trunc.hitKeys.wire.isEmpty shouldBe true
+    shared.uncovered.map(_.name) shouldBe Seq("d")
+    shared.sourceColumns shouldBe Seq("d")
+    shared.hitKeys.wire.isEmpty shouldBe true
     // an ARRAY level is never planned: `validateResolved` refuses it first (TF-2d D5)
     // a nested level: a PARTITION BY column of an UNNEST element (`identifier.nested`), which the
     // bridges aggregate under a `nested` aggregation
@@ -212,17 +216,29 @@ class WindowJoinSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "pair an uncovered level a computed item names with no bucket (A-7)" in {
-    // a date_histogram level (an ARRAY level is refused before planning, TF-2d D5)
+    // a date_histogram level outside a covering context (an ARRAY level is refused before
+    // planning, TF-2d D5; a date_histogram level a covering context reads is covered, TF-2e)
     val sql =
       "SELECT id, UPPER(id) AS d, COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS c FROM wj"
     val request = statement(sql)
-    // the documented example: a statement every route accepts, never refused before the plan
+    // a statement every route accepts, never refused before the plan
     request.validateResolved() shouldBe Right(())
-    val join = plan(request)
-    join.levels.map(_.unpairable) shouldBe Seq(true)
-    val ctx = SchemaColumns.ofWindowBase(join, request.withoutWindows, NativeContext, Some(version))
-    PartitionKeys.of(join.paths.head.levels, ctx, base = true).of(ListMap("d" -> "X")) shouldBe
-    ListMap("d" -> AggregateReading.Unread)
+    val join = plan(request, EntityContext)
+    join.levels.map(l => l.covered -> l.unpairable) shouldBe Seq(false -> true)
+    PartitionKeys
+      .of(join.paths.head.levels, EntityContext, base = true)
+      .of(
+        ListMap("d" -> "X")
+      ) shouldBe ListMap("d" -> AggregateReading.Unread)
+    // A-2: the truncation selected under its own name, outside a covering context
+    val q1 = statement(
+      "SELECT id, DATE_TRUNC(d, MONTH) AS m, " +
+      "COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS c FROM wj"
+    )
+    plan(q1, EntityContext).levels.map(l => (l.name, l.covered, l.unpairable)) shouldBe
+    Seq(("m", false, true))
+    plan(q1).levels.map(l => (l.name, l.source, l.unpairable)) shouldBe
+    Seq(("m", WindowJoin.DocValue("d", date = true), false))
     // not without a schema: the computed value is the key, as on main
     plan(statement(sql, typed = false)).levels.map(_.unpairable) shouldBe Seq(false)
     // nor a covered level: its key is its doc value
@@ -255,6 +271,149 @@ class WindowJoinSpec extends AnyFlatSpec with Matchers {
     val schemaless = statement(sql, typed = false)
     schemaless.validateResolved() shouldBe Right(())
     plan(schemaless).levels.map(_.covered) shouldBe Seq(false)
+  }
+
+  behavior of "a date_histogram partition level (TF-2e)"
+
+  private def truncated(unit: String): String =
+    s"SELECT id, COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, $unit)) AS c FROM wj"
+
+  it should "be covered by its field's doc value in the native and the document plan" in {
+    val join = plan(statement(truncated("MONTH")))
+    join.levels.map(l => l.name -> l.source) shouldBe
+    Seq("d" -> WindowJoin.DocValue("d", date = true))
+    join.uncovered shouldBe empty
+    join.sourceColumns shouldBe empty
+    join.hitKeys.wire.get("d").map(_.rowKey).toSeq shouldBe Seq(WindowJoin.partKey("d"))
+    join.hiddenKeys shouldBe Seq(WindowJoin.partKey("d"))
+    json
+      .readTree(join.baseRequest("""{"query":{"match_all":{}}}"""))
+      .get("docvalue_fields")
+      .toString shouldBe """[{"field":"d","format":"epoch_millis"}]"""
+    plan(statement(truncated("MONTH")), DocumentContext()).levels.map(_.source) shouldBe
+    Seq(WindowJoin.DocValue("d", date = true))
+  }
+
+  it should "stay uncovered without a schema, outside a covering context, or under a shared name" in {
+    // A-5, A-6
+    plan(statement(truncated("MONTH"), typed = false)).levels.map(_.covered) shouldBe Seq(false)
+    plan(statement(truncated("MONTH")), EntityContext).levels.map(_.covered) shouldBe Seq(false)
+    // two truncations of one column, unaliased: one name, two keys (A-1's residual)
+    plan(
+      statement(
+        "SELECT id, COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS cm, " +
+        "COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, YEAR)) AS cy FROM wj"
+      )
+    ).levels.map(l => l.name -> l.covered) shouldBe Seq("d" -> false)
+    // the column and its truncation in one window
+    plan(
+      statement("SELECT id, COUNT(*) OVER (PARTITION BY d, DATE_TRUNC(d, MONTH)) AS c FROM wj")
+    ).levels.map(l => l.name -> l.covered) shouldBe Seq("d" -> false)
+  }
+
+  it should "feed a column and its truncation selected under its own name from one doc value" in {
+    val join = plan(
+      statement(
+        "SELECT id, d, DATE_TRUNC(d, MONTH) AS m, " +
+        "COUNT(*) OVER (PARTITION BY d, DATE_TRUNC(d, MONTH)) AS c FROM wj"
+      )
+    )
+    join.levels.map(l => l.name -> l.source) shouldBe Seq(
+      "d" -> WindowJoin.DocValue("d", date = true),
+      "m" -> WindowJoin.DocValue("d", date = true)
+    )
+    val targets = join.hitKeys.wire.get("d")
+    targets.map(_.rowKey).toSeq shouldBe Seq(WindowJoin.partKey("d"), WindowJoin.partKey("m"))
+    // each level through its own reader: 2024-02-10T08:15:42.123Z
+    targets.map(_.reader.value(TextNode.valueOf("1707552942123"))).toSeq shouldBe
+    Seq("1707552942123", "1706745600000")
+    json
+      .readTree(join.baseRequest("""{"query":{"match_all":{}}}"""))
+      .get("docvalue_fields")
+      .toString shouldBe """[{"field":"d","format":"epoch_millis"}]"""
+  }
+
+  it should "cover a window's level only where the window aggregation holds it" in {
+    // three windows over one column under three names: the window aggregation holds the levels
+    // its bucket tree keeps, and a level it holds no key of is read as 0.25.0 read it -- never
+    // through another level's buckets
+    val request = statement(
+      "SELECT id, DATE_TRUNC(d, MONTH) AS m, DATE_TRUNC(d, YEAR) AS y, " +
+      "COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS cm, " +
+      "COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, YEAR)) AS cy, " +
+      "COUNT(*) OVER (PARTITION BY d) AS cd FROM wj"
+    )
+    val held = aggregationRequest(request).buckets.map(_.name).toSet
+    val join = plan(request)
+    join.levels.map(_.name) shouldBe Seq("m", "y", "d")
+    join.levels.foreach(l => withClue(s"${l.name}: ")(l.covered shouldBe held.contains(l.name)))
+    join.levels.head.source shouldBe WindowJoin.DocValue("d", date = true)
+  }
+
+  it should "read its bucket key and its doc value with ONE floor of the level's unit (D3)" in {
+    // 2024-02-10T08:15:42.123Z, per unit of `Bucket.dateHistogramUnit`
+    Seq(
+      "YEAR"    -> "1704067200000",
+      "QUARTER" -> "1704067200000",
+      "MONTH"   -> "1706745600000",
+      "WEEK"    -> "1707091200000",
+      "DAY"     -> "1707523200000",
+      "HOUR"    -> "1707552000000",
+      "MINUTE"  -> "1707552900000",
+      "SECOND"  -> "1707552942000"
+    ).foreach { case (unit, start) =>
+      val reader = plan(statement(truncated(unit))).levels.head.reader
+      withClue(s"$unit: ") {
+        reader.value(TextNode.valueOf("1707552942123")) shouldBe start
+        reader.value(LongNode.valueOf(1707552942123L)) shouldBe start
+        // Elasticsearch's bucket key is the period start: kept, never `key_as_string`
+        reader.read(bucket(start, Some("2024-01-01T00:00:00.000Z")), false) shouldBe start
+        WindowJoin.keyOf(
+          JsonNodeFactory.instance.arrayNode().add("1707552942123.456789"),
+          reader
+        ) shouldBe start
+        WindowJoin.keyOf(
+          JsonNodeFactory.instance.arrayNode().add("1").add("2"),
+          reader
+        ) shouldBe AggregateReading.Unread
+      }
+    }
+  }
+
+  it should "pair UPPER(id) AS d beside DATE_TRUNC(d, MONTH) by the column, the item renamed (D4)" in {
+    // DuckDB binds `d` in `date_trunc('month', d)` to the column (T0-2): the level reads its doc
+    // value, and the computed item named as it travels renamed and is read back under its name
+    val request = statement(
+      "SELECT UPPER(id) AS d, COUNT(*) OVER (PARTITION BY DATE_TRUNC(d, MONTH)) AS c FROM wj"
+    )
+    request.validateResolved() shouldBe Right(())
+    val join = plan(request)
+    join.levels.map(l => (l.name, l.covered, l.unpairable)) shouldBe Seq(("d", true, false))
+    val asked = json.readTree(
+      join.baseRequest(
+        """{"query":{"match_all":{}},"script_fields":{"d":{"script":{"source":"x"}}}}"""
+      )
+    )
+    asked.get("script_fields").has(WindowJoin.outKey("d")) shouldBe true
+    asked.get("script_fields").has("d") shouldBe false
+    asked.get("docvalue_fields").toString shouldBe """[{"field":"d","format":"epoch_millis"}]"""
+    val base = request.withoutWindows
+    SchemaColumns.ofWindowBase(join, base, NativeContext, Some(version)) match {
+      case s: SchemaColumns => s.reading.renamed.get(WindowJoin.outKey("d")) shouldBe "d"
+      case other            => fail(s"expected SchemaColumns, got $other")
+    }
+    val row = baseRows(
+      request,
+      join,
+      NativeContext,
+      s"""{"_id": "1", "_source": {"id": "w1"},
+         | "fields": {"d": ["1707552942123"], ${json.writeValueAsString(
+        WindowJoin.outKey("d")
+      )}: ["W1"]}}""".stripMargin
+    ).head
+    row("d") shouldBe "W1"
+    row(WindowJoin.partKey("d")) shouldBe "1706745600000"
+    row.keySet should not contain WindowJoin.outKey("d")
   }
 
   behavior of "the hit entries of the base request (D4, D5)"

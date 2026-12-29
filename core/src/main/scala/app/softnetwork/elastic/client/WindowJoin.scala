@@ -35,16 +35,17 @@ import scala.util.Try
   * The base rows and the window values join on ONE partition key per partition path, which both
   * sides read from what the path's `terms` aggregation reads:
   *
-  *   - a plain level from its doc value (a date as `epoch_millis`), a scripted one from a hidden
-  *     script field holding the level's own script (D2); the base request asks both
-  *     ([[baseRequest]]) and the base reading reads each under the level's hidden row key
-  *     ([[WindowJoin.partKey]], [[hitKeys]]) with the reader the window aggregation reads the
-  *     level's buckets with (D3, `AggregateReading.CoveredKey`);
-  *   - a level the plan does not cover ([[uncovered]]: a `date_histogram`, a nested level, a level
-  *     typed `ANY` -- a run without a schema, a name the mapping lacks, a field the indices map
-  *     differently within one type family (two `date` formats, `boolean` beside `long`) --, a name
-  *     two partition keys share, and every level outside `NativeContext` / `DocumentContext`, A-5 /
-  *     A-6) is read from the base row as 0.25.0 read it; ONE list for every reader of such a
+  *   - a plain level from its doc value (a date as `epoch_millis`), a `date_histogram` one from its
+  *     field's doc value floored to its unit (TF-2e), a scripted one from a hidden script field
+  *     holding the level's own script (D2); the base request asks both ([[baseRequest]]) and the
+  *     base reading reads each under the level's hidden row key ([[WindowJoin.partKey]],
+  *     [[hitKeys]]) with the reader the window aggregation reads the level's buckets with (D3,
+  *     `AggregateReading.CoveredKey`);
+  *   - a level the plan does not cover ([[uncovered]]: a scripted `date_histogram`, a nested level,
+  *     a level typed `ANY` -- a run without a schema, a name the mapping lacks, a field the indices
+  *     map differently within one type family (two `date` formats, `boolean` beside `long`) --, a
+  *     name two partition keys share, and every level outside `NativeContext` / `DocumentContext`,
+  *     A-5 / A-6) is read from the base row as 0.25.0 read it; ONE list for every reader of such a
   *     level's `_source` path (#292).
   *
   * A level whose key is a list as projected -- a column declared `ARRAY`, a field under a list of
@@ -422,15 +423,21 @@ private[client] object WindowJoin {
         .filter(HitReading.isComputed)
         .map(_.outputName)
         .toSet
-    // D2: what each level's terms aggregation reads -- a level uncovered by its kind: a
-    // `date_histogram`, a nested level, a level typed ANY (A-5: no schema, a name the mapping
-    // lacks, a field mapped differently within one type family). An ARRAY level is typed by its
-    // element, never ANY: the check above keeps it out of the plan.
+    // D2: what each level's terms aggregation reads -- a level uncovered by its kind: a nested
+    // level, a level typed ANY (A-5: no schema, a name the mapping lacks, a field mapped
+    // differently within one type family). An ARRAY level is typed by its element, never ANY: the
+    // check above keeps it out of the plan.
+    // TF-2e (H1) -- a `date_histogram` level is covered where it buckets a FIELD (the bridges'
+    // `.field(bucket.identifier.path)`), in a covering context, with a schema: its key is that
+    // field's doc value floored to its unit (`AggregateReading.TruncatedInstantKey`); a scripted
+    // one, and every one outside `NativeContext` / `DocumentContext`, stays uncovered by its kind
+    // (so A-7 below still reads it).
     val kinds = distinct.map { case (name, bucket, columns, shared) =>
       val typed = Try(MultiSearch.partitionType(bucket).sqlType).toOption
-      val uncoverable = shared ||
-        bucket.isDateHistogram || bucket.identifier.nested || typed.forall(_ == SQLTypes.Any)
-      val date =
+      val histogram = bucket.isDateHistogram
+      val uncoverable = shared || bucket.identifier.nested || typed.forall(_ == SQLTypes.Any) ||
+        (histogram && (!covers || bucket.isScriptedKey || request.schema.isEmpty))
+      val date = histogram ||
         typed.exists(t => t == SQLTypes.Date || t == SQLTypes.Timestamp || t == SQLTypes.Time)
       (name, bucket, columns, uncoverable, date)
     }
@@ -461,7 +468,10 @@ private[client] object WindowJoin {
     val levels: Seq[Level] =
       kinds.zip(sources).map { case ((name, bucket, columns, uncoverable, _), source) =>
         val reader = if (source == Uncovered) null else readerOf(bucket)
-        // a covered level the aggregation reading reads no key of is read as 0.25.0 read it
+        // a covered level the aggregation reading reads no key of is read as 0.25.0 read it: so is
+        // a window's first level over a column another window's first level partitions under
+        // another name (`DATE_TRUNC(d, YEAR) AS y` after `DATE_TRUNC(d, MONTH) AS m`), as
+        // `BucketTree.fromBuckets` keeps one root per column, the first window's
         val kept = if (reader eq null) Uncovered else source
         // A-7: an uncovered level of a statement with a schema a computed item of the base names
         val unpairable = uncoverable && request.schema.isDefined && computed.contains(name)
