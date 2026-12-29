@@ -43,8 +43,7 @@ class PlainAggregateBesideRowsSpec extends AnyFlatSpec with Matchers {
     "without GROUP BY: add a GROUP BY, or write the aggregate as a window ("
 
   private val ViewRemedy =
-    "without GROUP BY: add a GROUP BY. A materialized view stores no window function: compute the " +
-    "window in a query on the view"
+    "without GROUP BY: add a GROUP BY, or write the aggregate as a window in a query on the view"
 
   private val CreateView = Seq(
     "CREATE MATERIALIZED VIEW v AS",
@@ -127,8 +126,7 @@ class PlainAggregateBesideRowsSpec extends AnyFlatSpec with Matchers {
       withClue(s"[$create] ") {
         refusal(s"$create SELECT id, SUM(n) AS s FROM t") shouldBe
         "Non-aggregated fields id cannot be selected beside the aggregate SUM(n) without GROUP " +
-        "BY: add a GROUP BY. A materialized view stores no window function: compute the window " +
-        "in a query on the view"
+        "BY: add a GROUP BY, or write the aggregate as a window in a query on the view"
         refusal(s"$create SELECT id FROM t ORDER BY COUNT(*)") should endWith(ViewRemedy)
         refusal(s"$create SELECT a.id, COUNT(b.id) AS c FROM t a JOIN u b ON a.id = b.id") should
         endWith(ViewRemedy)

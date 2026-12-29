@@ -3886,12 +3886,11 @@ package object query {
         // rule, which keeps its own message for the HAVING form (R4q)
         _ <- plainAggregateBesideRows match {
           case Some((reason, window)) =>
-            val remedy =
-              if (SubqueryScope.inMaterializedView)
-                ". A materialized view stores no window function: compute the window in a query " +
-                "on the view"
-              else s", or write the aggregate as a window ($window)"
-            Left(s"$reason: add a GROUP BY$remedy")
+            // the client shows at most 200 characters of a reason, the last 77 included
+            // (`GatewayApi.excerpt`): the view's remedy fits in them
+            val where =
+              if (SubqueryScope.inMaterializedView) "in a query on the view" else s"($window)"
+            Left(s"$reason: add a GROUP BY, or write the aggregate as a window $where")
           case None => Right(())
         }
         _ <- {
