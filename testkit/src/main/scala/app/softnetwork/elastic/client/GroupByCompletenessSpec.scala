@@ -138,6 +138,7 @@ trait GroupByCompletenessSpec extends AnyFlatSpecLike with ElasticDockerTestKit 
     client.deleteIndex(im10OneResolution)
     client.deleteIndex(dateKeyIndex)
     client.deleteIndex(dateKeyEmptyIndex)
+    client.deleteIndex(minuteKeyIndex)
     client.deleteIndex(havingKeyIndex)
     super.afterAll()
   }
@@ -4133,6 +4134,85 @@ trait GroupByCompletenessSpec extends AnyFlatSpecLike with ElasticDockerTestKit 
         }
       }
     } yield outcome
+    withClue(s"${outcomes.size} wrong:\n${outcomes.mkString("\n")}\n") { outcomes shouldBe empty }
+  }
+
+  // ---- A MINUTE date_histogram level -----------------------------------------------------------
+  //
+  // The ES 8 / ES 9 Java client parses the body the bridge renders (`withJson`), and its
+  // `CalendarInterval` reads `"1m"` as MONTH (names and aliases matched case-insensitively, `1M`
+  // being Month's): `GROUP BY DATE_TRUNC(d, MINUTE)` answered month groups keyed at the month start,
+  // with HTTP 200. The oracle is DuckDB's `date_trunc('minute', d)` over the UTC instants, computed
+  // here from the fixture.
+
+  private val minuteKeyIndex = "group_by_minute_keys"
+
+  /** (id, d): three documents in one minute -- at its start, inside it, with a millisecond part --,
+    * the next minute and a later one of the same month, and a document in the next month at the
+    * minute that month starts with.
+    */
+  private val minuteKeyDocs: Seq[(String, java.time.Instant)] = Seq(
+    "m1" -> "2024-05-14T09:30:00Z",
+    "m2" -> "2024-05-14T09:30:27Z",
+    "m3" -> "2024-05-14T09:30:59.873Z",
+    "m4" -> "2024-05-14T09:31:00Z",
+    "m5" -> "2024-05-27T18:05:42Z",
+    "m6" -> "2024-06-01T00:00:15Z"
+  ).map { case (id, d) => (id, java.time.Instant.parse(d)) }
+
+  private lazy val minuteKeysLoaded: Unit = {
+    val settings = """{"number_of_shards": 3, "number_of_replicas": 0}"""
+    val mapping = """{"properties":{"id":{"type":"keyword"},"d":{"type":"date"}}}"""
+    client.createIndex(minuteKeyIndex, settings = settings).get shouldBe true
+    client.setMapping(minuteKeyIndex, mapping).get shouldBe true
+    val docs = minuteKeyDocs.map { case (id, d) => s"""{"id":"$id","d":"$d"}""" }.toList
+    implicit val minuteKeyBulkOptions: BulkOptions =
+      BulkOptions(defaultIndex = minuteKeyIndex, logEvery = 1000)
+    implicit def minuteKeyListToSource[T](list: List[T]): Source[T, NotUsed] =
+      Source.fromIterator(() => list.iterator)
+    client.bulk[String](docs, identity, idKey = Some(Set("id"))) match {
+      case ElasticSuccess(_)     => client.refresh(minuteKeyIndex)
+      case ElasticFailure(error) => fail(s"Bulk indexing $minuteKeyIndex failed: ${error.message}")
+    }
+  }
+
+  "a GROUP BY DATE_TRUNC(d, MINUTE)" should
+  "answer one group per minute, as DuckDB's date_trunc('minute', d)" in {
+    minuteKeysLoaded
+    // DuckDB: date_trunc('minute', d) over the UTC instants, each minute with its count, in order
+    val expected: Seq[Seq[String]] =
+      minuteKeyDocs
+        .groupBy { case (_, d) => d.truncatedTo(ChronoUnit.MINUTES) }
+        .toSeq
+        .sortBy { case (minute, _) => minute.toEpochMilli }
+        .map { case (minute, docs) => Seq(utc(minute), docs.size.toString) }
+    // non-vacuity: more minutes than months, one of them holding three documents
+    expected shouldBe Seq(
+      Seq("2024-05-14T09:30", "3"),
+      Seq("2024-05-14T09:31", "1"),
+      Seq("2024-05-27T18:05", "1"),
+      Seq("2024-06-01", "1")
+    )
+    val select =
+      s"SELECT DATE_TRUNC(d, MINUTE) AS m, COUNT(*) AS c FROM $minuteKeyIndex " +
+      "GROUP BY DATE_TRUNC(d, MINUTE)"
+    def rows(sql: String): Either[String, Seq[Seq[String]]] =
+      gatewayRows(sql).map(
+        _.map(row => Seq("m", "c").map(c => row.get(c).map(dateKeyText).getOrElse("<absent>")))
+      )
+    val outcomes = Seq(
+      // ORDER BY m: the groups in the key's order
+      rows(s"$select ORDER BY m") match {
+        case Right(rs) if rs == expected => None
+        case other =>
+          Some(s"[$select ORDER BY m] expected $expected, got ${other.toString.take(400)}")
+      },
+      // no ORDER BY: the same groups, in any order
+      rows(select).map(_.sortBy(_.mkString("|"))) match {
+        case Right(rs) if rs == expected.sortBy(_.mkString("|")) => None
+        case other => Some(s"[$select] expected $expected, got ${other.toString.take(400)}")
+      }
+    ).flatten
     withClue(s"${outcomes.size} wrong:\n${outcomes.mkString("\n")}\n") { outcomes shouldBe empty }
   }
 
