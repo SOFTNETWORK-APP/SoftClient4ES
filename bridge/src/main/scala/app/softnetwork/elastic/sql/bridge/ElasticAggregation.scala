@@ -533,6 +533,7 @@ object ElasticAggregation {
             // (`Bucket.isTemporalScriptKey`) is a different fact, asked by that classifier alone:
             // no bridge reads it.
             if (bucket.isDateHistogram) {
+              // MINUTE by name: the ES 8/9 Java client's withJson reads "1m" as MONTH (alias "1M")
               val interval: Option[DateHistogramInterval] =
                 bucket.dateHistogramUnit.flatMap {
                   case TimeUnit.YEARS    => Option(DateHistogramInterval.Year)
@@ -541,7 +542,7 @@ object ElasticAggregation {
                   case TimeUnit.WEEKS    => Option(DateHistogramInterval.Week)
                   case TimeUnit.DAYS     => Option(DateHistogramInterval.Day)
                   case TimeUnit.HOURS    => Option(DateHistogramInterval.Hour)
-                  case TimeUnit.MINUTES  => Option(DateHistogramInterval.Minute)
+                  case TimeUnit.MINUTES  => Option(DateHistogramInterval.fromString("minute"))
                   case TimeUnit.SECONDS  => Option(DateHistogramInterval.Second)
                   case _                 => None
                 }
