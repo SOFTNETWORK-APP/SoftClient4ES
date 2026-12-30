@@ -1343,7 +1343,7 @@ trait RestHighLevelClientBulkApi extends BulkApi with RestHighLevelClientHelpers
     * @param result
     *   raw result from the bulk
     * @return
-    *   sequence of Right(id) for success or Left(failed) for failure
+    *   sequence of Right(id) for success or Left(failed) for failure, in the order of the batch
     */
   override private[client] def extractBulkResults(
     result: BulkResultType,
@@ -1372,60 +1372,56 @@ trait RestHighLevelClientBulkApi extends BulkApi with RestHighLevelClientHelpers
       }
     }
 
-    // process failed items
-    val failedItems = result.getItems.filter(_.isFailed).map { item =>
-      val failure = item.getFailure
-      val statusCode = item.status().getStatus
-      val errorType = Option(failure.getType).getOrElse("unknown")
-      val errorReason = Option(failure.getMessage).getOrElse("Unknown error")
+    val results: Seq[Either[FailedDocument, SuccessfulDocument]] =
+      result.getItems.toSeq.zipWithIndex.map { case (item, position) =>
+        if (!item.isFailed)
+          Right(SuccessfulDocument(id = item.getId, index = item.getIndex))
+        else {
+          val failure = item.getFailure
+          val statusCode = item.status().getStatus
+          val errorType = Option(failure.getType).getOrElse("unknown")
+          val errorReason = Option(failure.getMessage).getOrElse("Unknown error")
 
-      val itemId = item.getId
-      val itemIndex = item.getIndex
+          val itemId = item.getId
+          val itemIndex = item.getIndex
 
-      val originalItemOpt = originalBatch
-        .find(o => o.id.contains(itemId) && o.index == itemIndex)
+          val originalItemOpt = itemAt(originalBatch, position, itemIndex, itemId)
 
-      // Determine if the error is retryable
-      val isRetryable = originalItemOpt.isDefined && (BulkErrorAnalyzer.isRetryable(statusCode) ||
-      BulkErrorAnalyzer.isRetryableByType(errorType))
+          // Determine if the error is retryable
+          val isRetryable =
+            originalItemOpt.isDefined && (BulkErrorAnalyzer.isRetryable(statusCode) ||
+            BulkErrorAnalyzer.isRetryableByType(errorType))
 
-      val originalItem = originalItemOpt.getOrElse(
-        BulkItem(
-          index = itemIndex,
-          id = Some(itemId),
-          document = "",
-          parent = None,
-          action = item.getOpType match {
-            case DocWriteRequest.OpType.INDEX  => BulkAction.INDEX
-            case DocWriteRequest.OpType.CREATE => BulkAction.INDEX
-            case DocWriteRequest.OpType.UPDATE => BulkAction.UPDATE
-            case DocWriteRequest.OpType.DELETE => BulkAction.DELETE
-          }
-        )
-      )
+          val originalItem = originalItemOpt.getOrElse(
+            BulkItem(
+              index = itemIndex,
+              id = Some(itemId),
+              document = "",
+              parent = None,
+              action = item.getOpType match {
+                case DocWriteRequest.OpType.INDEX  => BulkAction.INDEX
+                case DocWriteRequest.OpType.CREATE => BulkAction.INDEX
+                case DocWriteRequest.OpType.UPDATE => BulkAction.UPDATE
+                case DocWriteRequest.OpType.DELETE => BulkAction.DELETE
+              }
+            )
+          )
 
-      Left(
-        FailedDocument(
-          id = originalItem.id.getOrElse("unknown"),
-          index = originalItem.index,
-          document = originalItem.document,
-          error = BulkError(
-            message = errorReason,
-            `type` = errorType,
-            status = statusCode
-          ),
-          retryable = isRetryable
-        )
-      )
-    }
-
-    // process successful items
-    val successfulItems =
-      result.getItems.filterNot(_.isFailed).map { item =>
-        Right(SuccessfulDocument(id = item.getId, index = item.getIndex))
+          Left(
+            FailedDocument(
+              id = originalItem.id.getOrElse("unknown"),
+              index = originalItem.index,
+              document = originalItem.document,
+              error = BulkError(
+                message = errorReason,
+                `type` = errorType,
+                status = statusCode
+              ),
+              retryable = isRetryable
+            )
+          )
+        }
       }
-
-    val results = failedItems ++ successfulItems
 
     // if no individual results but overall failure, mark all as failed
     if (results.isEmpty && originalBatch.nonEmpty) {

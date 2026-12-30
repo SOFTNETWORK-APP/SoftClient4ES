@@ -654,6 +654,9 @@ object Table {
     * alias is kept because `Table.render` is the name the FROM/JOIN surface documents.
     */
   def render(parts: Seq[NamePart], name: String): String = renderName(parts, name)
+
+  /** Whether `name` names several indices: a `*` wildcard or a comma list. */
+  private[elastic] def isPattern(name: String): Boolean = name.contains("*") || name.contains(",")
 }
 
 case class Table(

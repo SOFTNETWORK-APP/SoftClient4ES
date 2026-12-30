@@ -22,16 +22,25 @@ import akka.stream.{FlowShape, Materializer}
 import akka.stream.scaladsl.{Balance, Flow, GraphDSL, Merge, Sink, Source}
 import app.softnetwork.elastic.client.bulk._
 import app.softnetwork.elastic.client.file._
-import app.softnetwork.elastic.client.result.{ElasticResult, ElasticSuccess}
+import app.softnetwork.elastic.client.result.{
+  ElasticError,
+  ElasticFailure,
+  ElasticResult,
+  ElasticSuccess
+}
 import app.softnetwork.elastic.sql.query.{FileFormat, Unknown}
-import app.softnetwork.elastic.sql.schema.CompositeKey
+import app.softnetwork.elastic.sql.schema.{CompositeKey, NullKeyColumn, Schema}
+import com.fasterxml.jackson.databind.JsonNode
 import org.apache.hadoop.conf.Configuration
 
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.FiniteDuration
 
 import scala.language.implicitConversions
+import scala.util.control.NonFatal
 
 /** Bulk API for Elasticsearch clients.
   */
@@ -111,12 +120,12 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
       skipInvalid = skipInvalid,
       format = format,
       hadoopConf = hadoopConf,
-      nullAwareKey = false
+      keyForm = CompositeKey.Form.ClientOnly
     )
 
-  /** TF-2c (A-15, Amendment 2) -- [[bulkFromFile]] whose `idKey` is a NULL-aware key when
-    * `nullAwareKey` (`Table.nullAwareKey`): the `_id` its pipeline writes (`CompositeKey.idOf`).
-    * `COPY INTO` passes its target's; the public method, `false`.
+  /** [[bulkFromFile]] whose `idKey` is a table's PRIMARY KEY, of the form `keyForm`
+    * (`Table.keyForm`): the `_id` its pipeline writes (`CompositeKey.idOf`). `COPY INTO` passes its
+    * target's; the public method knows no table: a key's text as it is.
     */
   private[client] def bulkFromFileOf(
     filePath: String,
@@ -133,7 +142,7 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
     skipInvalid: Boolean,
     format: FileFormat,
     hadoopConf: Option[Configuration],
-    nullAwareKey: Boolean
+    keyForm: CompositeKey.Form
   )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] = {
 
     implicit val ec: ExecutionContext = system.dispatcher
@@ -159,7 +168,7 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
       delete = delete,
       parentIdKey = parentIdKey,
       callbacks = callbacks,
-      nullAwareKey = nullAwareKey
+      keyForm = keyForm
     )
   }
 
@@ -278,12 +287,12 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
       delete,
       parentIdKey,
       callbacks,
-      nullAwareKey = false
+      keyForm = CompositeKey.Form.ClientOnly
     )
 
-  /** TF-2c (A-15, Amendment 2) -- [[bulkWithResult]] whose `idKey` is a NULL-aware key when
-    * `nullAwareKey` (`Table.nullAwareKey`): the `_id` its pipeline writes (`CompositeKey.idOf`).
-    * `INSERT` passes its target's; the public method, `false`. A wrapper forwards it
+  /** [[bulkWithResult]] whose `idKey` is a table's PRIMARY KEY, of the form `keyForm`
+    * (`Table.keyForm`): the `_id` its pipeline writes (`CompositeKey.idOf`). `INSERT` passes its
+    * target's; the public method knows no table: a key's text as it is. A wrapper forwards it
     * (`ElasticClientDelegator`), as it forwards [[bulkWithResult]].
     */
   private[client] def bulkWithResultOf[D](
@@ -297,7 +306,7 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
     delete: Option[Boolean],
     parentIdKey: Option[String],
     callbacks: BulkCallbacks,
-    nullAwareKey: Boolean
+    keyForm: CompositeKey.Form
   )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] = {
 
     implicit val materializer: Materializer = Materializer(system)
@@ -316,7 +325,7 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
       update,
       delete,
       parentIdKey,
-      nullAwareKey
+      keyForm
     )
       .runWith(Sink.fold((Set.empty[String], Seq.empty[FailedDocument], Set.empty[String])) {
         case ((successIds, failedDocs, indices), Right(successfulDoc)) =>
@@ -417,11 +426,11 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
       update,
       delete,
       parentIdKey,
-      nullAwareKey = false
+      keyForm = CompositeKey.Form.ClientOnly
     )
 
-  /** TF-2c (A-15, Amendment 2) -- [[bulkSource]] whose `idKey` is a NULL-aware key when
-    * `nullAwareKey`: read by [[bulkWithResultOf]]; the public method, `false`.
+  /** [[bulkSource]] whose `idKey` is a table's PRIMARY KEY, of the form `keyForm`: read by
+    * [[bulkWithResultOf]].
     */
   private[client] def bulkSourceOf[D](
     items: Source[D, NotUsed],
@@ -433,27 +442,232 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
     update: Option[Boolean],
     delete: Option[Boolean],
     parentIdKey: Option[String],
-    nullAwareKey: Boolean
+    keyForm: CompositeKey.Form
   )(implicit
     bulkOptions: BulkOptions,
     system: ActorSystem
   ): Source[Either[FailedDocument, SuccessfulDocument], NotUsed] = {
 
+    // the values in `idKey`'s iteration order, which for a declared key is its declared order
+    // (`IndicesApi` passes a `ListSet`)
+    val keys = idKey.map(_.toSeq)
+    val keyed = items.map { item =>
+      toBulkItem(
+        toDocument,
+        indexKey,
+        keys,
+        suffixDateKey,
+        suffixDatePattern,
+        update,
+        delete,
+        parentIdKey,
+        keyForm,
+        item
+      )
+    }
+
     bulkStream(
-      items.map { item =>
-        toBulkItem(
-          toDocument,
-          indexKey,
-          idKey,
-          suffixDateKey,
-          suffixDatePattern,
-          update,
-          delete,
-          parentIdKey,
-          nullAwareKey,
-          item
-        )
+      (keys, keyForm) match {
+        // only an upsert into a table whose `_id` a template writes may have an earlier `_id`
+        case (Some(columns), _: CompositeKey.Form.Template)
+            if update.contains(true) && !delete.contains(true) =>
+          whereStored(keyed, columns, keyForm)
+        case _ => keyed.map(_.item)
       }
+    )
+  }
+
+  /** The items of an upsert, each under the `_id` its row is stored under ([[EarlierIds]]). A
+    * request to write that holds no item with an earlier `_id` asks nothing; any other asks once,
+    * and the first one reads what the table's pipeline holds.
+    *
+    * Where that pipeline does not write the `_id` the table's key gives, the client cannot know
+    * under which one a row is, nor recognise it: 0.25.0's stand. So they do for a user who may
+    * write the table and not read it (403), with one warning; any other failure fails the write,
+    * which would store rows twice.
+    */
+  private def whereStored(
+    items: Source[EarlierIds.Keyed, NotUsed],
+    columns: Seq[String],
+    keyForm: CompositeKey.Form
+  )(implicit bulkOptions: BulkOptions, system: ActorSystem): Source[BulkItem, NotUsed] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    val unreadable = new AtomicBoolean(false)
+    lazy val written: Future[Boolean] = keyForm match {
+      case template: CompositeKey.Form.Template => templateWritten(template, columns)
+      case _                                    => Future.successful(true)
+    }
+
+    items
+      .grouped(bulkOptions.maxBulkSize)
+      .mapAsync(1) { batch =>
+        val asked = batch.filter(_.asked)
+        if (asked.isEmpty) Future.successful(batch.map(_.item).toList)
+        else
+          written.flatMap {
+            case true if !unreadable.get =>
+              val ids = asked.flatMap(_.places).filter(CompositeKey.writable).distinct
+              // a partitioned table: its items are written to its partitions, any of which may not
+              // exist yet
+              val partitions = asked.map(_.item.index).distinct match {
+                case Seq(index) if index == bulkOptions.defaultIndex => Nil
+                case indices                                         => indices
+              }
+              rowsStoredAt(ids, partitions, columns, keyForm).map {
+                case Right(stored) =>
+                  batch.map(EarlierIds.placed(_, partitions, stored)).toList
+                case Left(_) =>
+                  if (unreadable.compareAndSet(false, true))
+                    logger.warn(
+                      s"⚠️ The upsert into ${bulkOptions.defaultIndex} could not check the ids " +
+                      "earlier versions wrote for its keys (no read privilege): a row stored " +
+                      "under one of them may be stored twice."
+                    )
+                  batch.map(EarlierIds.unchecked).toList
+              }
+            case _ => Future.successful(batch.map(EarlierIds.unchecked).toList)
+          }
+      }
+      .mapConcat(identity)
+  }
+
+  /** Whether the pipelines of the table give its rows the `_id` its key's template renders
+    * (`CompositeKey.rendersTemplate`). One that may not be read (403) is taken for the table's.
+    */
+  private def templateWritten(form: CompositeKey.Form.Template, columns: Seq[String])(implicit
+    bulkOptions: BulkOptions,
+    system: ActorSystem
+  ): Future[Boolean] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    def holds(pipeline: String)(rule: String => Boolean): Future[Boolean] =
+      whenAvailable[Option[String]](Future(this match {
+        case api: PipelineApi => api.executeGetPipeline(pipeline)
+        // every client is a PipelineApi
+        case _ => ElasticFailure(ElasticError("No pipeline API", statusCode = Some(403)))
+      })).flatMap {
+        case ElasticSuccess(found)                                   => Future(found.exists(rule))
+        case ElasticFailure(error) if error.statusCode.contains(403) => Future.successful(true)
+        case ElasticFailure(error) if error.statusCode.contains(404) => Future.successful(false)
+        case ElasticFailure(error)                                   => Future.failed(error)
+      }
+    holds(form.pipeline)(CompositeKey.rendersTemplate(_, columns)).flatMap {
+      case true =>
+        form.finalPipeline match {
+          case Some(pipeline) => holds(pipeline)(CompositeKey.leavesKey(_, columns))
+          case None           => Future.successful(true)
+        }
+      case _ => Future.successful(false)
+    }
+  }
+
+  /** The statuses of a cluster that is busy or restarting. */
+  private def isUnavailable(status: Int): Boolean =
+    status == 429 || status == 502 || status == 503 || status == 504
+
+  /** The answer of `request`, sent again as a bulk item is while Elasticsearch is not available:
+    * the statement's own retries and delays.
+    */
+  private def whenAvailable[T](
+    request: => Future[ElasticResult[T]],
+    attempt: Int = 0
+  )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[ElasticResult[T]] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    request.flatMap {
+      case ElasticFailure(error)
+          if bulkOptions.retryOnFailure && attempt < bulkOptions.maxRetries &&
+            error.statusCode.exists(isUnavailable) =>
+        akka.pattern.after(retryDelayOf(attempt), system.scheduler) {
+          whenAvailable(request, attempt + 1)
+        }
+      case answer => Future.successful(answer)
+    }
+  }
+
+  /** The rows of the table stored under `ids`, each with the `_id` its own key gives it; `Left`
+    * when the table may not be read (403). One search, unless it asks for more rows than one search
+    * answers: over 10,000 (`ids` in many partitions) and as many answered, or over the index's own
+    * `max_result_window`, which Elasticsearch refuses. Each half is then asked on its own.
+    */
+  private def rowsStoredAt(
+    ids: Seq[String],
+    partitions: Seq[String],
+    columns: Seq[String],
+    keyForm: CompositeKey.Form
+  )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[EarlierIds.Found] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    val index =
+      if (partitions.isEmpty) bulkOptions.defaultIndex else s"${bulkOptions.defaultIndex}-*"
+    val search = ElasticQuery(EarlierIds.query(ids, partitions, columns), Seq(index))
+    def answer: Future[ElasticResult[Option[JsonNode]]] = (this match {
+      case api: SearchApi =>
+        api.executeSingleSearchAsync(search).recover { case NonFatal(e) =>
+          ElasticFailure(
+            ElasticError(message = e.getMessage, cause = Some(e), statusCode = statusOf(e))
+          )
+        }
+      // every client is a SearchApi
+      case _ =>
+        Future.successful(ElasticFailure(ElasticError("No search API", statusCode = Some(403))))
+    }).map {
+      // some shards answered: the rows of the others are missing
+      case ElasticSuccess(Some(response)) if ShardFailures.of(response).isDefined =>
+        ElasticFailure(shardError(response, index))
+      case other => other
+    }
+    val halves: List[(Seq[String], Seq[String])] =
+      if (ids.size > 1) {
+        val (first, second) = ids.splitAt(ids.size / 2)
+        List(first -> partitions, second -> partitions)
+      } else if (partitions.size > 1) {
+        val (first, second) = partitions.splitAt(partitions.size / 2)
+        List(ids -> first, ids -> second)
+      } else Nil
+    def byHalves: Future[EarlierIds.Found] =
+      halves.foldLeft(Future.successful[EarlierIds.Found](Right(Map.empty))) {
+        case (found, (someIds, somePartitions)) =>
+          found.flatMap {
+            case Right(rows) =>
+              rowsStoredAt(someIds, somePartitions, columns, keyForm).map(_.map(rows ++ _))
+            case refused => Future.successful(refused)
+          }
+      }
+    whenAvailable(answer).flatMap {
+      case ElasticSuccess(Some(response)) =>
+        if (
+          halves.nonEmpty && EarlierIds.asked(ids, partitions) > EarlierIds.MaxHits &&
+          EarlierIds.hits(response).size >= EarlierIds.MaxHits
+        ) byHalves
+        else Future.successful(Right(EarlierIds.stored(response, partitions, columns, keyForm)))
+      // the window: a 400, a 500 on Elasticsearch 6. Any other refusal of the search comes back
+      // from the smallest half, after log2(ids) requests
+      case ElasticFailure(error)
+          if halves.nonEmpty && error.statusCode.exists(s => s == 400 || s == 500) =>
+        byHalves
+      case ElasticSuccess(None) =>
+        Future.failed(
+          ElasticError(
+            s"The rows of $index could not be read",
+            statusCode = Some(500),
+            index = Some(index)
+          )
+        )
+      case ElasticFailure(error) if error.statusCode.contains(403) =>
+        Future.successful(Left(error))
+      case ElasticFailure(error) => Future.failed(error)
+    }
+  }
+
+  /** The error of a search some shards of which failed; a 503 when each only had no room for it, as
+    * a single shard's index answers.
+    */
+  private def shardError(response: JsonNode, index: String): ElasticError = {
+    val failures = ShardFailures.of(response).toSeq.flatMap(_.failures)
+    val busy = failures.nonEmpty &&
+      failures.forall(f => BulkErrorAnalyzer.isRetryableByType(ShardFailures.typeOf(f)))
+    val error = ShardFailures.error(response).getOrElse(ElasticError("Unknown shard failure"))
+    error.copy(
+      index = Some(index),
+      statusCode = if (busy) Some(503) else error.statusCode
     )
   }
 
@@ -513,24 +727,21 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
       .map(_.map(toBulkAction))
       // ✅ Execution of bulk with parallelism
       .via(balancedBulkFlow(bulkOptions.balance))
-      // ✅ Extracting results with original batch
+      // ✅ Extracting results with original batch, each with the item it is of
       .mapConcat { case (result, originalBatch) =>
-        extractBulkResults(result, originalBatch)
+        withItems(extractBulkResults(result, originalBatch), originalBatch)
       }
       // ✅ Automatic retry of failures
-      .mapAsync(1) {
-        case success @ Right(_) =>
-          Future.successful(success)
-
-        case failure @ Left(failed) if bulkOptions.retryOnFailure && failed.retryable =>
-          retryWithBackoff(failed, bulkOptions.maxRetries)
+      .mapAsync[Either[FailedDocument, SuccessfulDocument]](1) {
+        case (Left(failed), Some(item)) if bulkOptions.retryOnFailure && failed.retryable =>
+          retryWithBackoff(item, bulkOptions.maxRetries)
             .map {
               case true  => Right(SuccessfulDocument(id = failed.id, index = failed.index))
-              case false => failure
+              case false => Left(failed)
             }
 
-        case failure =>
-          Future.successful(failure)
+        case (outcome, _) =>
+          Future.successful(outcome)
       }
   }
 
@@ -600,6 +811,52 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
       }
   }
 
+  /** [[bulkStreamWithResult]] for the rows of an `INSERT ... ON CONFLICT (conflictColumns) DO
+    * UPDATE` that a caller built itself, each item under an `_id` of the caller's.
+    *
+    * Where `conflictColumns` are the PRIMARY KEY of `target`, each item is written under the `_id`
+    * the table gives its row (`Table.documentId`), the one every other write of that key addresses;
+    * a row already stored under the caller's `_id` is updated there, not stored twice: one search
+    * per bulk request, and one read of the table's pipeline. Anywhere else, and where that pipeline
+    * writes another `_id`, the caller's `_id`s stand.
+    *
+    * @param items
+    *   the [[BulkItem]] stream to bulk-write, to `target`; only its updates are re-keyed
+    * @param target
+    *   the schema of the table written, as `INSERT` reads it (`IndicesApi.getIndex`): a cached one
+    *   may name a pipeline the table no longer has
+    * @param conflictColumns
+    *   the columns of the `ON CONFLICT` clause
+    * @param callbacks
+    *   per-event callbacks (`onSuccess`, `onFailure`, `onComplete`)
+    * @param bulkOptions
+    *   chunking, retry, parallelism settings; `defaultIndex` is the table written
+    * @param system
+    *   Akka actor system for materialization
+    * @return
+    *   future of the aggregated [[BulkResult]]
+    */
+  def bulkUpsertWithResult(
+    items: Source[BulkItem, NotUsed],
+    target: Schema,
+    conflictColumns: Seq[String],
+    callbacks: BulkCallbacks = BulkCallbacks.default
+  )(implicit
+    bulkOptions: BulkOptions,
+    system: ActorSystem
+  ): Future[BulkResult] =
+    if (!target.isKeyedBy(conflictColumns)) bulkStreamWithResult(items, callbacks)
+    else {
+      val columns = target.primaryKey
+      val keyed = items.map { item =>
+        if (item.action == BulkAction.UPDATE) {
+          val row = mapper.convertValue(mapper.readTree(item.document), classOf[Map[String, Any]])
+          keyedItem(item, row, columns, target.keyForm, item.id.toList)
+        } else EarlierIds.Keyed(item)
+      }
+      bulkStreamWithResult(whereStored(keyed, columns, target.keyForm), callbacks)
+    }
+
   /** Backward compatible API (old signature).
     *
     * @deprecated
@@ -667,7 +924,8 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
     * @param result
     *   raw result from the bulk
     * @return
-    *   sequence of Right(id) for success or Left(failed) for failure
+    *   sequence of Right(id) for success or Left(failed) for failure, one per item of
+    *   `originalBatch` and in its order, which is the one Elasticsearch answers in
     */
   private[client] def extractBulkResults(
     result: BulkResultType,
@@ -683,6 +941,36 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
   // ========================================================================
   // PRIVATE HELPERS
   // ========================================================================
+
+  /** The item of `originalBatch` the answer at `position` is of, when it names the same document:
+    * found by its position, a batch may hold one `_id` twice.
+    */
+  private[client] def itemAt(
+    originalBatch: Seq[BulkItem],
+    position: Int,
+    index: String,
+    id: String
+  ): Option[BulkItem] =
+    originalBatch.lift(position).filter(item => item.index == index && item.id.contains(id))
+
+  /** Each outcome of a bulk request with the item it is of: the one at its position. An answer that
+    * does not hold one outcome per item gives no position: then the first item of that `_id` and
+    * index no other outcome is of.
+    */
+  private def withItems(
+    outcomes: Seq[Either[FailedDocument, SuccessfulDocument]],
+    originalBatch: Seq[BulkItem]
+  ): List[(Either[FailedDocument, SuccessfulDocument], Option[BulkItem])] =
+    if (outcomes.size == originalBatch.size)
+      outcomes.zip(originalBatch.map(Option(_))).toList
+    else {
+      val unmatched = originalBatch.toBuffer
+      outcomes.toList.map { outcome =>
+        val (id, index) = outcome.fold(f => (f.id, f.index), s => (s.id, s.index))
+        val at = unmatched.indexWhere(item => item.id.contains(id) && item.index == index)
+        outcome -> (if (at < 0) None else Some(unmatched.remove(at)))
+      }
+    }
 
   /** Flow with balance for parallelism */
   private def balancedBulkFlow(
@@ -734,9 +1022,13 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
     }
   }
 
+  /** The delay before the retry that follows `attempt` others */
+  private def retryDelayOf(attempt: Int)(implicit bulkOptions: BulkOptions): FiniteDuration =
+    bulkOptions.retryDelay * Math.pow(bulkOptions.retryBackoffMultiplier, attempt).toLong
+
   /** Retry with exponential backoff */
   private def retryWithBackoff(
-    failed: FailedDocument,
+    item: BulkItem,
     maxRetries: Int,
     currentRetry: Int = 0
   )(implicit
@@ -745,84 +1037,109 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
   ): Future[Boolean] = {
 
     implicit val ec: ExecutionContext = system.dispatcher
+    val id = item.id.getOrElse("")
 
     if (currentRetry >= maxRetries) {
-      logger.warn(s"Max retries ($maxRetries) reached for document ${failed.id}")
+      logger.warn(s"Max retries ($maxRetries) reached for document $id")
       return Future.successful(false)
     }
 
-    val delay = bulkOptions.retryDelay * Math
-      .pow(
-        bulkOptions.retryBackoffMultiplier,
-        currentRetry
-      )
-      .toLong
+    val delay = retryDelayOf(currentRetry)
 
     logger.info(
-      s"Retrying document ${failed.id} (attempt ${currentRetry + 1}/$maxRetries) " +
+      s"Retrying document $id (attempt ${currentRetry + 1}/$maxRetries) " +
       s"after ${delay.toMillis}ms"
     )
 
     akka.pattern.after(delay, system.scheduler) {
-      executeSingleDocument(failed)
+      executeSingleItem(item)
         .flatMap {
           case true =>
-            logger.info(s"✅ Successfully retried document ${failed.id}")
+            logger.info(s"✅ Successfully retried document $id")
             Future.successful(true)
 
           case false =>
-            logger.warn(s"❌ Retry failed for document ${failed.id}")
-            retryWithBackoff(failed, maxRetries, currentRetry + 1)
+            logger.warn(s"❌ Retry failed for document $id")
+            retryWithBackoff(item, maxRetries, currentRetry + 1)
         }
         .recoverWith { case ex: Throwable =>
-          logger.error(s"Exception during retry of ${failed.id}: ${ex.getMessage}")
-          retryWithBackoff(failed, maxRetries, currentRetry + 1)
+          logger.error(s"Exception during retry of $id: ${ex.getMessage}")
+          retryWithBackoff(item, maxRetries, currentRetry + 1)
         }
     }
   }
 
-  /** Execute a single document (for retry).
+  /** Execute a single item (for retry), as a bulk request of its own: the same action, `_id` and
+    * parent. An UPDATE sent as an index would replace the row, and lose the columns it does not
+    * hold.
     *
-    * @param failed
-    *   failed document to retry
+    * @param item
+    *   item to retry
     * @return
     *   Future[Boolean] indicating success
     */
-  private def executeSingleDocument(
-    failed: FailedDocument
-  )(implicit system: ActorSystem): Future[Boolean] = {
+  private def executeSingleItem(
+    item: BulkItem
+  )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[Boolean] = {
     implicit val ec: ExecutionContext = system.dispatcher
-    indexAsync(failed.index, failed.document, failed.id).flatMap {
-      case ElasticSuccess(true) =>
-        Future.successful(true)
+    Source
+      .single(Seq(toBulkAction(item)))
+      .via(bulkFlow)
+      .runWith(Sink.head)
+      .map(result => extractBulkResults(result, Seq(item)).headOption.exists(_.isRight))
+  }
 
-      case _ =>
-        Future.successful(false)
+  /** `item` under the `_id` it is sent with: for an upsert, the one its table gives `row`
+    * (`CompositeKey.idOf`), with the other ones the row may be stored under, `known` and 0.25.0's;
+    * for an INSERT, `CompositeKey.insertIdOf`.
+    */
+  private def keyedItem(
+    item: BulkItem,
+    row: Map[String, Any],
+    columns: Seq[String],
+    keyForm: CompositeKey.Form,
+    known: List[String]
+  )(implicit bulkOptions: BulkOptions): EarlierIds.Keyed = {
+    val upsert = item.action == BulkAction.UPDATE
+    val id =
+      try if (upsert) CompositeKey.idOf(row, columns, keyForm)
+      else CompositeKey.insertIdOf(row, columns, keyForm)
+      catch {
+        case NullKeyColumn(column) =>
+          throw ElasticError(
+            message =
+              s"A row written to ${bulkOptions.defaultIndex} has no value for its primary key " +
+              s"column '$column': a document key cannot be NULL.",
+            operation = Some("bulk"),
+            index = Some(bulkOptions.defaultIndex),
+            statusCode = Some(400)
+          )
+      }
+    if (!upsert) EarlierIds.Keyed(item.copy(id = Some(id)))
+    else {
+      val earlier = keyForm match {
+        case _: CompositeKey.Form.Template => known ++ CompositeKey.earlierIdOf(row, columns, id)
+        case _                             => known
+      }
+      EarlierIds.keyed(item, id, earlier, CompositeKey.digestOf(row, columns))
     }
   }
 
   private def toBulkItem[D](
     toDocument: D => String,
     indexKey: Option[String],
-    idKey: Option[Set[String]],
+    keys: Option[Seq[String]],
     suffixDateKey: Option[String],
     suffixDatePattern: Option[String],
     update: Option[Boolean],
     delete: Option[Boolean],
     parentIdKey: Option[String],
-    nullAwareKey: Boolean,
+    keyForm: CompositeKey.Form,
     item: D
-  )(implicit bulkOptions: BulkOptions): BulkItem = {
+  )(implicit bulkOptions: BulkOptions): EarlierIds.Keyed = {
     val document = toDocument(item)
     val jsonNode = mapper.readTree(document)
     val jsonMap = mapper.convertValue(jsonNode, classOf[Map[String, Any]])
-
-    // extract id -- the `_id` the table's PRIMARY KEY pipeline writes (`CompositeKey`), so that an
-    // upsert addresses the row that pipeline stored: the values in `keys`' iteration order, which
-    // for a declared key is its declared order (`IndicesApi` passes a `ListSet`). `toSeq` BEFORE
-    // `map`: mapping the Set itself collapsed equal values, so the key (7, 7) became "7".
-    // TF-2c (Amendment 2) -- a NULL-aware key's NULL component is the one its script writes
-    val id = idKey.map(keys => CompositeKey.idOf(jsonMap, keys.toSeq, nullAwareKey))
 
     // extract final index name
     val indexFromKeyOrOptions = indexKey
@@ -860,7 +1177,13 @@ trait BulkApi extends BulkTypes with ElasticClientHelpers {
         }
     }
 
-    BulkItem(index, action, document, id, parent)
+    // an upsert takes the `_id` the table's PRIMARY KEY pipeline writes, to address the row that
+    // pipeline stored
+    val bulkItem = BulkItem(index, action, document, None, parent)
+    keys match {
+      case Some(columns) => keyedItem(bulkItem, jsonMap, columns, keyForm, Nil)
+      case None          => EarlierIds.Keyed(bulkItem)
+    }
   }
 
 }
