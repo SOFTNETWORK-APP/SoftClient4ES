@@ -309,6 +309,22 @@ object SubqueryScope {
   private[query] def validatingInside[T](statement: SingleSearch)(body: => T): T =
     enclosingStatements.withValue(statement :: enclosingStatements.value)(body)
 
+  /** Whether the statement being validated is a materialized view's body, or nested in one (TF-5).
+    * Thread-scoped for the reason [[enclosingStatements]] gives.
+    */
+  private val materializedViewBody: DynamicVariable[Boolean] = new DynamicVariable[Boolean](false)
+
+  /** Read by a rule whose remedy a materialized view refuses, to give the view's instead -- only
+    * once the rule refuses.
+    */
+  private[query] def inMaterializedView: Boolean = materializedViewBody.value
+
+  /** Run `body` -- the validation of a materialized view's body -- so that its refusals are worded
+    * for a view ([[inMaterializedView]]).
+    */
+  private[query] def validatingMaterializedView[T](body: => T): T =
+    materializedViewBody.withValue(true)(body)
+
   def correlatedReferences(body: DqlStatement, outer: SingleSearch): Seq[Identifier] =
     correlatedReferences(body, correlationNames(outer))
 

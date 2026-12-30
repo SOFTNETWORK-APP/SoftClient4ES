@@ -147,6 +147,15 @@ class ParseRejectionMessageSpec extends AnyFlatSpec with Matchers with BeforeAnd
   // ZERO coverage. Its fold changes BOTH the message (`Operation failed: ...` ->
   // `Error parsing pipeline DDL statement: ...`) and the status (`None` -> `Some(400)`), so it is
   // exercised here. `NopeClientApi` is an `ElasticClientApi`, so this stays Docker-free.
+  it should "keep a view's remedy whole when the reason is cut (TF-5)" in {
+    val columns = (1 to 20).map(i => s"a_long_column_name_$i").mkString(", ")
+    val error = rejectionOf(s"CREATE MATERIALIZED VIEW v AS SELECT $columns, COUNT(id) AS n FROM t")
+    error.message should include(GatewayApi.ExcerptEllipsis)
+    error.message should endWith(
+      ": add a GROUP BY, or write the aggregate as a window in a query on the view"
+    )
+  }
+
   it should "report a pipeline DDL parse rejection with an honest status" in {
     client.pipeline("CREATE PIPELINE p AS SELECT a FROM t WHERE (b = 1") match {
       case ElasticFailure(error) =>
