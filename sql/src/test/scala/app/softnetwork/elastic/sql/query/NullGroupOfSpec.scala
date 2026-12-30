@@ -201,13 +201,310 @@ class NullGroupOfSpec extends AnyFlatSpec with Matchers {
     GroupedRowOrder.of(single(one + "GROUP BY pz ORDER BY pz DESC")) shouldBe None
   }
 
-  it should "place a NULL key last under DESC too: a DESC level key reads NULL below every value" in {
-    val order = GroupedRowOrder.of(single(two + "GROUP BY g, pz ORDER BY pz DESC LIMIT 4"))
-    order.map(_.sortKeys) shouldBe Some(Seq("pz" -> Desc))
-    order.map(_.lowNulls) shouldBe Some(Set("pz"))
+  it should "name the sort columns whose groups with no value Elasticsearch may order first" in {
+    def heads(select: String, orderBy: String): Set[String] =
+      GroupedRowOrder
+        .of(single(s"SELECT pz, $select FROM t GROUP BY pz ORDER BY $orderBy LIMIT 2"))
+        .map(_.headNulls)
+        .getOrElse(fail(s"[$orderBy] no order"))
+    // -Infinity for a MAX, +Infinity for a MIN, NaN for an AVG (first under DESC on 8 and 9)
+    heads("MAX(n) AS m", "m ASC") shouldBe Set("m")
+    heads("MAX(n) AS m", "m DESC") shouldBe empty
+    heads("MIN(n) AS m", "m DESC") shouldBe Set("m")
+    heads("MIN(n) AS m", "m ASC") shouldBe empty
+    heads("AVG(n) AS a", "a DESC") shouldBe Set("a")
+    heads("AVG(n) AS a", "a ASC") shouldBe empty
+    heads("STDDEV(n) AS d", "d DESC") shouldBe Set("d")
+    // 0 over no value, never NULL
+    heads("COUNT(*) AS c, SUM(n) AS s", "c DESC, s DESC") shouldBe empty
+    // a later key, and a key whose NULL group is a group of its own
+    heads("COUNT(*) AS c, MIN(n) AS m", "c DESC, m DESC, pz DESC") shouldBe Set("m")
     GroupedRowOrder
-      .of(single(two + "GROUP BY g, pz ORDER BY pz ASC LIMIT 4"))
-      .map(_.lowNulls) shouldBe Some(Set.empty[String])
+      .of(single(two + "GROUP BY g, pz ORDER BY pz DESC LIMIT 4"))
+      .map(o => (o.sortKeys, o.headNulls)) shouldBe Some((Seq("pz" -> Desc), Set.empty[String]))
+  }
+
+  it should "order ONE level with no NULL group where Elasticsearch may misplace a group with no value" in {
+    val where = "WHERE pz IS NOT NULL GROUP BY pz "
+    def of(select: String, rest: String): Option[GroupedRowOrder] =
+      GroupedRowOrder.of(single(s"SELECT pz, $select FROM t $where$rest"))
+    of("MIN(n) AS m", "ORDER BY m DESC").map(_.headNulls) shouldBe Some(Set("m"))
+    of("MAX(n) AS m", "ORDER BY m ASC LIMIT 2").map(_.headNulls) shouldBe Some(Set("m"))
+    // ...and only there: the level answers the others itself
+    of("MIN(n) AS m", "ORDER BY m ASC LIMIT 2") shouldBe None
+    of("COUNT(*) AS c", "ORDER BY c DESC, pz DESC LIMIT 2") shouldBe None
+  }
+
+  it should "order and cut the rows of ONE date histogram, which has no size and orders by its key" in {
+    def months(where: String, rest: String): SingleSearch =
+      single(
+        s"SELECT DATE_TRUNC(d, MONTH) AS k, COUNT(*) AS c FROM t $where" +
+        s"GROUP BY DATE_TRUNC(d, MONTH) $rest"
+      )
+    Seq("", "WHERE d IS NOT NULL ").foreach { where =>
+      withClue(s"[$where] ") {
+        val byCount = months(where, "ORDER BY c DESC LIMIT 3")
+        val level = byCount.buckets.head.name
+        GroupedRowOrder.of(byCount) shouldBe Some(
+          GroupedRowOrder(
+            Seq("c" -> Desc),
+            Some(3),
+            presorted = GroupedRowOrder.Presorted.Sorted(Seq(level))
+          )
+        )
+        GroupedRowOrder.of(months(where, "LIMIT 3")) shouldBe Some(GroupedRowOrder(Nil, Some(3)))
+        GroupedRowOrder.of(months(where, "ORDER BY k DESC LIMIT 3 OFFSET 1")) shouldBe
+        Some(GroupedRowOrder(Nil, Some(3), Some(1)))
+        // its key alone, and no cut: the level's own order
+        GroupedRowOrder.of(months(where, "ORDER BY k DESC")) shouldBe None
+      }
+    }
+  }
+
+  it should "say what tells a page on the response, and nothing for a page that hides no group" in {
+    def page(sql: String): Option[GroupedRowOrder.Page] =
+      GroupedRowOrder.of(single(sql)).flatMap(_.page)
+    page(one + "GROUP BY pz ORDER BY c DESC LIMIT 2") shouldBe None
+    page(one + "GROUP BY pz ORDER BY pz LIMIT 2 OFFSET 1") shouldBe None
+    page(two + "GROUP BY g, pz ORDER BY c DESC LIMIT 2") shouldBe None
+    page("SELECT pz, MIN(n) AS m FROM t GROUP BY pz ORDER BY m ASC LIMIT 2") shouldBe None
+    page("SELECT pz, MIN(n) AS m FROM t GROUP BY pz ORDER BY m DESC LIMIT 2 OFFSET 1") shouldBe
+    Some(GroupedRowOrder.Page(3, Seq("pz")))
+    page("SELECT pz, MIN(n) AS m FROM t GROUP BY pz ORDER BY m DESC") shouldBe None
+    page(one + "GROUP BY pz HAVING COUNT(*) > 1 ORDER BY pz LIMIT 2") shouldBe
+    Some(GroupedRowOrder.Page(2, Seq("pz"), having = 1, filtered = true))
+    page(one + "GROUP BY pz HAVING MAX(n) > 1 LIMIT 2") shouldBe
+    Some(GroupedRowOrder.Page(2, Seq("pz"), having = 1, filtered = true, unordered = true))
+    page(two + "GROUP BY g, pz HAVING COUNT(*) > 1 ORDER BY g, pz LIMIT 2") shouldBe
+    Some(GroupedRowOrder.Page(2, Seq("g", "pz"), having = 2, filtered = true))
+    // a condition on the ONE level's key is applied before its size
+    page(one + "GROUP BY pz HAVING pz <> 'a' ORDER BY c DESC LIMIT 3") shouldBe None
+    // ...as one on the outermost level's; one on a level below leaves its parents short
+    page(two + "GROUP BY g, pz HAVING g <> 'a' ORDER BY g, pz LIMIT 3") shouldBe None
+    page(two + "GROUP BY g, pz HAVING pz <> 'a' ORDER BY g, pz LIMIT 3") shouldBe
+    Some(GroupedRowOrder.Page(3, Seq("g", "pz"), having = 1, filtered = true))
+    // the groups with no value for a later key alone may be hidden there: a HAVING all the same
+    page(
+      "SELECT pz, COUNT(*) AS c, MIN(n) AS m FROM t GROUP BY pz HAVING COUNT(*) >= 100 " +
+      "ORDER BY c DESC, m DESC LIMIT 2"
+    ) shouldBe Some(GroupedRowOrder.Page(2, Seq("pz"), filtered = true))
+  }
+
+  it should "see that a HAVING keeps the first groups of its own ORDER BY" in {
+    def page(sql: String): Option[GroupedRowOrder.Page] =
+      GroupedRowOrder.of(single(sql)).flatMap(_.page)
+    val by = one + "GROUP BY pz HAVING "
+    Seq(
+      by + "COUNT(*) >= 100 ORDER BY c DESC LIMIT 10",
+      by + "c > 100 ORDER BY COUNT(*) DESC, pz LIMIT 10",
+      by + "NOT COUNT(*) <= 100 ORDER BY c DESC LIMIT 10",
+      by + "COUNT(*) > 100 AND COUNT(*) > 200 AND pz <> 'a' ORDER BY c DESC LIMIT 10",
+      by + "COUNT(*) < 4 ORDER BY c LIMIT 10",
+      // no ORDER BY: Elasticsearch's own order, the groups of most documents first
+      by + "COUNT(*) >= 100 LIMIT 10",
+      "SELECT pz, COUNT(*) FROM t GROUP BY pz HAVING COUNT(*) > 100 ORDER BY COUNT(*) DESC LIMIT 10",
+      "SELECT pz, MAX(n) AS m FROM t GROUP BY pz HAVING MAX(n) > 5 ORDER BY m DESC LIMIT 10",
+      "SELECT pz, MIN(n) AS m FROM t GROUP BY pz HAVING MIN(n) <= 5 ORDER BY m LIMIT 10"
+    ).foreach(sql => withClue(s"[$sql] ")(page(sql) shouldBe None))
+    val short = Some(GroupedRowOrder.Page(10, Seq("pz"), having = 1, filtered = true))
+    Seq(
+      // the other way, another aggregate, not a bound, a bound of a function of it
+      by + "COUNT(*) < 100 ORDER BY c DESC LIMIT 10",
+      by + "COUNT(*) > 100 ORDER BY c LIMIT 10",
+      by + "MAX(n) > 100 ORDER BY c DESC LIMIT 10",
+      by + "COUNT(*) > 100 AND MAX(n) > 1 ORDER BY c DESC LIMIT 10",
+      by + "COUNT(*) > 100 OR COUNT(*) < 5 ORDER BY c DESC LIMIT 10",
+      by + "COUNT(*) = 100 ORDER BY c DESC LIMIT 10",
+      by + "COALESCE(COUNT(*), 0) > 100 ORDER BY c DESC LIMIT 10",
+      by + "COUNT(*) > MAX(n) ORDER BY c DESC LIMIT 10"
+    ).foreach(sql => withClue(s"[$sql] ")(page(sql) shouldBe short))
+    // the groups with no value may come first there
+    page(
+      "SELECT pz, AVG(n) AS a FROM t GROUP BY pz HAVING AVG(n) > 5 ORDER BY a DESC LIMIT 10"
+    ) shouldBe short
+    // several levels: the last one is told; a level above, by its documents where they order it
+    page(two + "GROUP BY g, pz HAVING COUNT(*) > 100 ORDER BY c DESC LIMIT 10") shouldBe
+    Some(
+      GroupedRowOrder
+        .Page(10, Seq("g", "pz"), having = 1, filtered = true, fewest = Map(0 -> 101L))
+    )
+    page(two + "GROUP BY g, pz HAVING COUNT(*) >= 100 ORDER BY g, c DESC LIMIT 10") shouldBe
+    Some(GroupedRowOrder.Page(10, Seq("g", "pz"), having = 1, filtered = true))
+  }
+
+  it should "sort here, over every group, by an aggregate of an UNNEST the level cannot be ordered by" in {
+    val unnested =
+      "SELECT t.cat AS cat, MIN(i.qty) AS m FROM t JOIN UNNEST(t.items) AS i GROUP BY t.cat "
+    val ss = single(unnested + "ORDER BY m DESC LIMIT 2")
+    val order = GroupedRowOrder.of(ss).getOrElse(fail("no order"))
+    order.sortKeys shouldBe Seq("m" -> Desc)
+    order.presorted shouldBe GroupedRowOrder.Presorted.Sorted(Seq("cat"))
+    order.asksEveryGroup shouldBe Some(GroupedRowOrder.Hidden(Some("m")))
+    GroupedRowOrder.levelSize(ss)(ss.buckets.head) shouldBe Some(65536)
+    GroupedRowOrder.hiddenGroupsRefusal(ss, GroupedRowOrder.Hidden(Some("m"))) should startWith(
+      "The first 2 groups of this GROUP BY cannot be told: it holds more than 65,536 groups, and " +
+      "Elasticsearch cannot order them by MIN("
+    )
+    // with no LIMIT too
+    GroupedRowOrder.of(single(unnested + "ORDER BY m")).map(_.sortKeys) shouldBe
+    Some(Seq("m" -> Asc))
+    // the key first is unique: the level gives the order, and keeps its size
+    val byKey = single(unnested + "ORDER BY cat, m DESC LIMIT 2")
+    GroupedRowOrder.levelSize(byKey)(byKey.buckets.head) shouldBe None
+    // the element's own level is sent ordered by it
+    val own = single(
+      "SELECT i.sku AS sku, MIN(i.qty) AS m FROM t JOIN UNNEST(t.items) AS i GROUP BY i.sku " +
+      "ORDER BY m LIMIT 2"
+    )
+    GroupedRowOrder.levelSize(own)(own.buckets.head) shouldBe None
+  }
+
+  it should "place NULLs FIRST where the ORDER BY says so, asking every group where a page cannot show them" in {
+    def size(sql: String): Option[Int] = {
+      val ss = single(sql)
+      GroupedRowOrder.levelSize(ss)(ss.buckets.head)
+    }
+    def order(sql: String): GroupedRowOrder =
+      GroupedRowOrder.of(single(sql)).getOrElse(fail(s"[$sql] no order"))
+    val min = "SELECT pz, MIN(n) AS m FROM t GROUP BY pz ORDER BY m "
+    // LAST is the default: the same order, the same request
+    GroupedRowOrder.of(single(min + "DESC NULLS LAST LIMIT 1")) shouldBe
+    GroupedRowOrder.of(single(min + "DESC LIMIT 1"))
+    order(one + "GROUP BY pz ORDER BY pz NULLS FIRST LIMIT 2").nullsFirst shouldBe Set("pz")
+    size(one + "GROUP BY pz ORDER BY pz NULLS FIRST LIMIT 2") shouldBe None
+    // every major orders a MIN with no value first under DESC: the page holds them
+    order(min + "DESC NULLS FIRST LIMIT 1").headNulls shouldBe empty
+    size(min + "DESC NULLS FIRST LIMIT 1") shouldBe None
+    size("SELECT pz, MAX(n) AS m FROM t GROUP BY pz ORDER BY m ASC NULLS FIRST LIMIT 1") shouldBe
+    None
+    // ...a MIN under ASC, any AVG: last, or last on some majors
+    Seq(
+      min + "ASC NULLS FIRST LIMIT 1",
+      "SELECT pz, AVG(n) AS a FROM t GROUP BY pz ORDER BY a ASC NULLS FIRST LIMIT 1",
+      "SELECT pz, AVG(n) AS a FROM t GROUP BY pz ORDER BY a DESC NULLS FIRST LIMIT 1"
+    ).foreach { sql =>
+      withClue(s"[$sql] ") {
+        size(sql) shouldBe Some(65536)
+        order(sql).asksEveryGroup.flatMap(_.column) should not be empty
+        order(sql).presorted shouldBe GroupedRowOrder.Presorted.Sorted(Seq("pz"))
+      }
+    }
+    // a COUNT is never NULL
+    size(one + "GROUP BY pz ORDER BY c DESC NULLS FIRST LIMIT 1") shouldBe None
+  }
+
+  it should "refuse a NULLS clause it cannot honour, by name" in {
+    def refused(sql: String): String = Parser(sql) match {
+      case Left(error) => error.msg
+      case other       => fail(s"[$sql] expected a refusal, got $other")
+    }
+    refused(one + "GROUP BY pz ORDER BY LENGTH(pz) NULLS FIRST") should include(
+      "NULLS FIRST / NULLS LAST is not supported on ORDER BY over an expression that is neither a " +
+      "GROUP BY key nor an aggregate (offending sort: "
+    )
+    refused(
+      "SELECT pz, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM t GROUP BY pz ORDER BY pz " +
+      "NULLS FIRST"
+    ) should include(
+      "NULLS FIRST / NULLS LAST is not supported on ORDER BY beside a window function (offending " +
+      "sort: "
+    )
+    refused(
+      "SELECT t.cat AS cat, i.sku AS sku, COUNT(*) AS c FROM t JOIN UNNEST(t.items) AS i " +
+      "GROUP BY t.cat, i.sku ORDER BY cat NULLS FIRST"
+    ) should include(
+      "NULLS FIRST / NULLS LAST is not supported on ORDER BY when a GROUP BY key is over an UNNEST " +
+      "element (offending sort: "
+    )
+    // the whole table is one row, which every order answers
+    single("SELECT COUNT(*) AS c FROM t ORDER BY c NULLS FIRST").orderBy should not be empty
+  }
+
+  it should "rank the groups by their keys and aggregates, over every group" in {
+    val sql =
+      "SELECT pz, COUNT(*) AS c, RANK() OVER (PARTITION BY g ORDER BY SUM(n) DESC, pz NULLS FIRST) " +
+      "AS r FROM t GROUP BY g, pz ORDER BY r LIMIT 2"
+    val ss = single(sql)
+    ss.ranksGroups shouldBe true
+    // neither the ranking nor its partition reaches the request; the SUM only it reads does
+    ss.buckets.map(_.name) shouldBe Seq("g", "pz")
+    ss.sentAggregates.flatMap(_.fieldAlias.map(_.alias)) should contain("c")
+    ss.sentAggregates.flatMap(_.fieldAlias.map(_.alias)) should not contain "r"
+    ss.sentAggregates should have size 2
+    val order = GroupedRowOrder.of(ss).getOrElse(fail("no order"))
+    order.sortKeys.map(_._1) shouldBe Seq("r")
+    order.ranks.map(r => (r.column, r.partitionBy, r.nullsFirst)) shouldBe
+    Seq(("r", Seq("g"), Set("pz")))
+    order.ranks.head.sortKeys.map(_._1).last shouldBe "pz"
+    order.carried shouldBe Set(order.ranks.head.sortKeys.head._1)
+    GroupedRowOrder.readAggregations(ss).values.filter(_.auxiliary) shouldBe empty
+    ss.buckets.foreach(level => GroupedRowOrder.levelSize(ss)(level) shouldBe Some(65536))
+    // an OFFSET is skipped in the ranked rows
+    GroupedRowOrder
+      .of(
+        single(
+          "SELECT pz, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM t GROUP BY pz LIMIT 2 OFFSET 1"
+        )
+      )
+      .flatMap(_.offset) shouldBe Some(1)
+    // a window that ranks nothing beside it: as before
+    single(
+      "SELECT pz, SUM(n) OVER (PARTITION BY pz) AS s FROM t GROUP BY pz"
+    ).ranksGroups shouldBe false
+  }
+
+  it should "refuse to rank the groups by anything else, by name" in {
+    def refused(over: String, rest: String = ""): String = {
+      val sql = s"SELECT pz, COUNT(*) AS c, RANK() OVER ($over)$rest AS r FROM t GROUP BY pz"
+      Parser(sql) match {
+        case Left(error) => error.msg
+        case other       => fail(s"[$sql] expected a refusal, got $other")
+      }
+    }
+    val only =
+      "RANK() beside a GROUP BY can only be ordered or partitioned by a GROUP BY key or an " +
+      "aggregate (offending: "
+    refused("ORDER BY n DESC") should include(only + "n)")
+    refused("PARTITION BY g ORDER BY c DESC") should include(only + "g)")
+    refused("ORDER BY c DESC LIMIT 3") should include(
+      "LIMIT inside OVER is not supported beside a GROUP BY"
+    )
+    // a HAVING filters the groups before they are ranked
+    val ranked = "SELECT pz, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM t "
+    Seq(
+      "HAVING r <= 3",
+      "HAVING COUNT(*) > 1 AND r <= 3 ORDER BY r"
+    ).foreach { rest =>
+      Parser(ranked + "GROUP BY pz " + rest) match {
+        case Left(error) =>
+          withClue(s"[$rest] ") {
+            error.msg should include(
+              "RANK() beside a GROUP BY cannot be read by HAVING (offending: "
+            )
+            error.msg should include(
+              "): select it, and filter on it in the WHERE of an enclosing SELECT"
+            )
+          }
+        case other => fail(s"[$rest] expected a refusal, got $other")
+      }
+    }
+    single(ranked + "GROUP BY pz HAVING COUNT(*) > 1 ORDER BY r").ranksGroups shouldBe true
+  }
+
+  it should "rank the groups when the ORDER BY holds a key no row carries" in {
+    val order = GroupedRowOrder
+      .of(
+        single(
+          "SELECT pz, RANK() OVER (ORDER BY SUM(n) DESC) AS r FROM t GROUP BY pz " +
+          "ORDER BY LENGTH(pz) LIMIT 2"
+        )
+      )
+      .getOrElse(fail("no order"))
+    order.sortKeys shouldBe empty
+    order.limit shouldBe Some(2)
+    order.ranks.map(_.column) shouldBe Seq("r")
+    order.carried shouldBe order.ranks.head.sortKeys.map(_._1).toSet
+    order.asksEveryGroup shouldBe Some(GroupedRowOrder.Hidden(ranked = true))
   }
 
   it should "leave a UNION ALL leg of one level on the one-shot parse (A-9)" in {
@@ -219,8 +516,8 @@ class NullGroupOfSpec extends AnyFlatSpec with Matchers {
   it should "place ONE level's NULL row among the others as they come, and sort several levels' rows (AC10f, A-14)" in {
     def presorted(sql: String): Option[GroupedRowOrder.Presorted] =
       GroupedRowOrder.of(single(sql)).map(_.presorted)
-    // ONE level, whatever its order: the rows keep Elasticsearch's order, the NULL row is placed
-    // among them, the level's key column naming it
+    // ONE level, whatever its order: the level is sent ordered by it, the NULL row is placed
+    // among its rows, the level's key column naming it
     Seq(
       one + "GROUP BY pz ORDER BY c DESC LIMIT 2",
       one + "GROUP BY pz ORDER BY s ASC",
@@ -230,24 +527,24 @@ class NullGroupOfSpec extends AnyFlatSpec with Matchers {
       "SELECT pz FROM t GROUP BY pz ORDER BY COUNT(*) DESC LIMIT 2",
       // an AVG, whose group with no value Elasticsearch does not place alike on every major
       "SELECT pz, AVG(n) AS a FROM t GROUP BY pz ORDER BY a DESC LIMIT 2",
-      // a key after the aggregate: Elasticsearch breaks the ties by the key ascending
+      // a key after the aggregate
       one + "GROUP BY pz ORDER BY c DESC, pz DESC LIMIT 2",
-      // the key first: Elasticsearch orders the level by the aggregate
+      // the key first
       one + "GROUP BY pz ORDER BY pz, c DESC LIMIT 2",
       // two aggregates
       one + "GROUP BY pz ORDER BY c DESC, s ASC LIMIT 2"
     ).foreach { sql =>
       withClue(s"[$sql] ")(presorted(sql) shouldBe Some(GroupedRowOrder.Presorted.Placed("pz")))
     }
-    // a date histogram, which is sent ordered by its key only: by its column too
+    // a date histogram, which is sent ordered by its key only: every row is sorted
     val months = single(
       "SELECT DATE_TRUNC(d, MONTH) AS k, COUNT(*) AS c FROM t GROUP BY DATE_TRUNC(d, MONTH) " +
       "ORDER BY c DESC LIMIT 2"
     )
     months.buckets.map(_.isDateHistogram) shouldBe Seq(true)
     GroupedRowOrder.of(months).map(_.presorted) shouldBe
-    Some(GroupedRowOrder.Presorted.Placed(months.buckets.head.name))
-    // several levels: every row is sorted, a NULL group's row told by its key columns
+    Some(GroupedRowOrder.Presorted.Sorted(Seq(months.buckets.head.name)))
+    // several levels: every row is sorted
     presorted(two + "GROUP BY g, pz ORDER BY c DESC LIMIT 2") shouldBe
     Some(GroupedRowOrder.Presorted.Sorted(Seq("g", "pz")))
     presorted(two + "GROUP BY g, pz ORDER BY pz DESC LIMIT 4") shouldBe
@@ -278,9 +575,8 @@ class NullGroupOfSpec extends AnyFlatSpec with Matchers {
       one + "GROUP BY pz ORDER BY UPPER(pz) LIMIT 2",
       one + "GROUP BY pz ORDER BY COUNT(*) + 1 DESC LIMIT 2",
       two + "GROUP BY g, pz ORDER BY LENGTH(pz) LIMIT 2",
-      // a window function beside the GROUP BY (L17)
-      "SELECT pz, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM t GROUP BY pz " +
-      "LIMIT 2",
+      // a window function that ranks nothing beside the GROUP BY
+      "SELECT pz, SUM(n) OVER (PARTITION BY pz) AS s FROM t GROUP BY pz LIMIT 2",
       // a level over an UNNEST element, beside a root level (L14) or alone (N3)
       "SELECT t.cat AS cat, i.sku AS sku, MIN(i.qty) AS m FROM t JOIN UNNEST(t.items) AS i " +
       "GROUP BY t.cat, i.sku LIMIT 2",

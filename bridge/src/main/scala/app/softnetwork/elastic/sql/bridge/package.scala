@@ -218,9 +218,11 @@ package object bridge {
         // key, on the node that carries it.
         val ordered = notNestedReferences.filter(_.direction.isDefined)
 
-        val directions: Map[String, SortOrder] = ordered
-          .map(agg => agg.valuePath -> agg.direction.get)
-          .toMap
+        val directions: Map[String, SortOrder] = ElasticAggregation.levelOrder(
+          request,
+          request.groupBy.map(_.buckets).getOrElse(Seq.empty).filterNot(_.nested),
+          ordered
+        )
 
         val aggregations = aggs.map(_.agg)
 
@@ -335,12 +337,14 @@ package object bridge {
             .filter(_.nestedElement.exists(_.path == n.path))
             .filter(_.direction.isDefined)
 
-          val directions: Map[String, SortOrder] =
+          val directions: Map[String, SortOrder] = ElasticAggregation.levelOrder(
+            request,
+            request.groupBy
+              .map(_.buckets)
+              .getOrElse(Seq.empty)
+              .filter(_.nestedBucket.contains(n.innerHitsName)),
             ordered
-              .map(elasticAggregation =>
-                elasticAggregation.valuePath -> elasticAggregation.direction.getOrElse(Asc)
-              )
-              .toMap
+          )
 
           // Build filter aggregation for this nested aggregation
           val nestedFilteredAgg: Option[FilterAggregation] =
@@ -356,6 +360,7 @@ package object bridge {
               havingCriteria,
               Some(n),
               references,
+              levelSize = GroupedRowOrder.levelSize(request),
               unmappedFields = request.unmappedKeyFields
             ) match {
               case Nil => notRelatedAggregationsToBuckets.map(_.agg)
@@ -568,7 +573,7 @@ package object bridge {
     import request._
 
     val (emitted, references) = coalescePercentileAggs(
-      request.aggregates.map(
+      request.sentAggregates.map(
         ElasticAggregation(
           _,
           request.having.flatMap(_.criteria),

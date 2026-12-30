@@ -1366,6 +1366,11 @@ partition, ordered by the `OVER (... ORDER BY ...)` clause:
 - `RANK()` — ties share a rank and the next rank **skips** (1, 2, 2, 4, ...).
 - `DENSE_RANK()` — ties share a rank and the next rank does **not** skip (1, 2, 2, 3, ...).
 
+Beside a `GROUP BY` the rows ranked are the **groups**: `OVER` may then be ordered and partitioned
+by the `GROUP BY` keys and by aggregates only (`RANK() OVER (ORDER BY COUNT(*) DESC)`), every group
+is counted before the statement's `LIMIT`, and a `LIMIT` inside `OVER` is refused. A `GROUP BY` of
+more than 65,536 groups cannot be ranked.
+
 `ORDER BY` is **required** inside `OVER`; `PARTITION BY` is optional (absent → the
 whole result set is one partition). A `LIMIT N` inside `OVER` is pushed into the
 Elasticsearch `top_hits` sub-aggregation, returning only the top-N rows per partition.

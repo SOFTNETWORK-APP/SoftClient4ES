@@ -508,15 +508,14 @@ trait GroupedAggregateSemanticsSpec
     Seq(("y", "a", Some(900.0)), ("w", "c", Some(7.0)), ("x", "a", Some(5.0)))
   }
 
-  it should "place a NULL aggregate where the same ORDER BY over one level places it" in {
+  it should "place a NULL aggregate last under both directions, over one level and over two" in {
     def groups(sql: String): Seq[(String, Option[Double])] =
       rowsOf(sql).map(r => String.valueOf(cell(r, "g1")) -> number(cell(r, "m")))
-    // over one level: a MAX with no value is last descending and first ascending
+    // DuckDB's places: NULLs last, whatever the direction
     val oneDesc = groups(s"SELECT g1, MAX(n) AS m FROM $index GROUP BY g1 ORDER BY m DESC")
     oneDesc.last shouldBe ("z" -> None)
     val oneAsc = groups(s"SELECT g1, MAX(n) AS m FROM $index GROUP BY g1 ORDER BY m ASC")
-    oneAsc.head shouldBe ("z" -> None)
-    // over two levels, the same places
+    oneAsc.last shouldBe ("z" -> None)
     val twoDesc = groups(s"SELECT g1, k, MAX(n) AS m FROM $index GROUP BY g1, k ORDER BY m DESC")
     twoDesc.takeRight(2) shouldBe Seq("z" -> None, "z" -> None)
     twoDesc.dropRight(2).map(_._2) shouldBe Seq(
@@ -527,7 +526,7 @@ trait GroupedAggregateSemanticsSpec
       Some(-900.0)
     )
     val twoAsc = groups(s"SELECT g1, k, MAX(n) AS m FROM $index GROUP BY g1, k ORDER BY m ASC")
-    twoAsc.take(2) shouldBe Seq("z" -> None, "z" -> None)
+    twoAsc.takeRight(2) shouldBe Seq("z" -> None, "z" -> None)
   }
 
   // ---------------------------------------------------------------------------------------------

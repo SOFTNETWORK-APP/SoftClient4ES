@@ -653,11 +653,11 @@ Mapped to Elasticsearch's `sort.missing` parameter:
 - `NULLS FIRST` → `"missing": "_first"`
 - `NULLS LAST`  → `"missing": "_last"`
 
-When `NULLS FIRST` / `NULLS LAST` is omitted, defaults follow the Elasticsearch
-convention:
+When `NULLS FIRST` / `NULLS LAST` is omitted, nulls come **last**, under `ASC` and under `DESC`.
 
-- `ASC`  → nulls last
-- `DESC` → nulls first
+On a `GROUP BY` the clause orders the groups the same way: the group of the rows with no value for a
+key, and an aggregate with no value (`ORDER BY MIN(bonus) DESC NULLS FIRST`). It is refused beside a
+window function, and over an expression that is neither a `GROUP BY` key nor an aggregate.
 
 Different null orderings can be combined within a single query:
 
@@ -1902,21 +1902,28 @@ GROUP BY profile.city;
   Elasticsearch `terms` size. On a multi-column `GROUP BY` it still answers at most `LIMIT`
   groups: each level is sent with that size, and the rows are cut to the `LIMIT` once they are put
   together (`GROUP BY a, b LIMIT 2` answers two rows, not two per value of `a`).
+- The `LIMIT` counts the groups the `HAVING` keeps, and the groups of the `ORDER BY` as written.
+  Elasticsearch applies a `HAVING` after it has cut a level to its size, and orders a group whose
+  aggregate has no value as if it had an extreme one: when its answer shows that one of the first
+  groups may be missing, the statement is sent once more, asking for every group. A `HAVING` that
+  keeps the first groups of the `ORDER BY` (`HAVING COUNT(*) >= 100 ORDER BY COUNT(*) DESC`) needs
+  one request, whatever the number of groups. Past 65,536 groups Elasticsearch does not answer them
+  all: see [what is answered there, and what is refused](known_limitations.md#group-by-the-null-group-and-keys-over-unnest).
+- `LIMIT 0` on a `GROUP BY` answers no row, without a search.
 - On a multi-column `GROUP BY`, `ORDER BY` sorts the **whole result**, over a key other than the
   first or over an aggregate too — named by its alias (`ORDER BY c`) or by its expression
   (`ORDER BY COUNT(*)`, `ORDER BY MAX(amount)`), returned by the `SELECT` or not:
   `GROUP BY city, created_at ORDER BY created_at DESC` orders every group by its date, across the
   cities. When the levels cannot give that order themselves, the rows are sorted once they are put
   together, then cut to the `LIMIT`; an aggregate the `SELECT` does not return is read for the sort
-  only. A `NULL` aggregate is placed where the same `ORDER BY` over one column places it: a `MAX`
-  with no value last descending and first ascending, any other `NULL` last ascending and first
-  descending. The levels above the first sort key's own level are asked for all their groups;
+  only. A `NULL` aggregate comes last, ascending and descending, unless the `ORDER BY` says
+  `NULLS FIRST`. The levels above the first sort key's own level are asked for all their groups;
   that level and the ones below it keep the `LIMIT` (`GROUP BY city, created_at ORDER BY
   created_at DESC LIMIT 10` asks every city, and 10 dates in each).
 - `LIMIT n OFFSET m` on a `GROUP BY` skips the first m groups, then answers n, in the order the
   statement asks for: a level is sent with n + m buckets, and the groups are skipped once the rows
-  are put together. It is refused beside a window function and over a `GROUP BY` key of an
-  `UNNEST` element, where the groups cannot be skipped in that order.
+  are put together. It is refused beside a window function other than a ranking, and over a
+  `GROUP BY` key of an `UNNEST` element, where the groups cannot be skipped in that order.
 - With no `LIMIT`, every level is sized at Elasticsearch's `search.max_buckets` ceiling (65,536):
   a grouping wider than that fails loudly rather than truncating silently.
 
@@ -2058,6 +2065,12 @@ values (see [`failOnWindowError`](../client/scroll.md#scrollconfig)).
 
 `ORDER BY` is REQUIRED inside `OVER` for ranking functions (ANSI). `PARTITION BY`
 is optional — when absent, the entire result set is treated as one partition.
+
+Beside a `GROUP BY` they rank the **groups**
+(`SELECT city, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM t GROUP BY city`), by
+the `GROUP BY` keys and by aggregates, returned by the `SELECT` or not. Every group is counted before
+the `LIMIT`, and the statement's `ORDER BY` may name the rank. A `HAVING` filters the groups before
+they are ranked, so it cannot read the rank: filter on it in the `WHERE` of an enclosing `SELECT`.
 
 ```sql
 SELECT name, salary,

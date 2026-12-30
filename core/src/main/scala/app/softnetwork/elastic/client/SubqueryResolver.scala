@@ -693,7 +693,7 @@ object SubqueryResolver {
     * equal to: [N]"), in its message or its cause chain, read as [[mentionsTooManyBuckets]] reads
     * them.
     */
-  private def maxBucketsOf(error: ElasticError): Option[String] = {
+  private[client] def maxBucketsOf(error: ElasticError): Option[String] = {
     def in(message: String): Option[String] =
       Option(message).flatMap(m => MaxBucketsLimit.findFirstMatchIn(m).map(_.group(1)))
     def walk(t: Throwable, depth: Int): Option[String] =

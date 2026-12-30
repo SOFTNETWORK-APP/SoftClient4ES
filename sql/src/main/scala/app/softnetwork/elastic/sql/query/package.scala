@@ -63,7 +63,7 @@ import app.softnetwork.elastic.sql.schema.{
 }
 import app.softnetwork.elastic.sql.function.{BinaryFunction, FunctionChain, FunctionUtils}
 import app.softnetwork.elastic.sql.function.cond.{functionsOf, Case, NumericReducer}
-import app.softnetwork.elastic.sql.function.aggregate.{ArrayAgg, WindowFunction}
+import app.softnetwork.elastic.sql.function.aggregate.{ArrayAgg, RankingWindow, WindowFunction}
 import app.softnetwork.elastic.sql.function.time.DateDiff
 import app.softnetwork.elastic.sql.policy.{EnrichPolicy, EnrichPolicyType}
 import app.softnetwork.elastic.sql.serialization._
@@ -1380,6 +1380,17 @@ package object query {
 
     lazy val windowFunctions: Seq[WindowFunction] = windowFields.flatMap(_.identifier.windows)
 
+    /** Is this a GROUP BY whose every window is a ranking (`RANK`, `DENSE_RANK`, `ROW_NUMBER`)? SQL
+      * computes a window over the GROUPS, which Elasticsearch cannot rank (a `top_hits` ranks the
+      * documents of a bucket): core ranks the rows (`RankedGroups`), so the request carries neither
+      * the rankings ([[sentAggregates]]) nor their partitions ([[bucketTree]]).
+      */
+    lazy val ranksGroups: Boolean =
+      groupBy.isDefined && !relationalClosureRequired && {
+        val windows = windowFunctions.filter(_.isWindowing)
+        windows.nonEmpty && windows.forall(_.isInstanceOf[RankingWindow])
+      }
+
     /** Window-enriched ROW query: window functions present, no GROUP BY, and the SELECT projects at
       * least one non-aggregation column (or computes script fields). The canonical dispatch
       * condition shared by the search and scroll paths.
@@ -1754,15 +1765,31 @@ package object query {
         .flatMap(f => FunctionUtils.funIdentifiers(f.identifier))
         .filter(_.isAggregation)
         .flatMap(id => id.metricName.map(name => Field(id, Some(Alias(name)))))
+      // Aggregates only the OVER of a ranking of the groups reads (`RANK() OVER (ORDER BY SUM(n))`)
+      val rankingAggs =
+        if (!ranksGroups) Nil
+        else
+          windowFunctions
+            .flatMap(w => w.orderBy.toSeq.flatMap(_.sorts) ++ w.partitionBy.map(FieldSort(_, None)))
+            .flatMap(_.extractAggregationFields)
       // Dedup by name, keeping the first occurrence IN ORDER -- a `groupBy` here hashed the order,
       // so the emitted `aggs` shuffled between runs and could not be pinned.
-      notPublishedBySelect(havingAggs ++ whereAggs ++ orderByAggs ++ bucketScriptAggs)
-        .foldLeft(Seq.empty[Field]) { (acc, f) =>
-          if (acc.exists(_.fieldAlias.map(_.alias) == f.fieldAlias.map(_.alias))) acc else acc :+ f
-        }
+      notPublishedBySelect(
+        havingAggs ++ whereAggs ++ orderByAggs ++ bucketScriptAggs ++ rankingAggs
+      ).foldLeft(Seq.empty[Field]) { (acc, f) =>
+        if (acc.exists(_.fieldAlias.map(_.alias) == f.fieldAlias.map(_.alias))) acc else acc :+ f
+      }
     }
 
     lazy val aggregates: Seq[Field] = selectAggs ++ auxiliaryAggs
+
+    /** [[aggregates]] as both bridges send them: without the rankings of the groups
+      * ([[ranksGroups]]).
+      */
+    lazy val sentAggregates: Seq[Field] =
+      if (ranksGroups)
+        aggregates.filterNot(_.identifier.windows.exists(_.isInstanceOf[RankingWindow]))
+      else aggregates
 
     lazy val sqlAggregations: ListMap[String, SQLAggregation] = {
       val auxiliaryAggNames = auxiliaryAggs
@@ -2994,8 +3021,8 @@ package object query {
     lazy val sources: Seq[String] = from.tables.map(_.name)
 
     lazy val bucketTree: BucketTree = BucketTree.fromBuckets(
-      Seq(groupBy.map(_.buckets).getOrElse(Seq.empty)) ++ windowFunctions.map(
-        _.buckets
+      Seq(groupBy.map(_.buckets).getOrElse(Seq.empty)) ++ (
+        if (ranksGroups) Nil else windowFunctions.map(_.buckets)
       )
     )
 
@@ -3894,27 +3921,19 @@ package object query {
           case None => Right(())
         }
         _ <- {
-          // NULLS FIRST / NULLS LAST cannot be honored when the query is an
-          // aggregation / GROUP BY query: Elasticsearch terms aggregations have
-          // no `missing` parameter, so the bridge routes these sorts through the
-          // aggregation path (guarded by `aggregates.isEmpty && buckets.isEmpty`)
-          // and would silently drop the null ordering. Reject explicitly.
-          if (aggregates.nonEmpty || buckets.nonEmpty) {
-            val nullOrdered =
-              orderBy.map(_.sorts.filter(_.nullOrdering.isDefined)).getOrElse(Seq.empty)
-            if (nullOrdered.nonEmpty) {
-              Left(
-                s"NULLS FIRST / NULLS LAST is not supported on ORDER BY when GROUP BY or aggregations are present (offending sort: ${nullOrdered
-                  .map(_.sql)
-                  .mkString(", ")})"
-              )
-            } else {
-              Right(())
-            }
-          } else {
-            Right(())
-          }
+          // A `terms` aggregation has no `missing` parameter, so a GROUP BY's groups are ordered in
+          // core once they are rows (`GroupedRowOrder`), NULLs where the statement says; what core
+          // does not order -- a window beside it, a sort key it cannot read -- is refused, never
+          // silently dropped.
+          if (aggregates.nonEmpty || buckets.nonEmpty)
+            GroupedRowOrder.nullOrderingRefusal(this).map(Left(_)).getOrElse(Right(()))
+          else Right(())
         }
+        // A ranking of the groups by anything else than their keys and aggregates. A view's body
+        // keeps the verdict it has.
+        _ <-
+          if (SubqueryScope.inMaterializedView) Right(())
+          else RankedGroups.refusal(this).map(Left(_)).getOrElse(Right(()))
         _ <- {
           // OFFSET under a GROUP BY never reaches Elasticsearch: the aggregation path emits
           // `size 0 fetchSource false` for every GROUP BY, so no `from` carries it. The groups are

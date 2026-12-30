@@ -71,6 +71,7 @@ import com.sksamuel.elastic4s.searches.aggs.pipeline.BucketScriptPipelineAgg
 import com.sksamuel.elastic4s.searches.queries.Query
 import com.sksamuel.elastic4s.searches.sort.FieldSort
 
+import scala.collection.immutable.ListMap
 import scala.language.implicitConversions
 
 case class ElasticAggregation(
@@ -86,7 +87,11 @@ case class ElasticAggregation(
   agg: AbstractAggregation,
   direction: Option[SortOrder] = None,
   nestedElement: Option[NestedElement] = None,
-  bucketPath: String = ""
+  bucketPath: String = "",
+  /** The ORDER BY name [[direction]] was read under: the place of this aggregation in the `order`
+    * of its level ([[ElasticAggregation.levelOrder]]).
+    */
+  sortKey: Option[String] = None
 ) {
   val nested: Boolean = nestedElement.nonEmpty
   val filtered: Boolean = filteredAgg.nonEmpty
@@ -169,11 +174,16 @@ object ElasticAggregation {
     import sqlAgg._
     val sourceField = identifier.path
 
-    val direction =
-      bucketsDirection
-        .get(identifier.identifierName)
-        .orElse(bucketsDirection.get(identifier.aliasOrName))
-        .orElse(fieldAlias.flatMap(a => bucketsDirection.get(a.alias)))
+    // the FIRST sort key that names this aggregate, by its expression or by its alias
+    val sortKey: Option[String] =
+      if (bucketsDirection.isEmpty) None
+      else
+        bucketsDirection.keysIterator.find(name =>
+          name == identifier.identifierName || name == identifier.aliasOrName ||
+          fieldAlias.exists(_.alias == name)
+        )
+
+    val direction = sortKey.flatMap(bucketsDirection.get)
 
     val field = fieldAlias match {
       case Some(alias) => alias.alias
@@ -441,9 +451,52 @@ object ElasticAggregation {
       agg = _agg,
       direction = direction,
       nestedElement = nestedElement,
-      bucketPath = bucketPath
+      bucketPath = bucketPath,
+      sortKey = sortKey
     )
   }
+
+  /** The `order` of the last of `levels` -- the levels of `request`'s GROUP BY one aggregation tree
+    * is built from, outermost first -- when `sorted`, the aggregations its ORDER BY names, are read
+    * by it: the ORDER BY's keys in their order, an aggregate by the path a terms `order` reads it
+    * by ([[ElasticAggregation.valuePath]]), the level's own key as `_key`. Elasticsearch then
+    * orders the level, and cuts it, as the statement says.
+    *
+    *   - It ends at `_key`: a key is unique in its level, so no later sort key orders anything
+    *     (`ORDER BY k, COUNT(*) DESC` is the order of the keys).
+    *   - A last `_key` ascending after an aggregate is left out: Elasticsearch breaks its ties so.
+    *   - The key of a level above is left out: it is constant inside a parent bucket. So is a key
+    *     that is neither a level nor an aggregate, which no bucket order can say.
+    *
+    * Empty when no aggregate is sorted: a level's own key orders it already ([[BucketOrder]]).
+    */
+  def levelOrder(
+    request: app.softnetwork.elastic.sql.query.SingleSearch,
+    levels: Seq[app.softnetwork.elastic.sql.query.Bucket],
+    sorted: Seq[ElasticAggregation]
+  ): ListMap[String, SortOrder] =
+    if (sorted.isEmpty) ListMap.empty
+    else {
+      val grouped = request.groupBy.map(_.buckets).getOrElse(Seq.empty)
+      val last = levels.lastOption
+      val sorts = request.orderBy.map(_.sorts).getOrElse(Seq.empty).iterator
+      var order = ListMap.empty[String, SortOrder]
+      var keyed = false
+      while (!keyed && sorts.hasNext) {
+        val sort = sorts.next()
+        def names(level: app.softnetwork.elastic.sql.query.Bucket): Boolean =
+          app.softnetwork.elastic.sql.query.GroupedRowOrder.namesLevel(sort, level)
+        if (last.exists(names)) {
+          keyed = true
+          if (order.isEmpty || sort.direction != Asc) order += ("_key" -> sort.direction)
+        } else if (!grouped.exists(names))
+          sorted.filter(_.sortKey.contains(sort.name)).foreach { aggregation =>
+            if (!order.contains(aggregation.valuePath))
+              order += (aggregation.valuePath -> sort.direction)
+          }
+      }
+      order
+    }
 
   /** The aggregation of a `COUNT`, plain or windowed.
     *
