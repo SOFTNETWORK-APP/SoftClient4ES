@@ -439,8 +439,8 @@ SHOW MATERIALIZED VIEW STATUS orders_with_customers_mv;
 
 | stepNumber | sourceTable | targetTable                              | state   | documentsProcessed | documentsIndexed | lastCheckpoint |
 |------------|-------------|------------------------------------------|---------|--------------------|------------------|----------------|
-| 1          | orders      | orders_with_customers_mv_orders_changelog | started | 1500               | 1500             | 3              |
-| 2          | ...         | ...                                      | started | 1500               | 1500             | 3              |
+| 1          | customers   | orders_with_customers_mv_step1_changelog | started | 200                | 200              | 3              |
+| 2          | orders      | orders_with_customers_mv_step2_enriched  | started | 1500               | 1500             | 3              |
 
 ---
 
@@ -536,11 +536,11 @@ SHOW MATERIALIZED VIEW STATUS orders_with_customers_mv;
 
 -- View associated enrich policies
 SHOW ENRICH POLICIES;
-SHOW ENRICH POLICY orders_with_customers_mv_customers_enrich_policy;
+SHOW ENRICH POLICY orders_with_customers_mv_step1_policy;
 
 -- View associated watchers
 SHOW WATCHERS;
-SHOW WATCHER STATUS orders_with_customers_mv_watcher;
+SHOW WATCHER STATUS auto_refresh_orders_with_customers_mv_enrich_policies;
 ```
 
 ### 5. Query the materialized view
@@ -591,7 +591,8 @@ DROP MATERIALIZED VIEW IF EXISTS orders_with_customers_mv;
 | **A `BOOLEAN` ordered against a number in `WHERE`** | Measured on Elasticsearch `8.x`: `WHERE b > 0` over a `BOOLEAN` column `b` fails as a query too, with HTTP 400 *"Can't parse boolean value [0]"*; a view whose `WHERE` reads it fails at creation with HTTP 500 — *"Failed to deploy materialized view artifacts: Deployment failed and rolled back: …"* — and the deployment is rolled back. |
 | **The clock in `WHERE`**                    | A `WHERE` condition that compares with the clock inside a script — `DATEDIFF(CURRENT_DATE, created_at) > 0` — is refused at creation with HTTP 400, naming the condition, before anything is created: the view would compare every document with the instant it was created. A condition Elasticsearch runs as date math — `created_at < CURRENT_DATE` — is accepted, and the creation answers a warning (*since community-extensions `0.3.5`*): the view re-checks a row only when it changes, so rows are not added or removed as time passes. In both cases, apply the condition when querying the view. |
 | **Every table needs its schema**             | A view one of whose tables has no schema under its index name is refused: *"Materialized view v cannot be typed: no schema was loaded for table t."* |
-| **The name of a view**                      | In lower case, as the name of an index. *Since community-extensions `0.3.5`* a view whose name is already the name of a table is refused with HTTP 400, and the table is untouched; earlier versions deleted the table. So is a view whose name differs from another view's only by a character no Elasticsearch transform name can hold (`"sales-mv"` beside `sales_mv`): choose another name. |
+| **The name of a view**                      | In lower case, as the name of an index. *Since community-extensions `0.3.5`* a view whose name is already the name of a table is refused with HTTP 400, and the table is untouched; earlier versions deleted the table. |
+| **The names of what a view creates**        | *Since community-extensions `0.3.5`* each step of a new view, or of one created again, is named after the view and the number `SHOW MATERIALIZED VIEW STATUS` shows: `<view>_step<N>_<kind>`, the kind being `changelog`, `enriched`, `computed`, `final`, `pipeline` or `policy`. When the name of the view is too long, or holds a character Elasticsearch does not take there, these names hold its beginning and a short hash of the whole. Leave the names that begin with `<view>_step` to the view: one whose transform or index already exists and is not its own is refused with HTTP 400. A deployed view keeps the names it has. |
 | **A table without an ingest timestamp**      | The first view that reads such a table adds a column to it, `_last_updated TIMESTAMP DEFAULT _ingest.timestamp`, and fills it for the rows already there: the table is reindexed, once. Declare a column with `DEFAULT _ingest.timestamp` when you create the table to avoid it, and pause the writes to the table while the first view is created if it has none. |
 | **UNNEST JOIN**                             | Not supported in materialized views                                  |
 | **`RIGHT JOIN` / `FULL OUTER JOIN`**        | Not supported (see below). Use `LEFT JOIN` with swapped table order. |
@@ -726,7 +727,7 @@ Use an external scheduled job (cron, Kubernetes CronJob, Airflow, etc.) to perio
 
 ```sql
 -- Re-execute enrich policies manually
-EXECUTE ENRICH POLICY orders_with_customers_mv_customers_enrich_policy;
+EXECUTE ENRICH POLICY orders_with_customers_mv_step1_policy;
 
 -- Or trigger a full refresh
 REFRESH MATERIALIZED VIEW orders_with_customers_mv;
