@@ -1013,7 +1013,7 @@ object NullGroup {
   *   what tells on the response whether the page holds the statement's first groups: `None` when it
   *   always does
   * @param ranks
-  *   the rankings of the groups, computed over every row before the order and the cut
+  *   the rankings of the groups, computed over every row before the cut
   */
 case class GroupedRowOrder(
   sortKeys: Seq[(String, SortOrder)],
@@ -1028,9 +1028,11 @@ case class GroupedRowOrder(
 ) {
   def sorts: Boolean = sortKeys.nonEmpty
 
-  /** Why every group is asked from the start, or `None`: a page may tell the first ones. */
-  def asksEveryGroup: Option[GroupedRowOrder.Hidden] =
-    if (ranks.nonEmpty) Some(GroupedRowOrder.Hidden(ranked = true)) else page.flatMap(_.every)
+  /** Why every group is asked, or `None`: a page may tell the first ones. */
+  def asksEveryGroup: Option[GroupedRowOrder.Hidden] = page match {
+    case Some(p) => p.every.filter(_ => p.whole.size == p.levels.size)
+    case None    => if (ranks.nonEmpty) Some(GroupedRowOrder.Hidden(ranked = true)) else None
+  }
 
   /** The same, every column named by `as` (a `UNION ALL` leg's rows renamed to the first branch's
     * columns).
@@ -1107,7 +1109,15 @@ object GroupedRowOrder {
     *   no order is asked, or none can be honoured: any n + m groups answer
     * @param every
     *   the page can be told from every group alone, and why: the levels are sent with every bucket
-    *   ([[levelSize]]), and a response that left one out tells nothing
+    *   ([[levelSize]]), and a response that left one out tells nothing. The request that places the
+    *   groups with no value ([[placed]]) needs none of it
+    * @param whole
+    *   the levels `every` is about, by their places: all of them, or those [[placed]] still asks
+    *   whole
+    * @param oneShard
+    *   the sort column whose groups with no value the ORDER BY wants FIRST, an aggregate: one shard
+    *   alone tells them. Of several, each answers first the groups that have no value THERE, and
+    *   those that have one elsewhere are read as NULL
     */
   case class Page(
     groups: Int,
@@ -1116,8 +1126,43 @@ object GroupedRowOrder {
     filtered: Boolean = false,
     fewest: Map[Int, Long] = Map.empty,
     unordered: Boolean = false,
-    every: Option[Hidden] = None
+    every: Option[Hidden] = None,
+    whole: Set[Int] = Set.empty,
+    oneShard: Option[Hidden] = None
   )
+
+  /** The request whose page holds the first n + m groups of its statement, whatever their number
+    * and wherever Elasticsearch puts those with no value ([[placed]]).
+    *
+    * @param levels
+    *   its levels, outermost first
+    * @param order
+    *   how the rows of its response are read: no group with no value comes first any more, and the
+    *   ORDER BY names no ranking
+    */
+  case class Placed(levels: Seq[PlacedLevel], order: GroupedRowOrder)
+
+  /** A level of [[Placed]].
+    *
+    * @param name
+    *   its aggregation
+    * @param size
+    *   the groups it asks: n + m, or `None`: as many as the statement asks it
+    * @param keys
+    *   its order, key by key; none: the order the statement gives it
+    */
+  case class PlacedLevel(name: String, size: Option[Int], keys: Seq[PlacedKey])
+
+  /** A key a level of [[Placed]] is ordered by.
+    *
+    * @param path
+    *   what the `order` of a `terms` level reads: `_key`, or an aggregate
+    * @param valued
+    *   the direction of a key sent before it, 1 over a group with a value of the aggregate and none
+    *   over another: descending, the groups with no value come last; ascending, first. `None` where
+    *   they already are in their place, or cannot exist
+    */
+  case class PlacedKey(path: String, direction: SortOrder, valued: Option[SortOrder] = None)
 
   /** Why a response does not tell the first groups of the statement: the sort column some of them
     * have no value for, or that no level can be ordered by; `ranked`, the groups a ranking must
@@ -1163,6 +1208,31 @@ object GroupedRowOrder {
           .flatMap(a => request.sqlAggregations.get(a.aggName))
       )
 
+  /** What the `order` of a `terms` level reads its own key by. */
+  private val KeyPath: String = "_key"
+
+  /** What the `order` of a `terms` level reads `aggregation` by, as the bridges send it
+    * (`ElasticAggregation.valuePath`): its node, and, for a percentile, its percent on the node of
+    * the percentiles it is merged with.
+    */
+  private def orderPath(request: SingleSearch, aggregation: SQLAggregation): String =
+    aggregation.aggType match {
+      case percentile: PercentileAgg =>
+        val plan = PercentileAgg.coalescePlan(request.sqlAggregations.values.toSeq.flatMap { a =>
+          a.aggType match {
+            case p: PercentileAgg => Seq(a.aggName -> p)
+            case _                => Nil
+          }
+        })
+        val node = plan.ownerOf.getOrElse(aggregation.aggName, aggregation.aggName)
+        s"${nodeOf(aggregation, node)}[${percentile.resultField}]"
+      case _ => nodeOf(aggregation, aggregation.aggName)
+    }
+
+  /** The name of an aggregation in its level: `name` after the UNNEST it is inside. */
+  private def nodeOf(aggregation: SQLAggregation, name: String): String =
+    if (aggregation.nested) name.substring(name.lastIndexOf('.') + 1) else name
+
   /** A sort key as the rows carry it.
     *
     * @param carried
@@ -1172,12 +1242,15 @@ object GroupedRowOrder {
     *   NULL group is a group of its own, read after the others)
     * @param element
     *   the path of the UNNEST element the aggregate is over
+    * @param path
+    *   what the `order` of a `terms` level reads it by
     */
   private[query] case class SortColumn(
     name: String,
     carried: Boolean,
     aggregate: Option[AggregateFunction],
-    element: Option[String] = None
+    element: Option[String] = None,
+    path: String = KeyPath
   ) {
 
     /** Can `level` be sent ordered by it? Not by an aggregate over the elements of an UNNEST it is
@@ -1187,7 +1260,7 @@ object GroupedRowOrder {
       element.isEmpty || element == level.nestedElement.map(_.path)
 
     /** NULL over a group with none of its values. */
-    private def mayBeNull: Boolean = aggregate.exists(MetricSelectorScript.nullOverEmptyInput)
+    def mayBeNull: Boolean = aggregate.exists(MetricSelectorScript.nullOverEmptyInput)
 
     private def isMin: Boolean = aggregate.exists {
       case MIN | _: MinAgg => true
@@ -1234,7 +1307,8 @@ object GroupedRowOrder {
               if (a.auxiliary) a.aggName else a.field,
               a.auxiliary,
               Some(a.aggType),
-              a.nestedElement.map(_.path)
+              a.nestedElement.map(_.path),
+              orderPath(request, a)
             )
           )
       )
@@ -1373,12 +1447,19 @@ object GroupedRowOrder {
       })
   }
 
-  /** The [[Lead]] of the last of `levels`; `None` when it is its own key, or no order it is sent.
+  /** The [[Lead]] of the last of `levels` under `sorts`; `None` when it is its own key, or no order
+    * it is sent. `placed`: the groups with no value come first only where a sort says `NULLS
+    * FIRST`.
     */
-  private def leadOf(request: SingleSearch, levels: Seq[Bucket]): Option[Lead] =
+  private def leadOf(
+    request: SingleSearch,
+    levels: Seq[Bucket],
+    sorts: Seq[FieldSort],
+    placed: Boolean
+  ): Option[Lead] =
     levels.lastOption.flatMap { last =>
       val above = levels.dropRight(1)
-      sortsOf(request).find(sort => !above.exists(namesLevel(sort, _))) match {
+      sorts.find(sort => !above.exists(namesLevel(sort, _))) match {
         case None => if (last.nested) None else Some(Lead(None, Desc))
         case Some(sort) =>
           for {
@@ -1390,7 +1471,8 @@ object GroupedRowOrder {
           } yield Lead(
             Some(aggregate.identifier),
             sort.direction,
-            column.mayComeFirst(sort.direction)
+            if (placed) asksNullsFirst(sort) && column.mayBeNull
+            else column.mayComeFirst(sort.direction)
           )
       }
     }
@@ -1403,8 +1485,17 @@ object GroupedRowOrder {
     *     other condition may leave it short.
     *   - A condition on a key is applied by its own level, before the size.
     *   - Either may leave a group of a level above with no row.
+    *
+    * @param sorts
+    *   the keys the levels are ordered by
+    * @param placed
+    *   the groups with no value are where those keys want them ([[GroupedRowOrder.placed]])
     */
-  private def havingOf(request: SingleSearch): HavingCut =
+  private def havingOf(
+    request: SingleSearch,
+    sorts: Seq[FieldSort],
+    placed: Boolean = false
+  ): HavingCut =
     request.having.flatMap(_.criteria).fold(HavingCut()) { criteria =>
       def conjuncts(c: Criteria): Seq[Criteria] = c match {
         case Predicate(left, AND, right, None, _) => conjuncts(left) ++ conjuncts(right)
@@ -1413,7 +1504,7 @@ object GroupedRowOrder {
       }
       val levels = bucketsOf(request)
       val last = levels.size - 1
-      lazy val lead = leadOf(request, levels)
+      lazy val lead = leadOf(request, levels, sorts, placed)
       def levelOfKey(condition: Criteria): Int = condition match {
         case e: Expression =>
           request.namedLeavesOf(e).flatMap(request.keyBucketOf) match {
@@ -1436,7 +1527,6 @@ object GroupedRowOrder {
       val fewest = limits.flatten.flatMap(_.fewest) match {
         case Nil => Map.empty[Int, Long]
         case counts =>
-          val sorts = sortsOf(request)
           (0 until last)
             .filterNot(l => sorts.exists(namesLevel(_, levels(l))))
             .map(_ -> counts.max)
@@ -1456,9 +1546,13 @@ object GroupedRowOrder {
   ): Option[Page] =
     request.limit.flatMap { limit =>
       val buckets = bucketsOf(request)
-      val having = havingOf(request)
+      val having = havingOf(request, sortsOf(request))
       val every = everyGroup(request)
-      if ((having.short > 0 || every.isDefined || headNulls.nonEmpty) && orderedHere(buckets))
+      val oneShard = if (orderedHere(buckets)) firstNull(request, buckets) else None
+      if (
+        (having.short > 0 || every.isDefined || headNulls.nonEmpty || oneShard.isDefined) &&
+        orderedHere(buckets)
+      )
         Some(
           Page(
             firstGroups(request, limit),
@@ -1467,11 +1561,26 @@ object GroupedRowOrder {
             filtered = request.having.exists(_.criteria.isDefined),
             fewest = having.fewest,
             unordered = unordered,
-            every = every
+            every = every,
+            whole = if (every.isDefined) buckets.indices.toSet else Set.empty,
+            oneShard = oneShard
           )
         )
       else None
     }
+
+  /** [[Page.oneShard]]: the first aggregate `request`, or one of its rankings, wants its groups
+    * with no value of first.
+    */
+  private def firstNull(request: SingleSearch, levels: Seq[Bucket]): Option[Hidden] = {
+    val ranked =
+      if (request.ranksGroups) RankedGroups.of(request).getOrElse(Nil) else Nil
+    (sortsOf(request) ++ ranked.flatMap(_.window.orderBy.map(_.sorts).getOrElse(Nil)))
+      .filter(asksNullsFirst)
+      .flatMap(sort => columnOf(request, levels, sort).filter(_.mayBeNull).toList)
+      .headOption
+      .map(column => Hidden(Some(column.name)))
+  }
 
   /** Are the rows of `buckets` ordered here: ONE level, or levels none of which is an UNNEST
     * element's?
@@ -1485,10 +1594,11 @@ object GroupedRowOrder {
       .min(limit.limit.toLong + offsetOf(request).getOrElse(0), Int.MaxValue.toLong)
       .toInt
 
-  /** Why every group of `request` must be asked from the start, or `None`: for its rankings, which
-    * count them all; for a `NULLS FIRST` over an aggregate whose groups with no value Elasticsearch
-    * may order last, where a page cannot show that they exist; for a level its ORDER BY cannot
-    * order ([[unorderable]]).
+  /** Why the page of `request` as it is written is told by every group alone, or `None`: for its
+    * rankings, which count them all; for a `NULLS FIRST` over an aggregate whose groups with no
+    * value Elasticsearch may order last, where a page cannot show that they exist; for a level its
+    * ORDER BY cannot order ([[unorderable]]). [[placed]] asks n + m groups for most of the first
+    * two.
     */
   private def everyGroup(request: SingleSearch): Option[Hidden] =
     if (request.ranksGroups) Some(Hidden(ranked = true))
@@ -1632,6 +1742,166 @@ object GroupedRowOrder {
     }
   }
 
+  /** A key of an ORDER BY -- the statement's, or a ranking's OVER --, by the column that reads it.
+    */
+  private case class OrderKey(column: SortColumn, sort: FieldSort) {
+    def ascending: Boolean = sort.direction == Asc
+
+    def sameAs(other: OrderKey): Boolean =
+      column.name == other.column.name && sort.direction == other.sort.direction &&
+      asksNullsFirst(sort) == asksNullsFirst(other.sort)
+
+    def reads(level: Bucket): Boolean = column.aggregate.isEmpty && column.name == level.name
+  }
+
+  /** The keys of `sorts` that order the rows of `levels`, or `None` when one is no column of them:
+    * a column named again orders nothing, nor does any key after those of every level.
+    */
+  private def orderKeysOf(
+    request: SingleSearch,
+    levels: Seq[Bucket],
+    sorts: Seq[FieldSort]
+  ): Option[Seq[OrderKey]] = {
+    val keys = sorts.map(sort => columnOf(request, levels, sort).map(OrderKey(_, sort)))
+    if (keys.exists(_.isEmpty)) None
+    else {
+      val names = levels.map(_.name).toSet
+      Some(
+        keys.flatten
+          .foldLeft((Set.empty[String], Vector.empty[OrderKey])) { case ((seen, kept), key) =>
+            if (seen(key.column.name) || names.subsetOf(seen)) (seen, kept)
+            else (seen + key.column.name, kept :+ key)
+          }
+          ._2
+      )
+    }
+  }
+
+  /** `keys`, those of the statement's ORDER BY, as an order each of `ranks` reads a prefix of: the
+    * first groups in it then carry their ranks, as every group before one of them is one of them
+    * too. `None` when there is no such order.
+    *   - The ascending order of a ranking is the order of its OVER; the groups of one rank are then
+    *     ordered by the statement's next keys. A ROW_NUMBER ties none, so nothing is ordered after
+    *     it.
+    *   - Where the statement orders by the first keys of an OVER only, or by none, the other keys
+    *     of that OVER order what is left tied.
+    *   - A PARTITION BY starts again in each partition: every group is needed.
+    */
+  private def rankedKeysOf(
+    request: SingleSearch,
+    levels: Seq[Bucket],
+    keys: Seq[OrderKey],
+    ranks: Seq[RankedGroups.Rank]
+  ): Option[Seq[OrderKey]] = {
+    def leads(first: Seq[OrderKey], all: Seq[OrderKey]): Boolean =
+      first.size <= all.size && first.zip(all).forall { case (a, b) => a.sameAs(b) }
+    def longer(a: Seq[OrderKey], b: Seq[OrderKey]): Option[Seq[OrderKey]] =
+      if (leads(a, b)) Some(b) else if (leads(b, a)) Some(a) else None
+    def over(rank: RankedGroups.Rank): Option[Seq[OrderKey]] =
+      if (rank.partitionBy.nonEmpty) None
+      else orderKeysOf(request, levels, rank.window.orderBy.map(_.sorts).getOrElse(Nil))
+    val none: Seq[OrderKey] = Nil
+    val statement = keys.foldLeft(Option((none, false))) {
+      case (Some((order, numbered)), key) if !numbered =>
+        ranks.find(_.column == key.column.name) match {
+          case None => Some((order :+ key, false))
+          case Some(rank) =>
+            val numbers = rank.window.isInstanceOf[RowNumber]
+            over(rank).flatMap { own =>
+              // one rank over all the groups that tie so far
+              if (!numbers && leads(own, order)) Some((order, false))
+              else if (key.ascending) longer(own, order).map(_ -> numbers)
+              else None
+            }
+        }
+      case (other, _) => other
+    }
+    ranks.foldLeft(statement.map(_._1)) { (order, rank) =>
+      order.flatMap(told => over(rank).flatMap(longer(_, told)))
+    }
+  }
+
+  /** The request that asks the first n + m groups of `request` as the statement orders them
+    * ([[Placed]]), or `None` when no order of its levels says it: a statement with no order or no
+    * LIMIT, a sort key that is no column, a level its ORDER BY cannot order ([[unorderable]]), a
+    * ranking that must count every group ([[rankedKeysOf]]).
+    *
+    * Each level is ordered by all the keys that order it inside its parent, the groups with no
+    * value placed where the statement wants them, so its first n + m groups hold those of the page.
+    * A level above the first key's own is asked every group, as the statement asks it
+    * ([[levelSize]]).
+    *
+    * It is no first request but where that one would ask every group ([[everyGroup]]): the key that
+    * places the groups with no value is one more metric in every group.
+    */
+  def placed(request: SingleSearch): Option[Placed] = {
+    val levels = bucketsOf(request)
+    for {
+      order     <- ordered(request)
+      page      <- order.page
+      last      <- levels.lastOption
+      statement <- orderKeysOf(request, levels, sortsOf(request))
+      keys      <- rankedKeysOf(request, levels, statement, order.ranks)
+      if keys.nonEmpty && keys.takeWhile(!_.reads(last)).forall(_.column.orders(last))
+    } yield {
+      val asked = levels.indices.map(placedLevel(levels, keys, page.groups, _))
+      val having = havingOf(request, keys.map(_.sort), placed = true)
+      Placed(
+        asked,
+        order.copy(
+          sortKeys = keys.map(key => key.column.name -> key.sort.direction),
+          headNulls = Set.empty,
+          nullsFirst = keys.filter(key => asksNullsFirst(key.sort)).map(_.column.name).toSet,
+          page = Some(
+            page.copy(
+              having = having.short,
+              fewest = having.fewest,
+              unordered = false,
+              whole =
+                if (page.every.isEmpty) Set.empty
+                else asked.indices.filter(asked(_).size.isEmpty).toSet
+            )
+          )
+        )
+      )
+    }
+  }
+
+  /** The level at `place` among `levels` as [[placed]] asks it, its rows ordered by `keys`. */
+  private def placedLevel(
+    levels: Seq[Bucket],
+    keys: Seq[OrderKey],
+    groups: Int,
+    place: Int
+  ): PlacedLevel = {
+    val level = levels(place)
+    val above = levels.take(place)
+    // the keys that order it inside its parent, its own one last: it is unique there
+    val inside = keys.filterNot(key => above.exists(key.reads))
+    val own = inside.indexWhere(_.reads(level))
+    if (place < levels.size - 1 && inside.nonEmpty && own != 0) PlacedLevel(level.name, None, Nil)
+    else {
+      val until = if (own < 0) inside else inside.take(own + 1)
+      // Elasticsearch breaks its ties by the key, ascending
+      val sent = if (own > 0 && until.last.ascending) until.init else until
+      PlacedLevel(
+        level.name,
+        Some(groups),
+        sent.map { key =>
+          val direction = key.sort.direction
+          PlacedKey(
+            key.column.path,
+            direction,
+            if (asksNullsFirst(key.sort)) {
+              if (key.column.hidesNullsFirst(direction)) Some(Asc) else None
+            } else if (key.column.mayComeFirst(direction)) Some(Desc)
+            else None
+          )
+        }
+      )
+    }
+  }
+
   /** Must the rows of `level`, the ONE level of `request`, be ordered or cut here?
     *   - its NULL group comes back after the level's own buckets, its place under a key ORDER BY:
     *     under an aggregate ORDER BY, a `NULLS FIRST`, a LIMIT or an OFFSET its row is placed among
@@ -1647,7 +1917,8 @@ object GroupedRowOrder {
     level: Bucket,
     headNulls: Set[String]
   ): Boolean =
-    headNulls.nonEmpty || (request.limit.isDefined && havingOf(request).short > 0) || {
+    headNulls.nonEmpty ||
+    (request.limit.isDefined && havingOf(request, sortsOf(request)).short > 0) || {
       (request.nullGroupOf(level) == NullGroup.Keep || level.isDateHistogram) &&
       (request.limit.isDefined ||
       sortsOf(request).exists(sort => !namesLevel(sort, level) || asksNullsFirst(sort)))
@@ -1788,7 +2059,7 @@ object GroupedRowOrder {
     * flattened: every bucket for a level whose own LIMIT cut inside its parent could leave out a
     * group of the global order, `None` -- the level keeps its own n + m (`Bucket.size`) -- for the
     * others. Every bucket at every level where the page can be told from every group alone
-    * ([[everyGroup]]).
+    * ([[everyGroup]]): a search asks n + m of them in their place where that tells it ([[placed]]).
     *
     * Inside one parent, the rows of a level are ordered by the first sort key that does not name a
     * level above it, and a parent's best n + m rows in THAT order hold every row of the global best

@@ -1037,14 +1037,18 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
         // single `_msearch`, byte-for-byte the request emitted before this story.
         if (unionAllNeedsPerLeg(multiple))
           return unionAllByLeg(multiple, query)
-        val elasticQueries = ElasticQueries(
+        val legs = unionAllLegRequests(
+          multiple,
           multiple.requests.map { query =>
             ElasticQuery(
               query,
               collection.immutable.Seq(query.sources: _*),
               explodeNested = multiple.explodeNested
             )
-          }.toList,
+          }
+        )
+        val elasticQueries = ElasticQueries(
+          legs.map(_._1).toList,
           sql = Some(query),
           explodeNested = multiple.explodeNested
         )
@@ -1058,10 +1062,12 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
           unionAllOutputFieldNames(multiple),
           multiple.requests.headOption.map(_.nestedHitsMappings).getOrElse(Map.empty),
           multiple.requests.map(rowInvariantsOf),
-          unionAllLegProjections(multiple)
+          unionAllLegProjections(multiple, legs.map(_._2.order))
         ) match {
-          // a leg whose first groups its page does not hold: each leg as it answers on its own
-          case ElasticFailure(error) if HiddenGroups.in(error).isDefined =>
+          // a leg whose first groups its page does not hold, or cannot be asked: each leg as it
+          // answers on its own
+          case ElasticFailure(error)
+              if HiddenGroups.in(error).isDefined || legs.exists(_._2.placed) =>
             unionAllByLeg(multiple.update(), query)
           case result => result.map(_.copy(schema = unionAllSchema(multiple)))
         }
@@ -1152,8 +1158,9 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     * does not tell the statement's first groups is a failure caused by [[HiddenGroups]], which
     * [[groupsOf]] answers.
     *
-    * `everyGroup`: the request asks every group because a page cannot tell the first ones. It is
-    * never answered without its NULL groups (R-2c-1), which may be among them.
+    * `wholePage`: the request is one of those that must tell the first groups, an earlier page
+    * having hidden some ([[GroupsRequest]]). It is never answered without its NULL groups (R-2c-1),
+    * which may be among them.
     */
   private[client] def singleSearchInternal(
     elasticQuery: ElasticQuery,
@@ -1164,13 +1171,13 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     rowInvariants: ListMap[String, Any] = ListMap.empty,
     retainDocumentId: Boolean = false,
     order: Option[GroupedRowOrder] = None,
-    everyGroup: Boolean = false
+    wholePage: Boolean = false
   )(implicit context: ConversionContext): ElasticResult[ElasticResponse] = {
     val sql = elasticQuery.sql
     val query = elasticQuery.query
     val indices = elasticQuery.indices.mkString(",")
 
-    searchTreeAsSent(elasticQuery, everyGroup) match {
+    searchTreeAsSent(elasticQuery, wholePage) match {
       case ElasticSuccess((sent, response)) =>
         val aggs = toClientAggregations(aggregations)
         parsedRows(
@@ -1240,11 +1247,11 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
 
   /** [[searchTree]], with the request that answered: `elasticQuery`, or the same request without
     * its NULL groups after R-2c-1's one retry ([[executeSingleSearchOrWithoutNullGroups]]), unless
-    * it must ask `everyGroup`.
+    * it must tell a `wholePage`.
     */
   private def searchTreeAsSent(
     elasticQuery: ElasticQuery,
-    everyGroup: Boolean = false
+    wholePage: Boolean = false
   ): ElasticResult[(ElasticQuery, JsonNode)] = {
     validateJson("search", elasticQuery.query) match {
       case Some(error) =>
@@ -1267,7 +1274,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
       s"🔍 Searching with query \n$elasticQuery\nin indices '$indices'"
     )
 
-    executeSingleSearchOrWithoutNullGroups(elasticQuery, indices, everyGroup) match {
+    executeSingleSearchOrWithoutNullGroups(elasticQuery, indices, wholePage) match {
       case (sent, ElasticSuccess(Some(response))) =>
         logger.info(
           s"✅ Successfully executed search for query \n$sent\nin indices '$indices'"
@@ -1301,17 +1308,17 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     * Elasticsearch refuses it with `search.max_buckets` (`SubqueryResolver.mentionsTooManyBuckets`,
     * the ONE predicate, #292) -- the same request without them, sent ONCE and answered as 0.25.0
     * answers it, with one WARN naming the setting once it has answered ([[answeredWithout]]). Only
-    * that failure pays the second request, and never one that must ask `everyGroup`: the refusal is
-    * then the answer.
+    * that failure pays the second request, and never one that must tell a `wholePage`: the refusal
+    * is then the answer.
     */
   private def executeSingleSearchOrWithoutNullGroups(
     elasticQuery: ElasticQuery,
     indices: String,
-    everyGroup: Boolean
+    wholePage: Boolean
   ): (ElasticQuery, ElasticResult[Option[JsonNode]]) =
     failedShardsAsFailure(executeSingleSearch(elasticQuery), Some(indices)) match {
       case ElasticFailure(error)
-          if !everyGroup && refusedForItsNullGroups(elasticQuery.query, error) =>
+          if !wholePage && refusedForItsNullGroups(elasticQuery.query, error) =>
         val without = withoutNullGroups(elasticQuery)
         answeredWithout(
           without,
@@ -1328,7 +1335,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
   private def executeSingleSearchAsyncOrWithoutNullGroups(
     elasticQuery: ElasticQuery,
     indices: String,
-    everyGroup: Boolean
+    wholePage: Boolean
   )(implicit ec: ExecutionContext): Future[(ElasticQuery, ElasticResult[Option[JsonNode]])] = {
     def retry(): Future[(ElasticQuery, ElasticResult[Option[JsonNode]])] = {
       val without = withoutNullGroups(elasticQuery)
@@ -1340,11 +1347,11 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
       .map(failedShardsAsFailure(_, Some(indices)))
       .transformWith {
         case Success(ElasticFailure(error))
-            if !everyGroup && refusedForItsNullGroups(elasticQuery.query, error) =>
+            if !wholePage && refusedForItsNullGroups(elasticQuery.query, error) =>
           retry()
         case Success(result) => Future.successful((elasticQuery, result))
         case Failure(t)
-            if !everyGroup && refusedForItsNullGroups(
+            if !wholePage && refusedForItsNullGroups(
               elasticQuery.query,
               ElasticError(message = t.getMessage, cause = Some(t))
             ) =>
@@ -1616,14 +1623,16 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
         // Story 22.6 — the async twin of the per-leg route; see `search`'s arm.
         if (unionAllNeedsPerLeg(multiple))
           return unionAllByLegAsync(multiple, statement.sql)
-        val elasticQueries = ElasticQueries(
+        val legs = unionAllLegRequests(
+          multiple,
           multiple.requests.map { query =>
             ElasticQuery(
               query,
               collection.immutable.Seq(query.sources: _*)
             )
-          }.toList
+          }
         )
+        val elasticQueries = ElasticQueries(legs.map(_._1).toList)
         multiSearchAsync(
           elasticQueries,
           multiple.fieldAliases,
@@ -1632,10 +1641,11 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
           unionAllOutputFieldNames(multiple),
           multiple.requests.headOption.map(_.nestedHitsMappings).getOrElse(Map.empty),
           multiple.requests.map(rowInvariantsOf),
-          unionAllLegProjections(multiple)
+          unionAllLegProjections(multiple, legs.map(_._2.order))
         ).flatMap {
           // the async twin: see `search`'s arm
-          case ElasticFailure(error) if HiddenGroups.in(error).isDefined =>
+          case ElasticFailure(error)
+              if HiddenGroups.in(error).isDefined || legs.exists(_._2.placed) =>
             unionAllByLegAsync(multiple.update(), statement.sql)
           case result =>
             Future.successful(result.map(_.copy(schema = unionAllSchema(multiple))))
@@ -1699,7 +1709,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     nestedHits: Map[String, Seq[(String, String)]] = Map.empty,
     rowInvariants: ListMap[String, Any] = ListMap.empty,
     order: Option[GroupedRowOrder] = None,
-    everyGroup: Boolean = false
+    wholePage: Boolean = false
   )(implicit
     ec: ExecutionContext,
     context: ConversionContext
@@ -1707,7 +1717,7 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     val sql = elasticQuery.sql
     val query = elasticQuery.query
     val indices = elasticQuery.indices.mkString(",")
-    executeSingleSearchAsyncOrWithoutNullGroups(elasticQuery, indices, everyGroup)
+    executeSingleSearchAsyncOrWithoutNullGroups(elasticQuery, indices, wholePage)
       .flatMap {
         case (sent, ElasticSuccess(Some(response))) =>
           logger.info(
@@ -3066,10 +3076,10 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     }
   }
 
-  /** The ONE search of `single`, the groups of a GROUP BY in the order, past the offset and to the
-    * count the statement asks for ([[ElasticConversion.groupedRows]]) -- and, only when its page
-    * does not tell the statement's first groups ([[HiddenGroups]]), that search ONCE more, asking
-    * every group ([[afterHiddenGroups]]).
+  /** The search of `single`, the groups of a GROUP BY in the order, past the offset and to the
+    * count the statement asks for ([[ElasticConversion.groupedRows]]): ONE request, and another
+    * only when its page does not tell the statement's first groups ([[HiddenGroups]]), until one
+    * does or none can ([[GroupsRequest.next]]).
     */
   private def groupsOf(single: SingleSearch, elasticQuery: ElasticQuery)(implicit
     context: ConversionContext
@@ -3079,30 +3089,26 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     val aggregations = GroupedRowOrder.readAggregations(single)
     val reading = SchemaColumns.of(single, context, setOperationVersion)
     val answered = answerOf(single, elasticQuery, aggregations, reading) _
-    // `every`: why `query` asks every group, when it does
-    def answer(
-      query: ElasticQuery,
-      every: Option[HiddenGroups]
-    ): ElasticResult[ElasticResponse] =
+    def answer(asked: GroupsRequest): ElasticResult[ElasticResponse] =
       singleSearchInternal(
-        query,
+        elasticQuery.copy(query = asked.body),
         single.fieldAliases,
         aggregations,
         extractOutputFieldNames(single),
         UnnestScope.rowExplosion(single),
         rowInvariantsOf(single),
-        order = order,
-        everyGroup = every.isDefined
+        order = asked.order,
+        wholePage = asked.told.isDefined
       )(reading) match {
         case ElasticFailure(error) =>
-          afterHiddenGroups(single, query, error, every)(answered) match {
-            case Right((again, hidden)) => answer(again, Some(hidden))
-            case Left(result)           => result
+          afterHiddenGroups(single, elasticQuery, order, asked, error)(answered) match {
+            case Right(next)  => answer(next)
+            case Left(result) => result
           }
         case success => success
       }
     if (GroupedRowOrder.asksNoGroup(single)) answered(Seq.empty)
-    else answer(elasticQuery, order.flatMap(_.asksEveryGroup).map(HiddenGroups(_)))
+    else answer(GroupsRequest.first(single, order, elasticQuery.query))
   }
 
   /** The answer of a GROUP BY whose `rows` are known, no response being left to read: none where
@@ -3126,27 +3132,29 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
       )
     )
 
-  /** What follows `error`, the answer to `query`, a search of the groups of `single`; `every` says
-    * why `query` asks every group, when it does.
-    *   - Its page did not tell the statement's first groups ([[HiddenGroups]]): the same request
-    *     with every group, and why (`Right`), once.
-    *   - It asked every group, and Elasticsearch holds more than it answers -- a level was cut all
-    *     the same, or the buckets pass `search.max_buckets`: the result (`Left`). A statement with
-    *     a HAVING is `answered` the last page that was read ([[HiddenGroups.page]]): this one, or
-    *     the first one, kept for it, where Elasticsearch refused this request; with ONE WARN. Any
-    *     other is refused, by name.
-    *   - Any other failure of the request that asked every group, a timeout for one, is no failure
-    *     of a statement whose first page is an answer: that page, with the WARN.
+  /** What follows `error`, the answer to `asked`, a request of the groups of `single`, which
+    * `query` and `order` are the request and the order of as it is written.
+    *   - Its page did not tell the statement's first groups ([[HiddenGroups]]): the next request
+    *     (`Right`, [[GroupsRequest.next]]).
+    *   - No request tells more -- every group was asked and a level was cut all the same, or the
+    *     buckets pass `search.max_buckets`: the result (`Left`). A statement with a HAVING is
+    *     `answered` the last page that was read ([[HiddenGroups.page]]): this one, or the one
+    *     before it where Elasticsearch refused this request; with ONE WARN. Any other is refused,
+    *     by name.
+    *   - Elasticsearch refused the script that places the groups with no value: every group.
+    *   - Any other failure of a request after the first one, a timeout for one, is no failure of a
+    *     statement whose last page is an answer: that page, with the WARN.
     *   - Any other error is itself.
     */
   private def afterHiddenGroups(
     single: SingleSearch,
     query: ElasticQuery,
-    error: ElasticError,
-    every: Option[HiddenGroups]
+    order: Option[GroupedRowOrder],
+    asked: GroupsRequest,
+    error: ElasticError
   )(
     answered: Seq[ListMap[String, Any]] => ElasticResult[ElasticResponse]
-  ): Either[ElasticResult[ElasticResponse], (ElasticQuery, HiddenGroups)] = {
+  ): Either[ElasticResult[ElasticResponse], GroupsRequest] = {
     val indices = query.indices.mkString(",")
     def leftOut(hidden: HiddenGroups, bound: Int): ElasticResult[ElasticResponse] =
       hidden.page match {
@@ -3163,29 +3171,41 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
             )
           )
       }
+    def again(next: GroupsRequest): Either[ElasticResult[ElasticResponse], GroupsRequest] = {
+      val what =
+        if (next.every) "every group is asked"
+        else if (next.grown > asked.grown) "more groups are asked"
+        else "asked again, those with no value in their place"
+      logger.info(s"🔁 The first groups of this GROUP BY on '$indices' are not told: $what")
+      Right(next)
+    }
     HiddenGroups.in(error) match {
       case Some(hidden) =>
-        (if (every.isDefined) None else HiddenGroups.askingEveryGroup(query.query)) match {
-          case Some(body) =>
-            logger.info(
-              s"🔁 The first groups of this GROUP BY on '$indices' are not told by its page: " +
-              "every group is asked"
-            )
-            Right(query.copy(query = body) -> hidden)
-          case None => Left(leftOut(hidden, Bucket.DefaultSize))
-        }
+        GroupsRequest
+          .next(single, asked, hidden)
+          .fold[Either[ElasticResult[ElasticResponse], GroupsRequest]](
+            Left(leftOut(hidden, Bucket.DefaultSize))
+          )(again)
       case None =>
-        every match {
+        asked.told match {
           case Some(hidden) if SubqueryResolver.mentionsTooManyBuckets(error) =>
             val bound = SubqueryResolver
               .maxBucketsOf(error)
               .flatMap(n => Try(n.toInt).toOption)
               .getOrElse(Bucket.DefaultSize)
             Left(leftOut(hidden, bound))
-          case Some(HiddenGroups(_, Some(rows))) =>
-            logger.warn(GroupedRowOrder.unreadGroupsWarning(indices, error.message))
-            Left(answered(rows))
-          case _ => Left(ElasticResult.failure(error))
+          case Some(hidden) =>
+            GroupsRequest.withoutPlacing(asked, error, order, query.query) match {
+              case Some(next) => again(next)
+              case None =>
+                hidden.page match {
+                  case Some(rows) =>
+                    logger.warn(GroupedRowOrder.unreadGroupsWarning(indices, error.message))
+                    Left(answered(rows))
+                  case None => Left(ElasticResult.failure(error))
+                }
+            }
+          case None => Left(ElasticResult.failure(error))
         }
     }
   }
@@ -3228,29 +3248,26 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     val aggregations = GroupedRowOrder.readAggregations(single)
     val reading = SchemaColumns.of(single, context, setOperationVersion)
     val answered = answerOf(single, elasticQuery, aggregations, reading) _
-    def answer(
-      query: ElasticQuery,
-      every: Option[HiddenGroups]
-    ): Future[ElasticResult[ElasticResponse]] =
+    def answer(asked: GroupsRequest): Future[ElasticResult[ElasticResponse]] =
       singleSearchAsyncInternal(
-        query,
+        elasticQuery.copy(query = asked.body),
         single.fieldAliases,
         aggregations,
         extractOutputFieldNames(single),
         UnnestScope.rowExplosion(single),
         rowInvariantsOf(single),
-        order = order,
-        everyGroup = every.isDefined
+        order = asked.order,
+        wholePage = asked.told.isDefined
       )(ec, reading).flatMap {
         case ElasticFailure(error) =>
-          afterHiddenGroups(single, query, error, every)(answered) match {
-            case Right((again, hidden)) => answer(again, Some(hidden))
-            case Left(result)           => Future.successful(result)
+          afterHiddenGroups(single, elasticQuery, order, asked, error)(answered) match {
+            case Right(next)  => answer(next)
+            case Left(result) => Future.successful(result)
           }
         case success => Future.successful(success)
       }
     if (GroupedRowOrder.asksNoGroup(single)) Future.successful(answered(Seq.empty))
-    else answer(elasticQuery, order.flatMap(_.asksEveryGroup).map(HiddenGroups(_)))
+    else answer(GroupsRequest.first(single, order, elasticQuery.query))
   }
 
   /** The async twin. Sequential futures — same shape, same memory argument. */
@@ -3381,7 +3398,8 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     * own — which is precisely what `search(leg)` gives the per-leg route, so the two agree.
     */
   private def unionAllLegProjections(
-    multiple: MultiSearch
+    multiple: MultiSearch,
+    orders: Seq[Option[GroupedRowOrder]]
   )(implicit context: ConversionContext): Seq[LegProjection] = {
     val outputFields = unionAllOutputFieldNames(multiple)
     // with no declared names there is no column to type, as for the other routes
@@ -3393,7 +3411,8 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
     val byName =
       if (outputFields.isEmpty) SetOperationValues.byNameConverters(multiple, setOperationVersion)
       else multiple.requests.map(_ => None)
-    multiple.requests.zip(converters).zip(byName).map { case ((leg, convert), rows) =>
+    val read = byName.zip(orders)
+    multiple.requests.zip(converters).zip(read).map { case ((leg, convert), (rows, order)) =>
       LegProjection(
         leg.fieldAliases,
         unionAllLegFieldNames(leg, outputFields),
@@ -3409,11 +3428,24 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
         // ...and its groups ordered and cut as its own search orders them (TF-2c, A-9): the order
         // of ONE level, or the cut of its NULL groups alone (`nullGroupCut`), which sorts and skips
         // nothing -- a leg whose rows of several levels must be sorted or skipped takes the per-leg
-        // route (`legNeedsRowWork`)
-        GroupedRowOrder.of(leg)
+        // route (`legNeedsRowWork`). The order its own request is read in ([[unionAllLegRequests]])
+        order
       )
     }
   }
+
+  /** The request of each leg of a one-shot `_msearch`, `queries` being the ones they are rendered
+    * as, with the order its rows are read in: the first one the leg's own search sends
+    * ([[GroupsRequest.first]]).
+    */
+  private def unionAllLegRequests(
+    multiple: MultiSearch,
+    queries: Seq[ElasticQuery]
+  ): Seq[(ElasticQuery, GroupsRequest)] =
+    multiple.requests.zip(queries).map { case (leg, query) =>
+      val first = GroupsRequest.first(leg, GroupedRowOrder.of(leg), query.query)
+      query.copy(query = first.body) -> first
+    }
 
   /** ONE merge, two callers; the row contract is [[unionAllRowMappers]]'s. */
   private def mergeLegResponses(

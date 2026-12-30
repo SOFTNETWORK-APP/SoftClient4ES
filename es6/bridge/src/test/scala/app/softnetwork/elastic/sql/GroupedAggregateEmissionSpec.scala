@@ -389,6 +389,38 @@ class GroupedAggregateEmissionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  // core orders a level by the paths `GroupedRowOrder.placed` answers, in a body rendered here: the
+  // two name an aggregation alike
+  it should "read each key by the path core places the groups with no value by" in {
+    val percentile = "PERCENTILE_CONT(%s) WITHIN GROUP (ORDER BY n)"
+    Seq(
+      "SELECT k, MIN(n) AS m FROM t GROUP BY k ORDER BY m DESC LIMIT 2",
+      // an aggregate with no alias, one the SELECT does not return
+      "SELECT k, MIN(n) FROM t GROUP BY k ORDER BY MIN(n) DESC LIMIT 2",
+      "SELECT k FROM t GROUP BY k ORDER BY MAX(x), COUNT(*) DESC LIMIT 2",
+      // two percents of one column, in one aggregation
+      s"SELECT k, ${percentile.format("0.5")} AS p50, ${percentile.format("0.9")} AS p90 FROM t " +
+      "GROUP BY k ORDER BY p90 DESC, p50 DESC LIMIT 2",
+      "SELECT g1, k, AVG(n) AS a FROM t GROUP BY g1, k ORDER BY a DESC, g1, k DESC LIMIT 2",
+      "SELECT i.sku AS sku, MIN(i.qty) AS m FROM t JOIN UNNEST(t.items) AS i GROUP BY i.sku " +
+      "ORDER BY m DESC, sku DESC LIMIT 2"
+    ).foreach { sql =>
+      withClue(s"[$sql] ") {
+        val request = Parser(sql) match {
+          case Right(s: SingleSearch) => s
+          case other                  => fail(s"did not parse as a SingleSearch: $other")
+        }
+        val level = GroupedRowOrder.placed(request).getOrElse(fail("not placed")).levels.last
+        ordersOf(unmapped(sql), level.name) shouldBe
+        level.keys.map(key => key.path -> (if (key.direction == Asc) "asc" else "desc"))
+        // and it is an aggregation of the level
+        level.keys.map(_.path.takeWhile(_ != '[')).filterNot(_ == "_key").foreach { name =>
+          childrenOf(unmapped(sql), level.name) should contain(name)
+        }
+      }
+    }
+  }
+
   it should "ask every group where NULLS FIRST needs them" in {
     def sizeWith(orderBy: String): Int =
       sizeOf(

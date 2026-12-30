@@ -240,6 +240,35 @@ trait NullGroupSemanticsSpec extends GatewayIntegrationTestKit {
     """{"id":"v8","pz":"b","g":"y","y":3.0}"""
   )
 
+  private val ogMapping =
+    """{"properties":{"id":{"type":"keyword"},"k":{"type":"keyword"},"g":{"type":"keyword"},""" +
+    """"n":{"type":"integer"},"q":{"type":"integer"},"d":{"type":"date"}}}"""
+
+  /** 1,300 groups `k_0001` to `k_1300`: one in three has no `n` and no `d` (433 of them), the
+    * others `n` = their number and `d` = 2020-01-01 and as many days; `g` is `e` for the even ones,
+    * `o` for the odd ones; `q` is 10. `k_0400`, `k_0800` and `k_1200` hold a second document, with
+    * no `n`.
+    */
+  private val ogDocs: List[String] = {
+    def start(id: String, i: Int): String =
+      s"""{"id":"$id$i","k":"${"k_%04d".format(i)}","g":"${if (i % 2 == 0) "e" else "o"}","q":10"""
+    (1 to 1300).map { i =>
+      val day = _root_.java.time.LocalDate.of(2020, 1, 1).plusDays(i.toLong)
+      start("o", i) + (if (i % 3 == 0) "}" else s""","n":$i,"d":"$day"}""")
+    }.toList ++ List(400, 800, 1200).map(start("p", _) + "}")
+  }
+
+  /** 200 groups of six documents over three shards, ONE of which holds a value of `n`, but in three
+    * groups: on most shards, a group has no value.
+    */
+  private val osDocs: List[String] =
+    (1 to 200).toList.flatMap { i =>
+      val k = "k_%03d".format(i)
+      val value = if (i % 50 == 0 && i < 200) "" else s""","n":$i"""
+      s"""{"id":"v$i","k":"$k"$value}""" ::
+      (1 to 5).toList.map(j => s"""{"id":"w${i}_$j","k":"$k"}""")
+    }
+
   private lazy val fixtures: Unit = {
     load("ngs_w", oneShard, wMapping, wDocs)
     load("ngs_nv", oneShard, nvMapping, nvDocs)
@@ -249,6 +278,8 @@ trait NullGroupSemanticsSpec extends GatewayIntegrationTestKit {
     load("ngs_hk", oneShard, hkMapping, hkDocs)
     load(gbcIndex, threeShards, gbcMapping, gbcDocs)
     load(mbIndex, oneShard, mbMapping, mbDocs)
+    load("ngs_og", oneShard, ogMapping, ogDocs)
+    load("ngs_os", threeShards, ogMapping, osDocs)
   }
 
   // ---- the population and its oracle -----------------------------------------------------------
@@ -429,7 +460,44 @@ trait NullGroupSemanticsSpec extends GatewayIntegrationTestKit {
     Shape("R5", Ordered, "SELECT g, pz, COUNT(*) AS c, RANK() OVER (PARTITION BY g ORDER BY COUNT(*) DESC, pz) AS r FROM ngs_w GROUP BY g, pz ORDER BY g, r", "OK 7 {c=2,g=x,pz=a,r=1} {c=1,g=x,pz=b,r=2} {c=1,g=x,pz=NULL,r=3} {c=1,g=y,pz=a,r=1} {c=1,g=y,pz=b,r=2} {c=1,g=NULL,pz=c,r=1} {c=1,g=NULL,pz=NULL,r=2}"),
     Shape("R6", Ordered, "SELECT pz, MIN(n) AS m, RANK() OVER (ORDER BY MIN(n) DESC) AS r FROM ngs_w GROUP BY pz ORDER BY pz LIMIT 3", "OK 3 {m=1,pz=a,r=3} {m=4,pz=b,r=2} {m=NULL,pz=c,r=4}"),
     // an ORDER BY no column of the groups answers orders nothing: the ranks are there all the same
-    Shape("R7", Grouped, "SELECT pz, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM ngs_w GROUP BY pz ORDER BY LENGTH(pz)", "OK 4 {c=3,pz=a,r=1} {c=2,pz=b,r=2} {c=2,pz=NULL,r=2} {c=1,pz=c,r=4}")
+    Shape("R7", Grouped, "SELECT pz, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM ngs_w GROUP BY pz ORDER BY LENGTH(pz)", "OK 4 {c=3,pz=a,r=1} {c=2,pz=b,r=2} {c=2,pz=NULL,r=2} {c=1,pz=c,r=4}"),
+    // many groups, 433 of them with no value, which Elasticsearch orders first or last as it likes: an aggregate of a column, of a function of it, of two columns
+    Shape("OGa", Ordered, "SELECT k, MIN(n) AS m FROM ngs_og GROUP BY k ORDER BY m DESC LIMIT 3", "OK 3 {k=k_1300,m=1300} {k=k_1298,m=1298} {k=k_1297,m=1297}"),
+    Shape("OGb", Ordered, "SELECT k, MAX(n) AS m FROM ngs_og GROUP BY k ORDER BY m ASC LIMIT 3", "OK 3 {k=k_0001,m=1} {k=k_0002,m=2} {k=k_0004,m=4}"),
+    Shape("OGc", Ordered, "SELECT k, AVG(n) AS a FROM ngs_og GROUP BY k ORDER BY a DESC LIMIT 2 OFFSET 1", "OK 2 {a=1298,k=k_1298} {a=1297,k=k_1297}"),
+    Shape("OGd", Ordered, "SELECT k, MIN(ABS(n)) AS m FROM ngs_og GROUP BY k ORDER BY m DESC LIMIT 2", "OK 2 {k=k_1300,m=1300} {k=k_1298,m=1298}"),
+    Shape("OGe", Ordered, "SELECT k, MAX(n + q) AS m FROM ngs_og GROUP BY k ORDER BY m ASC LIMIT 2", "OK 2 {k=k_0001,m=11} {k=k_0002,m=12}"),
+    Shape("OGf", Ordered, "SELECT k, AVG(n + q) AS a FROM ngs_og GROUP BY k ORDER BY a DESC LIMIT 2", "OK 2 {a=1310,k=k_1300} {a=1308,k=k_1298}"),
+    Shape("OGg", Ordered, "SELECT k FROM ngs_og GROUP BY k ORDER BY MIN(d) DESC LIMIT 2", "OK 2 {k=k_1300} {k=k_1298}"),
+    Shape("OGh", Ordered, "SELECT g, k, MIN(n) AS m FROM ngs_og GROUP BY g, k ORDER BY m DESC LIMIT 3", "OK 3 {g=e,k=k_1300,m=1300} {g=e,k=k_1298,m=1298} {g=o,k=k_1297,m=1297}"),
+    Shape("OGi", Ordered, "SELECT k, COUNT(*) AS c, MIN(n) AS m FROM ngs_og GROUP BY k ORDER BY c DESC, m DESC LIMIT 4", "OK 4 {c=2,k=k_0800,m=800} {c=2,k=k_0400,m=400} {c=2,k=k_1200,m=NULL} {c=1,k=k_1300,m=1300}"),
+    // ...first by the statement
+    Shape("OGj", Ordered, "SELECT k, MIN(n) AS m FROM ngs_og GROUP BY k ORDER BY m NULLS FIRST, k LIMIT 2", "OK 2 {k=k_0003,m=NULL} {k=k_0006,m=NULL}"),
+    Shape("OGk", Ordered, "SELECT k, AVG(n) AS a FROM ngs_og GROUP BY k ORDER BY a DESC NULLS FIRST, k DESC LIMIT 2", "OK 2 {a=NULL,k=k_1299} {a=NULL,k=k_1296}"),
+    Shape("OGl", Ordered, "SELECT k, MAX(n + q) AS m FROM ngs_og GROUP BY k ORDER BY m DESC NULLS FIRST, k LIMIT 2 OFFSET 432", "OK 2 {k=k_1299,m=NULL} {k=k_1300,m=1310}"),
+    Shape("OGm", Ordered, "SELECT g, k, MIN(n) AS m FROM ngs_og GROUP BY g, k ORDER BY m NULLS FIRST, k LIMIT 2", "OK 2 {g=o,k=k_0003,m=NULL} {g=e,k=k_0006,m=NULL}"),
+    Shape("OGn", Ordered, "SELECT k, MIN(n) AS m FROM ngs_og GROUP BY k ORDER BY m NULLS FIRST, k LIMIT 1 UNION ALL SELECT k, MIN(n) AS m FROM ngs_og GROUP BY k ORDER BY m DESC LIMIT 1", "OK 2 {k=k_0003,m=NULL} {k=k_1300,m=1300}"),
+    // the groups a HAVING keeps far from the first ones: spread, one, last of all, beside groups with no value
+    Shape("OGo", Ordered, "SELECT k, COUNT(*) AS c FROM ngs_og GROUP BY k HAVING COUNT(*) > 1 ORDER BY k LIMIT 3", "OK 3 {c=2,k=k_0400} {c=2,k=k_0800} {c=2,k=k_1200}"),
+    Shape("OGp", Ordered, "SELECT k, MIN(n) AS m FROM ngs_og GROUP BY k HAVING MIN(n) = 1250 ORDER BY k LIMIT 1", "OK 1 {k=k_1250,m=1250}"),
+    Shape("OGq", Ordered, "SELECT k, COUNT(*) AS c, MIN(n) AS m FROM ngs_og GROUP BY k HAVING COUNT(*) > 1 ORDER BY m DESC LIMIT 3", "OK 3 {c=2,k=k_0800,m=800} {c=2,k=k_0400,m=400} {c=2,k=k_1200,m=NULL}"),
+    Shape("OGr", Ordered, "SELECT k, AVG(n) AS a FROM ngs_og GROUP BY k HAVING AVG(n) > 1296 ORDER BY a DESC LIMIT 5", "OK 3 {a=1300,k=k_1300} {a=1298,k=k_1298} {a=1297,k=k_1297}"),
+    Shape("OGs", Ordered, "SELECT g, k, COUNT(*) AS c FROM ngs_og GROUP BY g, k HAVING COUNT(*) > 1 ORDER BY g, k LIMIT 2", "OK 2 {c=2,g=e,k=k_0400} {c=2,g=e,k=k_0800}"),
+    // the first groups of a ranking, their ties at the cut, and one that counts every group
+    Shape("OGt", Ordered, "SELECT k, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM ngs_og GROUP BY k ORDER BY r, k LIMIT 5", "OK 5 {c=2,k=k_0400,r=1} {c=2,k=k_0800,r=1} {c=2,k=k_1200,r=1} {c=1,k=k_0001,r=4} {c=1,k=k_0002,r=4}"),
+    Shape("OGu", Ordered, "SELECT k, DENSE_RANK() OVER (ORDER BY MIN(n) DESC) AS r FROM ngs_og GROUP BY k ORDER BY r LIMIT 2", "OK 2 {k=k_1300,r=1} {k=k_1298,r=2}"),
+    Shape("OGv", Ordered, "SELECT k, RANK() OVER (ORDER BY MIN(n) DESC NULLS FIRST, k) AS r FROM ngs_og GROUP BY k ORDER BY r LIMIT 2", "OK 2 {k=k_0003,r=1} {k=k_0006,r=2}"),
+    Shape("OGw", Ordered, "SELECT k, MAX(n) AS m, ROW_NUMBER() OVER (ORDER BY MAX(n) DESC) AS r FROM ngs_og GROUP BY k ORDER BY m DESC LIMIT 2 OFFSET 1", "OK 2 {k=k_1298,m=1298,r=2} {k=k_1297,m=1297,r=3}"),
+    Shape("OGx", Ordered, "SELECT k, RANK() OVER (ORDER BY MIN(n)) AS r FROM ngs_og GROUP BY k HAVING COUNT(*) > 1 ORDER BY r LIMIT 3", "OK 3 {k=k_0400,r=1} {k=k_0800,r=2} {k=k_1200,r=3}"),
+    Shape("OGy", Ordered, "SELECT g, k, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC, k DESC) AS r FROM ngs_og GROUP BY g, k ORDER BY r LIMIT 4", "OK 4 {c=2,g=e,k=k_1200,r=1} {c=2,g=e,k=k_0800,r=2} {c=2,g=e,k=k_0400,r=3} {c=1,g=e,k=k_1300,r=4}"),
+    Shape("OGz", Ordered, "SELECT k, RANK() OVER (ORDER BY MIN(n) DESC) AS r FROM ngs_og GROUP BY k ORDER BY k LIMIT 3", "OK 3 {k=k_0001,r=867} {k=k_0002,r=866} {k=k_0003,r=868}"),
+    // the first groups of a ranking inside those of another level, once a HAVING removed some
+    Shape("OG1", Ordered, "SELECT g, k, COUNT(*) AS c, ROW_NUMBER() OVER (ORDER BY g) AS rn FROM ngs_og GROUP BY g, k HAVING COUNT(*) > 1 ORDER BY rn, k LIMIT 3", "OK 3 {c=2,g=e,k=k_0400,rn=1} {c=2,g=e,k=k_0800,rn=2} {c=2,g=e,k=k_1200,rn=3}"),
+    // over several shards, a group with no value on one of them has one on another
+    Shape("OG4", Ordered, "SELECT k, MIN(n) AS m FROM ngs_os GROUP BY k ORDER BY m NULLS FIRST, k LIMIT 4", "OK 4 {k=k_050,m=NULL} {k=k_100,m=NULL} {k=k_150,m=NULL} {k=k_001,m=1}"),
+    Shape("OG5", Ordered, "SELECT k, MIN(n) AS m FROM ngs_os GROUP BY k ORDER BY m DESC NULLS FIRST, k LIMIT 4", "OK 4 {k=k_050,m=NULL} {k=k_100,m=NULL} {k=k_150,m=NULL} {k=k_200,m=200}"),
+    // over an aggregate no level can be ordered by
+    Shape("OG3", Ordered, "SELECT k, MAX(n) - MIN(n) AS d, RANK() OVER (ORDER BY d) AS r FROM ngs_og GROUP BY k ORDER BY r, k LIMIT 2", "OK 2 {d=0,k=k_0001,r=1} {d=0,k=k_0002,r=1}")
   )
   // format: on
 
@@ -678,6 +746,17 @@ trait NullGroupSemanticsSpec extends GatewayIntegrationTestKit {
     // its NULL group among them
     months("ngs_nv", "ORDER BY c DESC, m") shouldBe
     Seq(jan -> "3", mar -> "2", "NULL" -> "2", feb -> "1")
+  }
+
+  it should "rank by the month the first groups a HAVING keeps inside the months" in {
+    fixtures
+    val sql =
+      "SELECT DATE_TRUNC(d, MONTH) AS mo, k, RANK() OVER (ORDER BY mo DESC) AS r FROM ngs_og " +
+      "WHERE d IS NOT NULL GROUP BY DATE_TRUNC(d, MONTH), k " +
+      "HAVING MIN(n) > 1290 OR MIN(n) < 5 ORDER BY r, k LIMIT 2"
+    // the first groups of the last month are not among them
+    rows(sql).map(r => (String.valueOf(r("mo")).take(7), norm(r("k")), norm(r("r")))) shouldBe
+    Seq(("2023-07", "k_1291", "1"), ("2023-07", "k_1292", "1"))
   }
 
   it should "be the order an INSERT ... SELECT writes the first groups of" in {

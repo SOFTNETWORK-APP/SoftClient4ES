@@ -1367,9 +1367,10 @@ partition, ordered by the `OVER (... ORDER BY ...)` clause:
 - `DENSE_RANK()` — ties share a rank and the next rank does **not** skip (1, 2, 2, 3, ...).
 
 Beside a `GROUP BY` the rows ranked are the **groups**: `OVER` may then be ordered and partitioned
-by the `GROUP BY` keys and by aggregates only (`RANK() OVER (ORDER BY COUNT(*) DESC)`), every group
-is counted before the statement's `LIMIT`, and a `LIMIT` inside `OVER` is refused. A `GROUP BY` of
-more than 65,536 groups cannot be ranked.
+by the `GROUP BY` keys and by aggregates only (`RANK() OVER (ORDER BY COUNT(*) DESC)`), a rank counts
+every group whatever the statement's `LIMIT`, and a `LIMIT` inside `OVER` is refused. More than 65,536
+groups are ranked only where [the first ones carry their ranks](dql_statements.md#row_number--rank--dense_rank-ranking-windows),
+as with `ORDER BY r LIMIT 10` and no `PARTITION BY`.
 
 `ORDER BY` is **required** inside `OVER`; `PARTITION BY` is optional (absent → the
 whole result set is one partition). A `LIMIT N` inside `OVER` is pushed into the

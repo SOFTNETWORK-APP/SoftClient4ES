@@ -1904,11 +1904,14 @@ GROUP BY profile.city;
   together (`GROUP BY a, b LIMIT 2` answers two rows, not two per value of `a`).
 - The `LIMIT` counts the groups the `HAVING` keeps, and the groups of the `ORDER BY` as written.
   Elasticsearch applies a `HAVING` after it has cut a level to its size, and orders a group whose
-  aggregate has no value as if it had an extreme one: when its answer shows that one of the first
-  groups may be missing, the statement is sent once more, asking for every group. A `HAVING` that
-  keeps the first groups of the `ORDER BY` (`HAVING COUNT(*) >= 100 ORDER BY COUNT(*) DESC`) needs
-  one request, whatever the number of groups. Past 65,536 groups Elasticsearch does not answer them
-  all: see [what is answered there, and what is refused](known_limitations.md#group-by-the-null-group-and-keys-over-unnest).
+  aggregate has no value as if it had an extreme one. When its answer shows that one of the first
+  groups may be missing, it is asked again: for as many groups, those with no value after the
+  others, or, under a `HAVING`, for more of them (1,000 at first, then as many as the part it keeps
+  suggests), and for every group only when that is not enough. A `HAVING` that keeps the first groups
+  of the `ORDER BY` (`HAVING COUNT(*) >= 100 ORDER BY COUNT(*) DESC`) needs one request, whatever the
+  number of groups, and so does `ORDER BY MIN(bonus) NULLS FIRST` over an index of one shard (over several, every group
+  is asked). Past 65,536 groups Elasticsearch
+  does not answer them all: see [what is answered there, and what is refused](known_limitations.md#group-by-the-null-group-and-keys-over-unnest).
 - `LIMIT 0` on a `GROUP BY` answers no row, without a search.
 - On a multi-column `GROUP BY`, `ORDER BY` sorts the **whole result**, over a key other than the
   first or over an aggregate too — named by its alias (`ORDER BY c`) or by its expression
@@ -2068,9 +2071,12 @@ is optional — when absent, the entire result set is treated as one partition.
 
 Beside a `GROUP BY` they rank the **groups**
 (`SELECT city, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM t GROUP BY city`), by
-the `GROUP BY` keys and by aggregates, returned by the `SELECT` or not. Every group is counted before
-the `LIMIT`, and the statement's `ORDER BY` may name the rank. A `HAVING` filters the groups before
-they are ranked, so it cannot read the rank: filter on it in the `WHERE` of an enclosing `SELECT`.
+the `GROUP BY` keys and by aggregates, returned by the `SELECT` or not. A rank counts every group,
+whatever the `LIMIT`, and the statement's `ORDER BY` may name it. With a `LIMIT`, only the first groups
+are read when they carry their ranks: no `PARTITION BY`, and an `ORDER BY` that starts with the rank
+(ascending) or with the keys of the `OVER` (`ORDER BY r LIMIT 10`), or none. Any other ranking reads
+every group. A `HAVING` filters the groups before they are ranked, so it cannot read the rank: filter
+on it in the `WHERE` of an enclosing `SELECT`.
 
 ```sql
 SELECT name, salary,

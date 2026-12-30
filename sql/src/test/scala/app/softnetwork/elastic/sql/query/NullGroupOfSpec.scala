@@ -393,6 +393,94 @@ class NullGroupOfSpec extends AnyFlatSpec with Matchers {
     size(one + "GROUP BY pz ORDER BY c DESC NULLS FIRST LIMIT 1") shouldBe None
   }
 
+  /** The request that places the groups with no value. */
+  private def placed(sql: String): Option[GroupedRowOrder.Placed] =
+    GroupedRowOrder.placed(single(sql))
+
+  private def levelsOf(sql: String): Seq[GroupedRowOrder.PlacedLevel] =
+    placed(sql).map(_.levels).getOrElse(fail(s"[$sql] not placed"))
+
+  it should "say the request whose page holds its first groups, wherever those with no value are" in {
+    import GroupedRowOrder.{PlacedKey, PlacedLevel}
+    val min = "SELECT pz, MIN(n) AS m FROM t GROUP BY pz "
+    levelsOf(min + "ORDER BY m DESC LIMIT 2 OFFSET 1") shouldBe
+    Seq(PlacedLevel("pz", Some(3), Seq(PlacedKey("m", Desc, Some(Desc)))))
+    levelsOf(min + "ORDER BY m NULLS FIRST LIMIT 2") shouldBe
+    Seq(PlacedLevel("pz", Some(2), Seq(PlacedKey("m", Asc, Some(Asc)))))
+    // a level above the first key's own is asked whole, the others their n + m first groups
+    val pairs = "SELECT g, pz, AVG(n) AS a, COUNT(*) AS c FROM t GROUP BY g, pz "
+    levelsOf(pairs + "ORDER BY c DESC, a DESC, g, pz DESC LIMIT 2") shouldBe Seq(
+      PlacedLevel("g", None, Nil),
+      PlacedLevel(
+        "pz",
+        Some(2),
+        Seq(PlacedKey("c", Desc), PlacedKey("a", Desc, Some(Desc)), PlacedKey("_key", Desc))
+      )
+    )
+    levelsOf(pairs + "ORDER BY g DESC, a DESC, pz LIMIT 2") shouldBe Seq(
+      PlacedLevel("g", Some(2), Seq(PlacedKey("_key", Desc))),
+      PlacedLevel("pz", Some(2), Seq(PlacedKey("a", Desc, Some(Desc))))
+    )
+    // the page read then: no group with no value comes first, a bound on the aggregate that leads
+    // the order leaves no level short, and no group is needed that is not asked
+    val avg = "SELECT pz, AVG(n) AS a FROM t GROUP BY pz HAVING AVG(n) > 5 ORDER BY a DESC "
+    val bounded = avg + "LIMIT 9"
+    GroupedRowOrder.of(single(bounded)).flatMap(_.page).map(_.having) shouldBe Some(1)
+    placed(bounded).map(_.order.headNulls) shouldBe Some(Set.empty[String])
+    placed(bounded).flatMap(_.order.page).map(_.having) shouldBe Some(0)
+    // ...unless those with no value are first by the statement: they all fail the bound
+    placed(avg + "NULLS FIRST LIMIT 9").flatMap(_.order.page).map(_.having) shouldBe Some(1)
+    val first = placed(min + "ORDER BY m NULLS FIRST LIMIT 2").map(_.order)
+    first.map(_.nullsFirst) shouldBe Some(Set("m"))
+    first.flatMap(_.asksEveryGroup) shouldBe None
+    placed("SELECT g, pz, MIN(n) AS m FROM t GROUP BY g, pz ORDER BY m NULLS FIRST LIMIT 2")
+      .flatMap(_.order.page)
+      .map(_.whole) shouldBe Some(Set(0))
+  }
+
+  it should "say it for a ranking whose first groups carry their ranks" in {
+    import GroupedRowOrder.{PlacedKey, PlacedLevel}
+    def ranked(over: String, rest: String, function: String = "RANK"): String =
+      s"SELECT pz, COUNT(*) AS c, MIN(n) AS m, $function() OVER ($over) AS r FROM t GROUP BY pz $rest"
+    val by = "ORDER BY COUNT(*) DESC"
+    levelsOf(ranked(by, "ORDER BY r, pz DESC LIMIT 3")) shouldBe
+    Seq(PlacedLevel("pz", Some(3), Seq(PlacedKey("c", Desc), PlacedKey("_key", Desc))))
+    placed(ranked(by, "ORDER BY r, pz DESC LIMIT 3")).map(_.order.sortKeys) shouldBe
+    Some(Seq("c" -> Desc, "pz" -> Desc))
+    levelsOf(ranked("ORDER BY m DESC, pz", "ORDER BY m DESC LIMIT 3")) shouldBe
+    Seq(PlacedLevel("pz", Some(3), Seq(PlacedKey("m", Desc, Some(Desc)))))
+    levelsOf(ranked(by, "ORDER BY r, pz DESC LIMIT 3", "ROW_NUMBER")) shouldBe
+    Seq(PlacedLevel("pz", Some(3), Seq(PlacedKey("c", Desc))))
+    levelsOf(ranked(by, "LIMIT 3")) shouldBe
+    Seq(PlacedLevel("pz", Some(3), Seq(PlacedKey("c", Desc))))
+    Seq(
+      ranked("PARTITION BY m " + by, "ORDER BY r LIMIT 3"),
+      ranked(by, "ORDER BY pz LIMIT 3"),
+      ranked(by, "ORDER BY r DESC LIMIT 3"),
+      ranked(by, "ORDER BY c, r LIMIT 3"),
+      ranked(by, "ORDER BY LENGTH(pz) LIMIT 3"),
+      ranked(by, "ORDER BY r")
+    ).foreach(sql => withClue(s"[$sql] ")(placed(sql) shouldBe None))
+  }
+
+  it should "say none where no order of the levels gives it" in {
+    Seq(
+      // no LIMIT, nothing to tell, no order
+      "SELECT pz, MIN(n) AS m FROM t GROUP BY pz ORDER BY m DESC",
+      one + "GROUP BY pz ORDER BY c DESC LIMIT 2",
+      one + "GROUP BY pz HAVING MAX(n) > 1 LIMIT 2",
+      // a key that is no column, an aggregate of the elements of an UNNEST the level is no key of
+      one + "GROUP BY pz HAVING MAX(n) > 1 ORDER BY LENGTH(pz) LIMIT 2",
+      "SELECT t.cat AS cat, MIN(i.qty) AS m FROM t JOIN UNNEST(t.items) AS i GROUP BY t.cat " +
+      "ORDER BY m DESC LIMIT 2"
+    ).foreach(sql => withClue(s"[$sql] ")(placed(sql) shouldBe None))
+    // ...and the element's own level is one
+    levelsOf(
+      "SELECT i.sku AS sku, MIN(i.qty) AS m FROM t JOIN UNNEST(t.items) AS i GROUP BY i.sku " +
+      "ORDER BY m DESC LIMIT 2"
+    ).flatMap(_.keys.map(_.path)) shouldBe Seq("m")
+  }
+
   it should "refuse a NULLS clause it cannot honour, by name" in {
     def refused(sql: String): String = Parser(sql) match {
       case Left(error) => error.msg

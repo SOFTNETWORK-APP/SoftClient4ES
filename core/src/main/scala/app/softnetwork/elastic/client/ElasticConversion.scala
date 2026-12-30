@@ -348,7 +348,8 @@ trait ElasticConversion {
     *   when the response does not tell the statement's first groups (`GroupedRowOrder.page`):
     *   Elasticsearch left groups out of a level, and one of them may belong on the page. The
     *   response is read only then: a page that can hide nothing pays nothing. The rows of a
-    *   statement with a HAVING go with it ([[HiddenGroups.page]]).
+    *   statement with a HAVING go with it ([[HiddenGroups.page]]), and what the levels that hide
+    *   some answered: what to ask next is decided on it ([[GroupsRequest.next]]).
     */
   private[client] def groupedRows(
     response: JsonNode,
@@ -364,25 +365,51 @@ trait ElasticConversion {
           case GroupedRowOrder.Presorted.Sorted(keys) => keys.size
           case _                                      => 1
         })
-      val cuts = cutLevelsOf(response, levels)
+      val groups = new Array[Long](levels)
+      val cuts = cutLevelsOf(response, levels, groups)
       if (cuts.isEmpty) {
         if (order.ranks.isEmpty)
           orderGroupedRows(rows, order)(identity).map(withoutCarried(order))
         else rankedRows(rows, order)
-      } else
-        order.asksEveryGroup match {
-          case Some(hidden) => throw HiddenGroups(hidden)
-          case None         =>
-            // every row in the statement's order, then the page once it is known to hold its groups
-            val all = orderGroupedRows(rows, order.copy(limit = None, offset = None))(identity)
-            val answer = skippedAndCut(all, order).map(withoutCarried(order))
-            order.page.flatMap(hiddenGroupsOf(rows, all, order, _, cuts)) match {
-              case Some(hidden) =>
-                val filtered = order.page.exists(_.filtered)
-                throw HiddenGroups(hidden, if (filtered) Some(answer) else None)
-              case None => answer
-            }
+      } else {
+        // a level that must answer every group did not: no other request tells more
+        order.page
+          .fold(order.asksEveryGroup) { page =>
+            page.every.filter(_ => cuts.exists(cut => page.whole.contains(cut.level)))
+          }
+          .foreach(why => throw HiddenGroups(why))
+        // groups with no value first: only one shard tells them
+        if (response.path("_shards").path("total").asInt(1) > 1)
+          order.page.flatMap(_.oneShard).foreach { why =>
+            throw HiddenGroups(why.copy(ranked = order.ranks.nonEmpty), whole = true)
+          }
+        // every row in the statement's order, then the page once it is known to hold its groups
+        val all = orderGroupedRows(rows, order.copy(limit = None, offset = None))(identity)
+        val hiding = order.page.toList.flatMap(hiddenGroupsOf(rows, all, order, _, cuts))
+        val ranked = order.ranks.nonEmpty
+        def answer: Seq[ListMap[String, Any]] =
+          if (ranked) rankedRows(rows, order)
+          else skippedAndCut(all, order).map(withoutCarried(order))
+        if (hiding.isEmpty) answer
+        else {
+          val short = hiding.groupBy { case (cut, _) => cut.level }.toList.sortBy(_._1).map {
+            case (level, hidden) =>
+              HiddenGroups.Short(
+                level,
+                parents = hidden.size,
+                rows = hidden.map { case (cut, _) => (cut.until - cut.from).toLong }.sum,
+                heads = hidden.map { case (_, heads) => heads.rows.toLong }.sum
+              )
+          }
+          throw HiddenGroups(
+            GroupedRowOrder.Hidden(hiding.flatMap(_._2.column.toList).headOption, ranked),
+            // a rank counts groups the HAVING may have hidden
+            if (!ranked && order.page.exists(_.filtered)) Some(answer) else None,
+            short,
+            groups.toList
+          )
         }
+      }
     }
 
   /** A level that holds, inside one parent, more groups than it answers.
@@ -405,9 +432,14 @@ trait ElasticConversion {
     * the documents of the groups a `terms` level holds and does not answer (0 when it answers them
     * all, on every major). The levels are walked in the order the reader flattens them in
     * ([[parseAggregationsWith]]), the root guard of the NULL groups merged in them, so that a row
-    * is told by its place. The buckets of the last level are counted, never read.
+    * is told by its place. The buckets of the last level are counted, never read. `answered`
+    * receives the groups each level answers, all its parents together.
     */
-  private def cutLevelsOf(response: JsonNode, levels: Int): Seq[CutLevel] = {
+  private def cutLevelsOf(
+    response: JsonNode,
+    levels: Int,
+    answered: Array[Long]
+  ): Seq[CutLevel] = {
     val last = levels - 1
     val cuts = Seq.newBuilder[CutLevel]
     var row = 0
@@ -418,6 +450,7 @@ trait ElasticConversion {
       val buckets = level.get("buckets")
       val own = if (raw eq null) buckets else raw.get("buckets")
       val from = row
+      if (depth <= last) answered(depth) += own.size()
       var groups = 0
       var i = 0
       if (depth == last) {
@@ -490,9 +523,10 @@ trait ElasticConversion {
     cuts.result()
   }
 
-  /** Why the page is not told by `rows`, the rows of a response as they come, `cuts` being the
-    * levels of it that left groups out, and `all` the same rows in the statement's order -- or
-    * `None`: it is.
+  /** The levels that keep the page from being told by `rows`, the rows of a response as they come,
+    * `cuts` being the levels of it that left groups out, and `all` the same rows in the statement's
+    * order -- each with the groups that hide some of its own because they have no value --, or
+    * none: it is told.
     *
     * ONE rule: a level that left groups out hides one of the first n + m when one of those could
     * come before the page's last row. They come after every group the level answers, in the order
@@ -512,26 +546,26 @@ trait ElasticConversion {
     order: GroupedRowOrder,
     page: GroupedRowOrder.Page,
     cuts: Seq[CutLevel]
-  ): Option[GroupedRowOrder.Hidden] =
-    if (page.unordered && all.size >= page.groups) None
+  ): Seq[(CutLevel, HeadNulls)] =
+    if (page.unordered && all.size >= page.groups) Nil
     else {
       val items = rows.toIndexedSeq
       val end = all.lift(page.groups - 1)
       val last = page.levels.size - 1
-      def hides(cut: CutLevel): Option[GroupedRowOrder.Hidden] =
+      def hides(cut: CutLevel): Option[(CutLevel, HeadNulls)] =
         if (cut.level < last) {
           val told = cut.level >= page.having || cut.answered >= page.groups ||
             page.fewest.get(cut.level).exists(cut.fewest < _) ||
             comesAfterThePage(cut, items, end, order, page, None)
-          if (told) None else Some(GroupedRowOrder.Hidden())
+          if (told) None else Some(cut -> HeadNulls(0, None, None))
         } else {
           val heads = headNullsOf(items, cut.from, cut.until, order)
           val told = cut.answered - heads.rows >= page.groups ||
             (cut.answered < page.groups && page.having <= last) ||
             comesAfterThePage(cut, items, end, order, page, heads.blind)
-          if (told) None else Some(GroupedRowOrder.Hidden(heads.column))
+          if (told) None else Some(cut -> heads)
         }
-      cuts.iterator.map(hides).collectFirst { case Some(hidden) => hidden }
+      cuts.flatMap(cut => hides(cut).toList)
     }
 
   /** Do the groups `cut` left out all come after `end`, the page's last row -- `None`: there are
@@ -642,15 +676,20 @@ trait ElasticConversion {
     HeadNulls(doubtful, found, blind)
   }
 
-  /** `rows` -- every group of the statement -- with its rankings (`GroupedRowOrder.ranks`), then
-    * ordered, past the OFFSET and cut to the LIMIT. A ranking counts every group; the rows are
-    * rebuilt with it only once they are the answer's, unless the ORDER BY names it.
+  /** `rows` with its rankings (`GroupedRowOrder.ranks`), then ordered, past the OFFSET and cut to
+    * the LIMIT. A ranking counts every group before the ones it ranks: `rows` are every group of
+    * the statement, or, in the order its rankings read, the first ones (`GroupedRowOrder.placed`):
+    * that order then numbers the ties of a ROW_NUMBER too. The rows are rebuilt with their ranks
+    * only once they are the answer's, unless the ORDER BY names one.
     */
   private def rankedRows(
     rows: Seq[ListMap[String, Any]],
     order: GroupedRowOrder
   ): Seq[ListMap[String, Any]] = {
-    val items = rows.toIndexedSeq
+    val items = (
+      if (order.asksEveryGroup.isDefined) rows
+      else orderGroupedRows(rows, order.copy(limit = None, offset = None))(identity)
+    ).toIndexedSeq
     val ordinals: Map[String, Array[Long]] =
       order.ranks.map(rank => rank.column -> ordinalsOf(items, rank)).toMap
     def ranked(i: Int): ListMap[String, Any] = {
@@ -2920,11 +2959,12 @@ trait ElasticConversion {
             // null-fills under NativeContext).
             .orElse(if (emptyInput) Some(name -> (null: Any)) else None) match {
             case Some(m) =>
-              // Skip auxiliary aggregations (from HAVING/WHERE/ORDER BY only, not in SELECT), and
-              // the value count sent beside a MIN / MAX, which only `withoutValues` reads
+              // Skip auxiliary aggregations (from HAVING/WHERE/ORDER BY only, not in SELECT), the
+              // value count sent beside a MIN / MAX, which only `withoutValues` reads, and the key
+              // a level is ordered by to place its groups with no value
               val isAuxiliary = aggregations.get(m._1) match {
                 case Some(agg) => agg.auxiliary
-                case None      => SQLAggregation.isValueCountName(m._1)
+                case None      => SQLAggregation.isCompanionName(m._1)
               }
               if (!isAuxiliary) metrics ++= Seq(m._1 -> m._2)
             case _ =>
