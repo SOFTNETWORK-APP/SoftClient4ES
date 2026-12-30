@@ -513,9 +513,9 @@ trait MappingApi extends ElasticClientHelpers {
   /** Migrate an existing index to a new mapping, and roll back a failure.
     *
     * Process:
-    *   1. Create temporary index with new mapping 2. Reindex data from original to temporary 3.
-    *      Delete original index 4. Recreate original index with new mapping 5. Reindex data from
-    *      temporary to original 6. Open the index 7. Delete temporary index
+    *   1. Create temporary index with new mapping 2. Refresh the original and reindex its data to
+    *      the temporary 3. Delete original index 4. Recreate original index with new mapping 5.
+    *      Reindex data from temporary to original 6. Open the index 7. Delete temporary index
     *
     * 🔴 The ONE entry point of a reindex migration (`updateMapping` and the ALTER TABLE reindex
     * both call it): the forward steps, then on a failure the step-aware rollback, then the error. A
@@ -573,10 +573,15 @@ trait MappingApi extends ElasticClientHelpers {
           .filter(_ == true, s"❌ Failed to create temp index '$tempIndex'")
       )
 
-      // Reindex to temp
+      // Reindex to temp. 🔴 The index is refreshed first: a reindex reads what a search sees, and
+      // the index is deleted next, so a document written since its last refresh was lost
       _ <- at(CopyToTemp)(
-        reindex(index, tempIndex, refresh = true)
-          .filter(_._1 == true, s"❌ Failed to reindex to temp")
+        refresh(index)
+          .filter(_ == true, s"❌ Failed to refresh index '$index'")
+          .flatMap(_ =>
+            reindex(index, tempIndex, refresh = true)
+              .filter(_._1 == true, s"❌ Failed to reindex to temp")
+          )
       )
 
       // Delete original

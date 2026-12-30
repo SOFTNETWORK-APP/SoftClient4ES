@@ -369,6 +369,36 @@ trait MigrationRollbackIntegrationSpec extends GatewayIntegrationTestKit {
       state(t).settings.path("default_pipeline").asText() should not be pipeline
     } finally Try(api.deletePipeline(pipeline, ifExists = true))
   }
+
+  // ----------------------------------------------------------------------------------------------
+  // the documents no search sees yet
+  // ----------------------------------------------------------------------------------------------
+
+  /** Elasticsearch shows a search the documents written before the last refresh, every second by
+    * default and never on an index that turns it off, as a bulk load does. The copy to the
+    * temporary index is such a search, and the index is deleted after it.
+    */
+  "a migration" should "keep the documents written since the last refresh" in {
+    def written(t: String)(migrate: => ElasticResult[_]): Unit = {
+      table(t)
+      try {
+        api.toggleRefresh(t, enable = false).get shouldBe true
+        Seq("4", "5").foreach(id => api.index(t, id, source(id)).get shouldBe true)
+        // the control: no search sees them
+        collectRows(System.nanoTime(), run(s"SELECT id FROM $t")).size shouldBe ids.size
+        migrate match {
+          case ElasticSuccess(_)     =>
+          case ElasticFailure(error) => fail(s"$t: ${error.message}")
+        }
+        api.refresh(t)
+        collectRows(System.nanoTime(), run(s"SELECT id FROM $t"))
+          .map(_("id").toString)
+          .sorted shouldBe (ids ++ Seq("4", "5"))
+      } finally drop(t)
+    }
+    written("zr5a")(run("ALTER TABLE zr5a DROP COLUMN d"))
+    written("zr5u")(api.updateMapping("zr5u", newProperties))
+  }
 }
 
 object MigrationRollbackIntegrationSpec {

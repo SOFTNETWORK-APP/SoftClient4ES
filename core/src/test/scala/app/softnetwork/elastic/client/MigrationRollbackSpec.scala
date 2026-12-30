@@ -226,6 +226,12 @@ class MigrationRollbackSpec
       CreateTemp,
       { case ("create", "tmp", 1) => Unacknowledged }
     ),
+    FailAt("CopyToTemp, not refreshed", CopyToTemp, { case ("refresh", "t", 1) => Refuse }),
+    FailAt(
+      "CopyToTemp, a shard not refreshed",
+      CopyToTemp,
+      { case ("refresh", "t", 1) => Unacknowledged }
+    ),
     FailAt("CopyToTemp, a document refused", CopyToTemp, badDoc = true),
     FailAt("CopyToTemp, an error", CopyToTemp, { case ("copy", "t>tmp", 1) => ErrorAfterEffect }),
     FailAt("CopyToTemp, thrown", CopyToTemp, { case ("copy", "t>tmp", 1) => Throws }),
@@ -782,7 +788,8 @@ class MigrationRollbackSpec
     *   - D4: the temporary index is created without alias, the index re-created with `aliasList`;
     *   - D3 (`updateMapping` only): the verdict reads the version beside the index's mapping, then
     *     confirms the local difference with a probe index; the probe's three requests are checked
-    *     apart ([[probeRequests]]).
+    *     apart ([[probeRequests]]);
+    *   - the index is refreshed before it is copied: a document no search saw yet was lost.
     */
   private def tf4Census(shape: String, aliasList: String): Seq[String] = {
     val main = mainCensus(shape)
@@ -792,10 +799,11 @@ class MigrationRollbackSpec
         val (head, tail) = main.filterNot(_ == "version").splitAt(2)
         head ++ ("version" +: tail)
       } else main
-    ordered.map {
-      case create if create.startsWith("create(t_tmp_X,") => withAliases(create, "[]")
-      case create if create.startsWith("create(t,")       => withAliases(create, aliasList)
-      case other                                          => other
+    ordered.flatMap {
+      case create if create.startsWith("create(t_tmp_X,") =>
+        Seq(withAliases(create, "[]"), "refresh(t)")
+      case create if create.startsWith("create(t,") => Seq(withAliases(create, aliasList))
+      case other                                    => Seq(other)
     }
   }
 
