@@ -361,7 +361,12 @@ class IndexCluster(
 
   override private[client] def executeRefresh(index: String): ElasticResult[Boolean] = {
     calls += normalise(s"refresh($index)")
-    ElasticResult.success(indices.contains(index))
+    fault.lift(("refresh", roleOf(index), 1)) match {
+      case Some(Refuse) =>
+        ElasticFailure(ElasticError(s"refresh refused on $index", statusCode = Some(503)))
+      case Some(_) => ElasticResult.success(false) // a shard did not refresh
+      case None    => ElasticResult.success(indices.contains(index))
+    }
   }
 
   /** The documents of the indices counted (every query matches all of them). */
