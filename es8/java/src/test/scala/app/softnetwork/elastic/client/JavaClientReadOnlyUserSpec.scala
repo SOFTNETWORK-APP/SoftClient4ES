@@ -129,8 +129,13 @@ class JavaClientReadOnlyUserSpec extends AnyFlatSpecLike with ElasticDockerTestK
   private val c2 = "s7_c2"
   private val r150 = Seq(u, u2, c, cp, m, n1, n2, c1, c2)
 
+  /** A text with a sub-field that holds the whole value, an alias of it, and a nested text: what
+    * `_field_caps` reports as plain `text`, with no analyzer.
+    */
+  private val texts = "s7_tx"
+
   private val indices =
-    Seq(table, big, listed, "s7_p1", "s7_p2", declared1, declared2) ++ r150
+    Seq(table, big, listed, "s7_p1", "s7_p2", declared1, declared2, texts) ++ r150
 
   /** R-150 -- the leaf kinds (A-182 K), mapped outside core (no field `meta`). */
   private val undeclaredMapping: String =
@@ -274,6 +279,21 @@ class JavaClientReadOnlyUserSpec extends AnyFlatSpecLike with ElasticDockerTestK
       }
     }
     load("s7_p2", """{"properties": {"k": {"type":"long"}}}""", Seq("p2" -> """{"k":7}"""))
+    load(
+      texts,
+      """{"properties": {
+        |  "id": {"type": "keyword"},
+        |  "content": {"type": "text", "fields": {"keyword": {"type": "text", "analyzer": "keyword"}}},
+        |  "other": {"type": "alias", "path": "content"},
+        |  "items": {"type": "nested", "properties": {
+        |    "product": {"type": "text", "analyzer": "keyword"}}}
+        |}}""".stripMargin,
+      Seq(
+        "t1" -> """{"id":"t1","content":"alpha","items":[{"product":"S1"}]}""",
+        "t2" -> """{"id":"t2","content":"Paris Nord","items":[{"product":"beta"}]}""",
+        "t3" -> """{"id":"t3","content":"nord","items":[{"product":"Paris Nord"}]}"""
+      )
+    )
     // SCHEMA-17 fix R-150
     load(u, undeclaredMapping, undeclaredDocs)
     load(u2, undeclaredMapping, Seq("m1" -> """{"id":"m1","obj":[{"a":5},{"a":6}]}"""))
@@ -673,6 +693,30 @@ class JavaClientReadOnlyUserSpec extends AnyFlatSpecLike with ElasticDockerTestK
     capsOf(m, "n") should include("sql_type")
     roClient.invalidateSchema(m)
     refusal(roClient, s"SELECT id, n FROM $m") should include("ARRAY<INT>")
+  }
+
+  "A read-only user's = and <> over a VARCHAR" should "answer the privileged client's rows" in {
+    Seq(
+      "content = 'Paris Nord'"          -> Seq("t2"),
+      "content <> 'nord'"               -> Seq("t1", "t2"),
+      "content.keyword = 'alpha'"       -> Seq("t1"),
+      "content.keyword = 'Paris Nord'"  -> Seq("t2"),
+      "content.keyword <> 'Paris Nord'" -> Seq("t1", "t3"),
+      // `_source` holds nothing at an alias: compared by its words, as in 0.25.0
+      "other = 'alpha'"  -> Seq("t1"),
+      "other <> 'alpha'" -> Seq("t2", "t3"),
+      // an analyzer this user does not see: never refused
+      "items.product = 'S1'"         -> Seq("t1"),
+      "items.product = 'Paris Nord'" -> Seq("t3")
+    ).foreach { case (where, expected) =>
+      Seq("read-only" -> roClient, "privileged" -> client).foreach { case (who, on) =>
+        withClue(s"[$who] [$where] ") {
+          rows(on, s"SELECT id FROM $texts WHERE $where LIMIT 10")
+            .map(_("id").toString)
+            .sorted shouldBe expected
+        }
+      }
+    }
   }
 
   "A read-only user's scalar over several indices" should "read as stored whatever the members' meta: both, one or none (R-150 AC4, A-184, C4)" in {
