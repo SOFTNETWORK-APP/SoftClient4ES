@@ -450,7 +450,7 @@ client.updateMapping("critical-index", newMapping) match {
   case ElasticFailure(error) =>
     // the cause, then where the documents are:
     // "... Index 'critical-index' is unchanged." / "... was restored with its documents."
-    // / "... could not be restored: ...; its documents are kept in index 'critical-index_tmp_…'."
+    // / "... could not be restored: ...; its documents are kept in index 'critical-index~tmp~…'."
     println(s"❌ Migration failed: ${error.message}")
 }
 ```
@@ -518,8 +518,9 @@ private[client] def migrateIndex(
 ```
 
 **Temporary Index Naming:**
-- Format: `{index}_tmp_{uuid}` (`updateMapping`), `{index}_tmp_{timestamp}` (`ALTER TABLE`)
-- Example: `products_tmp_a1b2c3d4`
+- Format: `{index}~tmp~{8 hex}` (`updateMapping`, `ALTER TABLE`, `CREATE OR REPLACE TABLE`); `tmp~{8 hex}` when that name would be longer than Elasticsearch accepts, or when the statement reads a pattern that matches it
+- Example: `products~tmp~a1b2c3d4`
+- Kept when the answer of a copy was lost to the socket timeout: the client counts the documents until they are all there (it gives up 60 seconds after the last new one, or after an hour), the migration succeeds, and a warning in the log names the index. A count is no proof: check that the new index holds its documents before you delete it
 
 ---
 
@@ -779,7 +780,7 @@ client.getMapping("non-existent") match {
 ```scala
 client.updateMapping("my-index", incompatibleMapping) match {
   case ElasticFailure(error) =>
-    // e.g. "Reindex from 'my-index' to 'my-index_tmp_1a2b3c4d' failed: 1 document(s) refused:
+    // e.g. "Reindex from 'my-index' to 'my-index~tmp~1a2b3c4d' failed: 1 document(s) refused:
     //   document_parsing_exception: [1:42] failed to parse field [d] of type [date] ...
     //   (caused by illegal_argument_exception: ...). Index 'my-index' is unchanged."
     // Elasticsearch's reasons, grouped by type (at most 3, then "and <k> more"), and the status

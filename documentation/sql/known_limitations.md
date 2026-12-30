@@ -689,12 +689,12 @@ REPLACE] TABLE … AS SELECT` refused before anything runs leaves its target as 
 versions could empty an `OR REPLACE` target, or leave a new one behind empty, before refusing). A
 `WHERE` subquery is the exception: its own query (a type refusal, an invalid date literal, a
 `LIMIT`/`OFFSET` window beyond 65536 rows) and its answer (more than 65536 distinct values; several
-rows, or a multi-valued cell, for a scalar subquery) are judged only when the statement runs.
-`CREATE OR REPLACE TABLE … AS SELECT` deletes its target before it copies, so such a refusal, or an
-Elasticsearch error on the query (on Elasticsearch 6.8, also a client-side refusal of the translated
-query), leaves the target empty, and an Elasticsearch error while copying leaves it with only the
-rows copied before the error; a plain `CREATE TABLE … AS SELECT` leaves its new table behind in the
-same state. The partition keys refused:
+rows, or a multi-valued cell, for a scalar subquery) are judged only when the statement runs. Such a
+refusal, an Elasticsearch error on the query (on Elasticsearch 6.8, also a client-side refusal of the
+translated query) or while copying, leaves the target of a `CREATE OR REPLACE TABLE … AS SELECT` as
+it was (*since `0.26.0`*: earlier versions deleted it first; a partitioned target still is, see
+[Replacing a table](ddl_statements.md#replacing-a-table)); a plain `CREATE TABLE … AS SELECT` leaves
+its new table behind, empty or with the rows copied before the error. The partition keys refused:
 
 - a column declared `ARRAY<X>`, or a field of a list of objects (`items.sku`): Elasticsearch puts
   a document in the partition of each of its values, where SQL partitions it by the whole list.

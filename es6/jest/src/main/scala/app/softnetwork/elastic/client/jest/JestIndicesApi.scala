@@ -174,7 +174,9 @@ trait JestIndicesApi extends IndicesApi with JestClientHelpers {
       apply().execute(
         new Reindex.Builder(
           s"""{"index": "$sourceIndex"}""",
-          s"""{"index": "$targetIndex"}"""
+          s"""{"index": "$targetIndex"${pipeline
+            .map(p => s""", "pipeline": "$p"""")
+            .getOrElse("")}}"""
         ).build()
       )
     } match {

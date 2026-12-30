@@ -162,7 +162,7 @@ class MigrationRollbackSpec
       )
     }
 
-  private def tmpOf(c: IndexCluster): Option[String] = c.indices.keys.find(_.contains("_tmp_"))
+  private def tmpOf(c: IndexCluster): Option[String] = c.indices.keys.find(_.contains("~tmp~"))
 
   /** The log lines a mock logger received, by level. */
   private def lines(logger: Logger, level: String): Seq[String] =
@@ -396,7 +396,7 @@ class MigrationRollbackSpec
     val tmpAliased = scala.collection.mutable.Set[String]()
     def aliasedTemps(): Unit =
       c.indices.foreach { case (name, idx) =>
-        if (name.contains("_tmp_") && idx.aliases.nonEmpty) tmpAliased += name
+        if (name.contains("tmp") && idx.aliases.nonEmpty) tmpAliased += name
       }
     c.hook = { case _ => aliasedTemps() }
 
@@ -426,7 +426,7 @@ class MigrationRollbackSpec
         t.get.properties.path("d").path("format").asText() shouldBe "yyyy-MM-dd"
         val warnings = lines(logger, "warn")
         warnings.exists(w =>
-          w.contains("could not be deleted") && w.contains("t_tmp_")
+          w.contains("could not be deleted") && w.contains("t~tmp~")
         ) shouldBe true
         // TF-4 D4 (A8b): the migrated index carries its aliases, bodies included
         t.get.aliases shouldBe origin.aliases
@@ -495,10 +495,10 @@ class MigrationRollbackSpec
         val later = c.calls.zipWithIndex.drop(position + 1)
         if (opRole == "delete:tmp") later.map(_._1) should not contain "delete(t)"
         else
-          later.find(_._1 == "delete(t_tmp_X)").foreach { case (_, at) =>
+          later.find(_._1 == "delete(t~tmp~X)").foreach { case (_, at) =>
             // only once the documents are back in a re-created index
             val copiedBack = c.calls.zipWithIndex.slice(position + 1, at).exists { case (call, i) =>
-              call.startsWith("copy(t_tmp_X, t,") && !c.failed.exists(_._1 == i)
+              call.startsWith("copy(t~tmp~X, t,") && !c.failed.exists(_._1 == i)
             }
             copiedBack shouldBe true
           }
@@ -563,7 +563,7 @@ class MigrationRollbackSpec
       c.unplanned shouldBe empty
       val error = result.error.get
       stateOf(error.message) shouldBe "no temporary copy"
-      error.message should include("no temporary index 't_tmp_")
+      error.message should include("no temporary index 't~tmp~")
       error.statusCode shouldBe Some(500)
       val failedAt = c.calls.indexWhere(_.startsWith("create(t,"))
       c.calls
@@ -577,7 +577,7 @@ class MigrationRollbackSpec
     */
   private def restoreRequests(c: IndexCluster): (String, Seq[String]) = {
     val restore = c.calls.drop(c.calls.lastIndexWhere(_.startsWith("create(t,"))).toList
-    val copyBack = restore.indexWhere(_.startsWith("copy(t_tmp_X, t,"))
+    val copyBack = restore.indexWhere(_.startsWith("copy(t~tmp~X, t,"))
     (
       restore.head,
       restore
@@ -653,7 +653,7 @@ class MigrationRollbackSpec
     * the receiver.
     */
   private def mainMigration(c: IndexCluster): ElasticResult[Boolean] = {
-    val tmp = "t_tmp_0badc0de"
+    val tmp = "t~tmp~0badc0de"
     val (origM, origS, origA) = (for {
       m <- c.getMapping("t")
       s <- c.loadSettings("t")
@@ -789,10 +789,12 @@ class MigrationRollbackSpec
     *   - D3 (`updateMapping` only): the verdict reads the version beside the index's mapping, then
     *     confirms the local difference with a probe index; the probe's three requests are checked
     *     apart ([[probeRequests]]);
-    *   - the index is refreshed before it is copied: a document no search saw yet was lost.
+    *   - the index is refreshed before it is copied: a document no search saw yet was lost;
+    *   - the temporary index is named `<index>~tmp~<8 hex>`, which no pattern or template on the
+    *     table's names matches; its pipelines keep main's names (a pipeline's name takes no `~`).
     */
   private def tf4Census(shape: String, aliasList: String): Seq[String] = {
-    val main = mainCensus(shape)
+    val main = mainCensus(shape).map(_.replaceAll("t_tmp_X(?!_ddl_)", "t~tmp~X"))
     val ordered =
       if (shape == "updateMapping") {
         // exists(t), getMapping(t): the verdict's read, then the version it needs
@@ -800,7 +802,7 @@ class MigrationRollbackSpec
         head ++ ("version" +: tail)
       } else main
     ordered.flatMap {
-      case create if create.startsWith("create(t_tmp_X,") =>
+      case create if create.startsWith("create(t~tmp~X,") =>
         Seq(withAliases(create, "[]"), "refresh(t)")
       case create if create.startsWith("create(t,") => Seq(withAliases(create, aliasList))
       case other                                    => Seq(other)
@@ -859,7 +861,7 @@ class MigrationRollbackSpec
       probeRequests(c.calls.toList) shouldBe tf4Census("updateMapping", "[t_a,t_f]")
       // D4 (A8b): the index keeps its aliases, filter included; no temporary index is left
       aliasBodies(c, "t") shouldBe before
-      c.indices.keys.filter(_.contains("_tmp_")) shouldBe empty
+      c.indices.keys.filter(_.contains("tmp")) shouldBe empty
     }
   }
 
@@ -936,9 +938,11 @@ class MigrationRollbackSpec
       stateOf(result.error.get.message) shouldBe "unchanged, temp kept"
       val tmp = tmpOf(c).getOrElse(fail("no temporary index kept"))
       val pipelines = c.live.keys.filter(_.contains("_tmp_")).toSeq
-      pipelines shouldBe Seq(s"${tmp}_ddl_default_pipeline")
+      // the index's name, `~` replaced: a pipeline's name takes none
+      val pipeline = s"t_tmp_${tmp.stripPrefix("t~tmp~")}_ddl_default_pipeline"
+      pipelines shouldBe Seq(pipeline)
       result.error.get.message should endWith(
-        s" The temporary pipelines '${tmp}_ddl_default_pipeline' are kept with the temporary index '$tmp'."
+        s" The temporary pipelines '$pipeline' are kept with the temporary index '$tmp'."
       )
       c.calls.exists(_.startsWith("deletePipeline(t_tmp_X")) shouldBe false
     }
@@ -1014,8 +1018,8 @@ class MigrationRollbackSpec
       // nothing after the backup but the count that found documents to lose
       afterBackup(c) shouldBe Seq("refresh(t)", "count(t)")
       // no temporary index was ever created (D3's probe, `_tmp_cmp_`, is deleted)
-      c.calls.exists(_.startsWith("create(t_tmp_X")) shouldBe false
-      c.indices.keys.filter(_.contains("_tmp_")) shouldBe empty
+      c.calls.exists(_.startsWith("create(t~tmp~X")) shouldBe false
+      c.indices.keys.filter(_.contains("tmp")) shouldBe empty
       snap(c, "t") shouldBe Some(origin)
     }
 
@@ -1079,7 +1083,7 @@ class MigrationRollbackSpec
       result.isFailure shouldBe true
       result.error.get.statusCode shouldBe Some(400)
       result.error.get.message should include(reason)
-      a.calls.exists(_.startsWith("create(t_tmp_X")) shouldBe false
+      a.calls.exists(_.startsWith("create(t~tmp~X")) shouldBe false
       a.calls.exists(_.startsWith("copy(")) shouldBe false
       a.calls should contain("count(t)")
       a.live.keys.filter(_.contains("_tmp_")) shouldBe empty
@@ -1094,7 +1098,7 @@ class MigrationRollbackSpec
     withClue(s"$result calls=${c.calls.mkString(" | ")} ") {
       result shouldBe ElasticSuccess(true)
       afterBackup(c).take(2) shouldBe Seq("refresh(t)", "count(t)")
-      afterBackup(c)(2) should startWith("create(t_tmp_X, ")
+      afterBackup(c)(2) should startWith("create(t~tmp~X, ")
       c.indices("t").mapping.path("_source").path("enabled").asBoolean(true) shouldBe false
     }
   }
@@ -1107,7 +1111,7 @@ class MigrationRollbackSpec
       c.unplanned shouldBe empty
       // the cluster copies what it holds; Elasticsearch fails the first copy (integration)
       result shouldBe ElasticSuccess(true)
-      afterBackup(c).head should startWith("create(t_tmp_X, ")
+      afterBackup(c).head should startWith("create(t~tmp~X, ")
       c.calls.exists(_.startsWith("count(")) shouldBe false
     }
   }

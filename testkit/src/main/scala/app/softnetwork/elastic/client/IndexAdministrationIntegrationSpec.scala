@@ -73,7 +73,7 @@ trait IndexAdministrationIntegrationSpec extends GatewayIntegrationTestKit {
     Await.result(client.run(sql), 120.seconds)
 
   private def tmps(t: String): Seq[String] =
-    api.allMappings(Seq(s"${t}_tmp*")) match {
+    api.allMappings(Seq(s"${t}_tmp*", s"${t}~tmp~*")) match {
       case ElasticSuccess(m) => m.keys.toSeq.sorted
       case _                 => Nil
     }
@@ -198,7 +198,7 @@ trait IndexAdministrationIntegrationSpec extends GatewayIntegrationTestKit {
   }
 
   /** Population A (D3, AC1): `(label, created with, passed back)`, each up to date: no migration,
-    * the uuid kept, no `_tmp_` index left (D3's probe included).
+    * the uuid kept, no temporary index left (D3's probe included).
     */
   private val upToDate: Seq[(String, String, String)] = {
     val m2 =
@@ -971,6 +971,39 @@ trait IndexAdministrationIntegrationSpec extends GatewayIntegrationTestKit {
     error.message should endWith(s"; index '$t' was re-opened")
     // v0.25.0 left a pre-closed index closed after a refusal (T0-9 C.preClosedRefused)
     api.get("1", t).get should not be empty
+    countOf(t) shouldBe 2d
+  }
+
+  "a count" should "count the documents its query matches, whatever name they are read by" in {
+    val (t, other) = ("ztf4c1", "ztf4c2")
+    index(t, plain, twoDocs)
+    index(other, plain, twoDocs.take(1))
+    api.addAlias(t, s"${t}_a").get shouldBe true
+    def counted(query: String, names: String*): Option[Double] =
+      api.executeCount(ElasticQuery(query, names)).get
+    counted("""{"query":{"term":{"k":{"value":"a"}}}}""", t) shouldBe Some(1d)
+    counted("""{"query":{"match_all":{}},"size":0}""", t, other) shouldBe Some(3d)
+    val ofT = s"""{"query":{"term":{"_index":{"value":"$t"}}}}"""
+    Seq(
+      Seq(t)                 -> 2d,
+      Seq(s"${t}_a")         -> 2d,
+      Seq(other, "ztf4c1_*") -> 2d,
+      Seq("ztf4c*")          -> 2d,
+      Seq("ztf4c*", s"-$t*") -> 0d,
+      Seq(other)             -> 0d
+    ).foreach { case (names, rows) =>
+      withClue(s"${names.mkString(",")}: ")(counted(ofT, names: _*) shouldBe Some(rows))
+    }
+    api.executeCount(ElasticQuery(ofT, Seq(other, "ztf4c_missing"))).isFailure shouldBe true
+  }
+
+  "an update without upsert" should "change the fields of a document, never create one" in {
+    val t = "ztf4u1"
+    index(t, plain, twoDocs)
+    api.update(t, "1", """{"k":"c"}""", upsert = false).get shouldBe true
+    json.readTree(api.get("1", t).get.get).path("k").asText() shouldBe "c"
+    json.readTree(api.get("1", t).get.get).path("n").asInt() shouldBe 1
+    api.update(t, "3", """{"k":"c"}""", upsert = false).toOption.contains(true) shouldBe false
     countOf(t) shouldBe 2d
   }
 

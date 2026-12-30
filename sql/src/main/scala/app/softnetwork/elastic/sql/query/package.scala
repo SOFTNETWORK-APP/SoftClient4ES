@@ -42,6 +42,7 @@ import app.softnetwork.elastic.sql.operator.{
 }
 import app.softnetwork.elastic.sql.operator.math.ArithmeticExpression
 import app.softnetwork.elastic.sql.schema.{
+  declaredSettings,
   keyFamily,
   mixedMappings,
   nestedArrayRefusal,
@@ -6453,7 +6454,7 @@ package object query {
     lazy val settings: ListMap[String, Value[_]] = options.get("settings") match {
       case Some(value) =>
         value match {
-          case o: ObjectValue => o.value
+          case o: ObjectValue => declaredSettings(o.value)
           case _              => ListMap.empty
         }
       case None => ListMap.empty

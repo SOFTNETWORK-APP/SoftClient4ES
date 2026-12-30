@@ -117,6 +117,7 @@ import org.elasticsearch.common.bytes.BytesArray
 import org.elasticsearch.common.unit.TimeValue
 import org.elasticsearch.common.xcontent.{DeprecationHandler, XContentType}
 import org.elasticsearch.rest.RestStatus
+import org.elasticsearch.index.query.QueryBuilders
 import org.elasticsearch.search.builder.SearchSourceBuilder
 import org.elasticsearch.search.sort.{FieldSortBuilder, SortOrder}
 import org.json4s.DefaultFormats
@@ -365,7 +366,9 @@ trait RestHighLevelClientIndicesApi extends IndicesApi with RestHighLevelClientH
              |    "index": "$sourceIndex"
              |  },
              |  "dest": {
-             |    "index": "$targetIndex"
+             |    "index": "$targetIndex"${pipeline
+            .map(p => s""", "pipeline": "$p"""")
+            .getOrElse("")}
              |  }
              |}
            """.stripMargin
@@ -824,6 +827,12 @@ trait RestHighLevelClientFlushApi extends FlushApi with RestHighLevelClientHelpe
   */
 trait RestHighLevelClientCountApi extends CountApi with RestHighLevelClientHelpers {
   _: RestHighLevelClientCompanion =>
+  private def countRequest(query: ElasticQuery): CountRequest =
+    new CountRequest()
+      .indices(query.indices: _*)
+      .types(query.types: _*)
+      .source(new SearchSourceBuilder().query(QueryBuilders.wrapperQuery(countedQuery(query))))
+
   override private[client] def executeCount(
     query: ElasticQuery
   ): ElasticResult[Option[Double]] =
@@ -832,10 +841,10 @@ trait RestHighLevelClientCountApi extends CountApi with RestHighLevelClientHelpe
       index = Some(query.indices.mkString(",")),
       retryable = true
     )(
-      request = new CountRequest().indices(query.indices: _*).types(query.types: _*)
+      request = countRequest(query)
     )(
       executor = req => apply().count(req, RequestOptions.DEFAULT)
-    )(response => Option(response.getCount.toDouble))
+    )(response => completeCount(response.getCount.toDouble, response.getFailedShards))
 
   override private[client] def executeCountAsync(
     query: ElasticQuery
@@ -845,10 +854,10 @@ trait RestHighLevelClientCountApi extends CountApi with RestHighLevelClientHelpe
       index = Some(query.indices.mkString(",")),
       retryable = true
     )(
-      request = new CountRequest().indices(query.indices: _*).types(query.types: _*)
+      request = countRequest(query)
     )(
       executor = (req, listener) => apply().countAsync(req, RequestOptions.DEFAULT, listener)
-    )(response => Option(response.getCount.toDouble))
+    )(response => completeCount(response.getCount.toDouble, response.getFailedShards))
   }
 
 }

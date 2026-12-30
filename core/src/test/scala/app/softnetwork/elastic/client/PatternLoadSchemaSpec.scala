@@ -17,15 +17,17 @@
 package app.softnetwork.elastic.client
 
 import akka.actor.ActorSystem
+import app.softnetwork.elastic.client.bulk.BulkResult
 import app.softnetwork.elastic.client.result._
-import app.softnetwork.elastic.sql.schema.TableAlias
+import app.softnetwork.elastic.sql.query.Insert
+import app.softnetwork.elastic.sql.schema.{Schema, TableAlias}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import org.slf4j.{Logger, LoggerFactory}
 
-import scala.concurrent.Await
 import scala.concurrent.duration._
+import scala.concurrent.{Await, Future}
 
 /** `loadSchema` of an index PATTERN or a comma list answers the merged schema of the indices it
   * matches, on a COLD cache as on a warm one. Before, the single-index path refused it on a cold
@@ -48,15 +50,25 @@ class PatternLoadSchemaSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
        |"settings":{"index":{"number_of_shards":"1","number_of_replicas":"0"}}}""".stripMargin
 
   /** `GET <pattern>` answers every matched index, keyed by its name. */
-  private class PatternClient extends NopeClientApi {
+  private class PatternClient extends NopeClientApi with ReplacementStub {
     override protected def logger: Logger = LoggerFactory.getLogger(getClass)
 
     @volatile var gets: List[String] = Nil
     @volatile var created: List[String] = Nil
     @volatile var deleted: List[String] = Nil
 
-    override private[client] def executeVersion(): ElasticResult[String] =
-      ElasticResult.success("8.18.3")
+    /** The indices a replacement's rows were written into, with what was deleted by then. */
+    @volatile var populated: List[(String, List[String])] = Nil
+
+    override private[client] def populate(
+      index: String,
+      insert: Insert,
+      checked: Option[Array[String]],
+      built: Schema
+    )(implicit system: ActorSystem): Future[ElasticResult[BulkResult]] = {
+      populated = populated :+ (IndexCluster.normalise(index) -> deleted)
+      Future.successful(ElasticResult.success(ReplacementStub.written(index)))
+    }
 
     /** `logs_1` exists, so a CTAS into it takes the OR REPLACE route. */
     override private[client] def executeIndexExists(index: String): ElasticResult[Boolean] =
@@ -73,7 +85,7 @@ class PatternLoadSchemaSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     }
 
     override private[client] def executeDeleteIndex(index: String): ElasticResult[Boolean] = {
-      deleted = deleted :+ index
+      deleted = deleted :+ IndexCluster.normalise(index)
       ElasticResult.success(true)
     }
 
@@ -85,7 +97,7 @@ class PatternLoadSchemaSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
           ElasticResult.success(
             Some(s"""{"logs_0":${document("")},"logs_1":${document("")}}""")
           )
-        case name @ ("other" | "other2") =>
+        case name @ ("other" | "other2" | "logs_1") =>
           ElasticResult.success(Some(s"""{"$name":${document("")}}"""))
         case "logs-*" | "logs-1,logs-2" =>
           ElasticResult.success(
@@ -139,21 +151,21 @@ class PatternLoadSchemaSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     client.schemaCacheSize shouldBe 1
   }
 
+  /** The writes of a replacement of `logs_1`: its rows are built in a temporary index before
+    * anything is deleted.
+    */
+  private def builtBeforeTheDeletion(client: PatternClient): Unit = {
+    client.populated shouldBe List("logs_1~tmp~X" -> Nil)
+    client.deleted shouldBe List("logs_1", "logs_1~tmp~X")
+    ()
+  }
+
   "CREATE OR REPLACE TABLE … AS SELECT over a pattern that matches the target" should
-  "be refused before the target is touched" in {
-    // it would delete `logs_1` and refill it from `logs_*` without `logs_1`'s own rows
+  "read the target's rows before it is deleted" in {
     val client = new PatternClient
-    Await.result(
-      client.run("CREATE OR REPLACE TABLE logs_1 AS SELECT id, event_ts FROM logs_*"),
-      10.seconds
-    ) match {
-      case ElasticFailure(error) =>
-        error.message shouldBe "CREATE TABLE logs_1 cannot select from itself."
-        error.statusCode shouldBe Some(400)
-      case ElasticSuccess(other) => fail(s"expected the refusal, got $other")
-    }
-    client.deleted shouldBe Nil
-    client.created shouldBe Nil
+    val result = ctas(client, "CREATE OR REPLACE TABLE logs_1 AS SELECT id, event_ts FROM logs_*")
+    withClue(s"$result: ") { result shouldBe a[ElasticSuccess[_]] }
+    builtBeforeTheDeletion(client)
   }
 
   "CREATE TABLE … AS SELECT into a NEW name the pattern matches" should "still run" in {
@@ -185,12 +197,11 @@ class PatternLoadSchemaSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
     val result =
       ctas(client, "CREATE OR REPLACE TABLE logs_1 AS SELECT id, event_ts FROM logs_*,-logs_1")
     withClue(s"$result: ") { refusedAsSelfRead(result) shouldBe false }
-    client.deleted shouldBe List("logs_1") // the OR REPLACE route ran
+    builtBeforeTheDeletion(client) // the OR REPLACE route ran
   }
 
   "CREATE OR REPLACE TABLE … AS SELECT whose WHERE subquery reads the target" should
-  "be refused before the target is touched" in {
-    // the route would delete `logs_1`, then the subquery would read the emptied index
+  "read it before it is deleted" in {
     Seq(
       "CREATE OR REPLACE TABLE logs_1 AS SELECT id, event_ts FROM other WHERE id IN (SELECT id FROM logs_1)",
       "CREATE OR REPLACE TABLE logs_1 AS SELECT id, event_ts FROM other WHERE id IN (SELECT id FROM logs_*)"
@@ -198,9 +209,8 @@ class PatternLoadSchemaSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       val client = new PatternClient
       val result = ctas(client, sql)
       withClue(s"[$sql] $result: ") {
-        refusedAsSelfRead(result) shouldBe true
-        client.deleted shouldBe Nil
-        client.created shouldBe Nil
+        result shouldBe a[ElasticSuccess[_]]
+        builtBeforeTheDeletion(client)
       }
     }
   }
@@ -212,7 +222,7 @@ class PatternLoadSchemaSpec extends AnyFlatSpec with Matchers with BeforeAndAfte
       "CREATE OR REPLACE TABLE logs_1 AS SELECT id, event_ts FROM other WHERE id IN (SELECT id FROM other2)"
     )
     withClue(s"$result: ") { refusedAsSelfRead(result) shouldBe false }
-    client.deleted shouldBe List("logs_1")
+    builtBeforeTheDeletion(client)
   }
 
   // ------------------------------------------------------------------------------------------

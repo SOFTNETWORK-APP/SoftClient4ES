@@ -34,8 +34,9 @@ import scala.util.Try
 /** A `CREATE [OR REPLACE] TABLE … AS SELECT` whose SELECT the run refuses is refused before its
   * target is touched, with the bare SELECT's own refusal; one the run accepts stores what the bare
   * SELECT answers. Outside this guarantee, so without a cell here: a WHERE subquery's own refusals
-  * (its body's, its answer's), which still come after the target is touched
-  * (`TableExecutor.judgedPopulation`).
+  * (its body's, its answer's), which come when the statement runs
+  * (`TableExecutor.judgedPopulation`): an `OR REPLACE` target is then left as it was, too
+  * ([[CreateOrReplaceSpec]]).
   *
   * Before, MEASURED at RUN level on Elasticsearch 8.18.3: each `CREATE OR REPLACE` below answered
   * the same refusal AFTER deleting its target, which was left empty; the plain `CREATE TABLE` left

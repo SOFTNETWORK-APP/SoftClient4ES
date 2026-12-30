@@ -79,7 +79,7 @@ trait MigrationRollbackIntegrationSpec extends GatewayIntegrationTestKit {
     Await.result(client.run(sql), 120.seconds)
 
   private def tmps(t: String): Seq[String] =
-    api.allMappings(Seq(s"${t}_tmp*")) match {
+    api.allMappings(Seq(s"${t}_tmp*", s"${t}~tmp~*")) match {
       case ElasticSuccess(m) => m.keys.toSeq.sorted
       case _                 => Nil
     }

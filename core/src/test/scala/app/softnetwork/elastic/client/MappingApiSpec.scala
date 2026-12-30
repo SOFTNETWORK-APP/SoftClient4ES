@@ -2493,7 +2493,7 @@ class MappingApiSpec
 
         // Then
         result.isSuccess shouldBe true
-        // Temp index name format: products_tmp_<8-char-uuid>
+        // Temp index name format: products~tmp~<8-char-uuid>
       }
     }
 
@@ -2542,8 +2542,8 @@ class MappingApiSpec
           s"getMapping($probe)",
           s"delete($probe)"
         )
-        calls should contain("create(my-index_tmp_X)")
-        calls should contain("copy(my-index, my-index_tmp_X)")
+        calls should contain("create(my-index~tmp~X)")
+        calls should contain("copy(my-index, my-index~tmp~X)")
       }
 
       "keep the local verdict when the probe is refused, and say so (D3)" in {
@@ -2593,7 +2593,7 @@ class MappingApiSpec
         mappingApi.executeSetMappingResult =
           ElasticFailure(ElasticError("mapper cannot be changed.", statusCode = Some(400)))
         mappingApi.updateMapping("my-index", withDateDetection) shouldBe ElasticSuccess(true)
-        mappingApi.requests should contain("copy(my-index, my-index_tmp_X)")
+        mappingApi.requests should contain("copy(my-index, my-index~tmp~X)")
 
         mappingApi.requests.clear()
         mappingApi.executeReindexFunction =

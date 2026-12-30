@@ -558,6 +558,25 @@ trait AliasApi extends ElasticClientHelpers { _: IndicesApi =>
     }
   }
 
+  /** `alias` as each index that has it holds it. */
+  private[client] def holdersOf(alias: String): ElasticResult[Seq[TableAlias]] =
+    executeGetAliases(alias) match {
+      case ElasticSuccess(json) =>
+        ElasticResult.fromTry(Try {
+          mapper
+            .readTree(json)
+            .properties()
+            .asScala
+            .toList
+            .map(entry =>
+              TableAlias.fromJson(entry.getKey, alias, entry.getValue.path("aliases").path(alias))
+            )
+        })
+      // no index has it
+      case ElasticFailure(error) if error.statusCode.contains(404) => ElasticSuccess(Nil)
+      case failure @ ElasticFailure(_)                             => failure
+    }
+
   // ========================================================================
   // METHODS TO IMPLEMENT
   // ========================================================================

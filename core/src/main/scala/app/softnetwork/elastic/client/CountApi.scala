@@ -22,6 +22,9 @@ import app.softnetwork.elastic.client.result.{
   ElasticResult,
   ElasticSuccess
 }
+import app.softnetwork.elastic.sql.serialization._
+
+import java.io.IOException
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -114,9 +117,27 @@ trait CountApi extends ElasticClientHelpers {
   // METHODS TO IMPLEMENT
   // ========================================================================
 
+  /** Counts the documents `query` matches ([[countedQuery]]), all of them ([[completeCount]]). */
   private[client] def executeCount(
     query: ElasticQuery
   ): ElasticResult[Option[Double]]
+
+  /** The query of the count of `query`: that of its body, the only part of a search `_count` takes,
+    * or every document.
+    */
+  private[client] def countedQuery(query: ElasticQuery): String =
+    Option(query.query)
+      .filter(_.trim.nonEmpty)
+      .map(mapper.readTree(_).path("query"))
+      .filter(q => q.isObject && q.size() > 0)
+      .map(_.toString)
+      .getOrElse("""{"match_all":{}}""")
+
+  /** `count`, which is no count when some shards did not answer it. */
+  private[client] def completeCount(count: Double, failedShards: Int): Option[Double] =
+    if (failedShards > 0)
+      throw new IOException(s"$failedShards shard(s) did not answer the count")
+    else Some(count)
 
   private[client] def executeCountAsync(
     query: ElasticQuery

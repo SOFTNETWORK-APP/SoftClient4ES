@@ -303,6 +303,21 @@ trait JavaClientIndicesApi extends IndicesApi with JavaClientHelpers {
       apply().fieldCaps(new FieldCapsRequest.Builder().index(source).fields("*").build())
     )(response => Some(convertToJson(response)))
 
+  /** `body` holds JSON nulls, which reset a setting of the source ([[executeJavaPutAction]]). */
+  override private[client] def executeCloneIndex(
+    source: String,
+    target: String,
+    body: String
+  ): ElasticResult[Boolean] =
+    executeJavaPutAction(
+      operation = "cloneIndex",
+      index = target,
+      endpoint = s"/$source/_clone/$target?wait_for_active_shards=1&timeout=10s",
+      body = body
+    )(answer =>
+      answer.path("acknowledged").asBoolean() && answer.path("shards_acknowledged").asBoolean()
+    )
+
   override private[client] def executeDeleteIndex(index: String): ElasticResult[Boolean] =
     executeJavaBooleanAction(
       operation = "deleteIndex",
@@ -351,7 +366,11 @@ trait JavaClientIndicesApi extends IndicesApi with JavaClientHelpers {
         .reindex(
           new ReindexRequest.Builder()
             .source(new ESSource.Builder().index(sourceIndex).build())
-            .dest(new Destination.Builder().index(targetIndex).build())
+            .dest {
+              val dest = new Destination.Builder().index(targetIndex)
+              pipeline.foreach(p => dest.pipeline(p))
+              dest.build()
+            }
             .refresh(refresh)
             .build()
         )
@@ -585,20 +604,29 @@ trait JavaClientSettingsApi extends SettingsApi with JavaClientHelpers {
     index: String,
     settings: String
   ): ElasticResult[Boolean] =
-    executeJavaBooleanAction(
-      operation = "updateSettings",
-      index = Some(index),
-      retryable = false
-    )(
-      apply()
-        .indices()
-        .putSettings(
-          new PutIndicesSettingsRequest.Builder()
-            .index(index)
-            .settings(new IndexSettings.Builder().withJson(new StringReader(settings)).build())
-            .build()
-        )
-    )(_.acknowledged())
+    // a null resets a setting, and the typed request drops it
+    if (holdsNull(mapper.readTree(settings)))
+      executeJavaPutAction(
+        operation = "updateSettings",
+        index = index,
+        endpoint = s"/$index/_settings",
+        body = settings
+      )(_.path("acknowledged").asBoolean())
+    else
+      executeJavaBooleanAction(
+        operation = "updateSettings",
+        index = Some(index),
+        retryable = false
+      )(
+        apply()
+          .indices()
+          .putSettings(
+            new PutIndicesSettingsRequest.Builder()
+              .index(index)
+              .settings(new IndexSettings.Builder().withJson(new StringReader(settings)).build())
+              .build()
+          )
+      )(_.acknowledged())
 
   override private[client] def executeLoadSettings(index: String): ElasticResult[String] =
     executeJavaAction(
@@ -782,6 +810,12 @@ trait JavaClientFlushApi extends FlushApi with JavaClientHelpers {
 trait JavaClientCountApi extends CountApi with JavaClientHelpers {
   _: JavaClientCompanion =>
 
+  private def countRequest(query: ElasticQuery): CountRequest =
+    new CountRequest.Builder()
+      .index(query.indices.asJava)
+      .withJson(new StringReader(s"""{"query":${countedQuery(query)}}"""))
+      .build()
+
   override private[client] def executeCount(
     query: ElasticQuery
   ): ElasticResult[Option[Double]] =
@@ -792,10 +826,10 @@ trait JavaClientCountApi extends CountApi with JavaClientHelpers {
     )(
       apply()
         .count(
-          new CountRequest.Builder().index(query.indices.asJava).build()
+          countRequest(query)
         )
     ) { response =>
-      Option(response.count().toDouble)
+      completeCount(response.count().toDouble, response.shards().failed().intValue())
     }
 
   override private[client] def executeCountAsync(
@@ -804,10 +838,12 @@ trait JavaClientCountApi extends CountApi with JavaClientHelpers {
     fromCompletableFuture(
       async()
         .count(
-          new CountRequest.Builder().index(query.indices.asJava).build()
+          countRequest(query)
         )
     ).map { response =>
-      ElasticSuccess(Option(response.count().toDouble))
+      ElasticResult.attempt(
+        completeCount(response.count().toDouble, response.shards().failed().intValue())
+      )
     }
 
 }

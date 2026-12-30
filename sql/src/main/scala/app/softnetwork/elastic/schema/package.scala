@@ -42,6 +42,7 @@ import app.softnetwork.elastic.sql.schema.{
 import app.softnetwork.elastic.sql.serialization._
 import app.softnetwork.elastic.sql.time.TimeUnit
 import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.node.ObjectNode
 
 import java.security.MessageDigest
 import scala.collection.immutable.ListMap
@@ -445,7 +446,7 @@ package object schema {
         val settingsNode = settings.path("settings")
         return apply(settingsNode)
       }
-      val index = settings.path("index")
+      val index = read(settings.path("index"))
 
       val options = extractObject(index)
 
@@ -453,6 +454,48 @@ package object schema {
         options = options
       )
     }
+
+    /** The `index` object of an index's settings as an index created from them could carry it: THE
+      * one reading (#292) of a table's settings (`GET <index>`, a template) and of
+      * `SettingsApi.loadSettings`.
+      *
+      * An index made by `_clone` keeps in its settings what the request reset, as an explicit JSON
+      * null (`"hidden": null`, `"blocks": {"write": null}`; a typed client answers `"blocks": {}`),
+      * and, by version, the traces of the copy: `resize.source.*`, which a create request refuses,
+      * and `routing.allocation.initial_recovery`. A null, and an object left empty, are a setting
+      * that is not set (Elasticsearch stores flat keys: it has no empty object).
+      */
+    private[elastic] def read(index: JsonNode): JsonNode =
+      index match {
+        case node: ObjectNode =>
+          val settings = node.deepCopy()
+          settings.remove("resize")
+          settings.path("routing").path("allocation") match {
+            case allocation: ObjectNode => allocation.remove("initial_recovery")
+            case _                      =>
+          }
+          removeUnset(settings)
+          settings
+        case other => other
+      }
+
+    /** [[read]] over the text of the `index` object: the same text when nothing is left out. */
+    private[elastic] def read(index: String): String = {
+      val node = JacksonConfig.objectMapper.readTree(index)
+      val settings = read(node)
+      if (settings == node) index else JacksonConfig.objectMapper.writeValueAsString(settings)
+    }
+
+    private def removeUnset(node: ObjectNode): Unit =
+      node.properties().asScala.toList.foreach { entry =>
+        val unset = entry.getValue match {
+          case child: ObjectNode =>
+            removeUnset(child)
+            child.isEmpty
+          case value => value.isNull
+        }
+        if (unset) node.remove(entry.getKey)
+      }
   }
 
   final case class IndexIngestProcessor(

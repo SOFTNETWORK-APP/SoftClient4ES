@@ -28,7 +28,7 @@
   "clauses": [
     {
       "name": "OR REPLACE",
-      "description": "Drop existing table before creating. If the table exists, it will be deleted first. Cannot be combined with IF NOT EXISTS - the parser rejects CREATE OR REPLACE TABLE IF NOT EXISTS.",
+      "description": "Replace the table if it exists. Elasticsearch checks the new definition and, with AS SELECT, takes every new row before the existing table is deleted: a statement that fails before that leaves it as it was. Cannot be combined with IF NOT EXISTS - the parser rejects CREATE OR REPLACE TABLE IF NOT EXISTS.",
       "optional": true
     },
     {

@@ -249,13 +249,7 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
 
     executeCreateIndex(index, settings, updatedMappings, aliases) match {
       case success @ ElasticSuccess(true) =>
-        // #238 — a shard count cached for an expression this index is the stem of (a name probed
-        // before it existed, `orders*` before the load) must not survive the creation
-        invalidateShardCounts(Some(index))
-        // ...nor a pattern's merged schema that did not read this index yet
-        invalidatePatternsOf(index)
-        // ...nor a 404 remembered before it existed, for it or for a pattern it now matches
-        withSchemaMisses(_.forgetSchemaMissesOf(index))
+        indexCreated(index)
         logger.info(s"✅ Index '$index' created successfully")
         success
       case success @ ElasticSuccess(_) =>
@@ -266,6 +260,58 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
         failure
     }
   }
+
+  /** What a client remembers that an index named `index`, now created ([[createIndex]],
+    * [[cloneIndex]]), makes stale.
+    */
+  private def indexCreated(index: String): Unit = {
+    // #238 — a shard count cached for an expression this index is the stem of (a name probed
+    // before it existed, `orders*` before the load) must not survive the creation
+    invalidateShardCounts(Some(index))
+    // ...nor a pattern's merged schema that did not read this index yet
+    invalidatePatternsOf(index)
+    // ...nor a 404 remembered before it existed, for it or for a pattern it now matches
+    withSchemaMisses(_.forgetSchemaMissesOf(index))
+  }
+
+  /** Clones the index `source` as a new index `target` (Elasticsearch 7.4,
+    * [[ElasticsearchVersion.supportsClone]]): its segments are linked, no document is copied.
+    * `source` must be write-blocked.
+    *
+    * @param body
+    *   the settings that differ from the source's, and the aliases
+    * @return
+    *   whether the primary shards of `target` are active: until they are, they are read from
+    *   `source`, which must not be deleted
+    */
+  private[client] def cloneIndex(
+    source: String,
+    target: String,
+    body: String
+  ): ElasticResult[Boolean] =
+    validateIndexName(target) match {
+      case Some(error) =>
+        ElasticFailure(
+          error.copy(
+            operation = Some("cloneIndex"),
+            statusCode = Some(400),
+            index = Some(target),
+            message = s"Invalid index: ${error.message}"
+          )
+        )
+      case None =>
+        logger.info(s"Cloning index '$source' to '$target' with: $body")
+        val cloned = executeCloneIndex(source, target, body)
+        // the target may exist whatever was answered
+        indexCreated(target)
+        cloned match {
+          case ElasticSuccess(active) =>
+            logger.info(s"✅ Index '$source' cloned to '$target' (shards active: $active)")
+          case ElasticFailure(error) =>
+            logger.error(s"❌ Failed to clone index '$source' to '$target': ${error.message}")
+        }
+        cloned
+    }
 
   /** Load the schema for the provided index, with caching.
     * @param index
@@ -965,6 +1011,17 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     targetIndex: String,
     refresh: Boolean = true,
     pipeline: Option[String] = None
+  ): ElasticResult[(Boolean, Option[Long])] =
+    reindexed(sourceIndex, targetIndex, refresh, pipeline)(ElasticFailure(_))
+
+  /** [[reindex]], and what an answer lost in transport comes to ([[IndicesApi.answerLost]]). */
+  private def reindexed(
+    sourceIndex: String,
+    targetIndex: String,
+    refresh: Boolean,
+    pipeline: Option[String]
+  )(
+    lost: ElasticError => ElasticResult[(Boolean, Option[Long])]
   ): ElasticResult[(Boolean, Option[Long])] = {
     // Validation...
     validateIndexName(sourceIndex) match {
@@ -1039,7 +1096,11 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     }
 
     // ✅ Performing the reindex with extracting the number of documents
-    executeReindex(sourceIndex, targetIndex, refresh, pipeline) match {
+    val copy = executeReindex(sourceIndex, targetIndex, refresh, pipeline) match {
+      case ElasticFailure(error) if IndicesApi.answerLost(error) => lost(error)
+      case answer                                                => answer
+    }
+    copy match {
       case ElasticFailure(error) =>
         logger.error(s"Reindex failed for index '$targetIndex': ${error.message}")
         ElasticFailure(error)
@@ -1074,6 +1135,119 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
           )
         )
     }
+  }
+
+  /** Milliseconds between two counts of [[awaitDocuments]]. */
+  private[client] def reindexPollMillis: Long = 1000L
+
+  /** Milliseconds without a new document after which [[awaitDocuments]] gives up. */
+  private[client] def reindexStallMillis: Long = 60000L
+
+  /** Milliseconds after which [[awaitDocuments]] gives up, whatever it counts: a writer that never
+    * stops cannot hold it.
+    */
+  private[client] def reindexLimitMillis: Long = 3600000L
+
+  /** The copy of `source` to `target` a migration or a replacement makes: [[reindex]], but an
+    * answer lost in transport, a socket timeout most of all, is waited for. Elasticsearch goes on
+    * copying whatever became of the connection: the target is counted until it holds as many
+    * documents as the source, twice in a row. A copy that stops growing, or that Elasticsearch
+    * stopped (a refused document), is the failure that lost the answer.
+    *
+    * @param alone
+    *   nothing but this copy writes into `target`: it must then hold exactly what `source` still
+    *   does, so that a source written meanwhile never makes it look complete
+    * @return
+    *   whether Elasticsearch ANSWERED that every document is copied. `false`: they were only
+    *   counted, which an application writing into `target` makes meaningless. 🔴 `source` must then
+    *   be kept.
+    */
+  private[client] def copyDocuments(
+    source: String,
+    target: String,
+    refresh: Boolean,
+    pipeline: Option[String],
+    alone: Boolean
+  ): ElasticResult[Boolean] = {
+    var answered = true
+    reindexed(source, target, refresh, pipeline) { lost =>
+      answered = false
+      documentsOf(source) match {
+        case None => ElasticFailure(lost)
+        case Some(expected) =>
+          logger.warn(
+            s"The answer of the reindex from '$source' to '$target' was lost (${lost.message}): waiting for its $expected documents"
+          )
+          val (complete, copied) = awaitDocuments(target, refresh = true) { (previous, n) =>
+            n == previous &&
+            (if (alone) n == expected && documentsOf(source).contains(n) else n >= expected)
+          }
+          if (complete) ElasticSuccess((true, Some(copied)))
+          else
+            ElasticFailure(
+              lost.copy(message =
+                s"${lost.message}; the copy from '$source' to '$target' then stopped at $copied of $expected documents"
+              )
+            )
+      }
+    }.map(_ => answered)
+  }
+
+  /** Makes the `documents` documents just written into `index` visible to a search. A user who may
+    * not refresh an index (403) waits until a search counts them: Elasticsearch refreshes it by
+    * itself.
+    */
+  private[client] def searchable(index: String, documents: Long): ElasticResult[Boolean] =
+    this.refresh(index) match {
+      case denied @ ElasticFailure(error) if error.statusCode.contains(403) =>
+        if (documentsOf(index).exists(_ >= documents)) ElasticSuccess(true)
+        else {
+          val (all, seen) = awaitDocuments(index, refresh = false)((_, n) => n >= documents)
+          if (all) ElasticSuccess(true)
+          else {
+            logger.error(s"❌ A search sees $seen of the $documents documents of index '$index'")
+            denied
+          }
+        }
+      case answer => answer
+    }
+
+  /** The documents a search sees in `index`. */
+  private def documentsOf(index: String): Option[Long] =
+    this match {
+      case counter: CountApi =>
+        counter.count(ElasticQuery("""{"query":{"match_all":{}}}""", Seq(index))) match {
+          case ElasticSuccess(Some(n)) => Some(n.toLong)
+          case _                       => None
+        }
+      case _ => None
+    }
+
+  /** Counts the documents of `index` until `complete` (given the count before, and the count):
+    * whether it was, and the last count. It gives up [[reindexStallMillis]] after the last new
+    * document, and [[reindexLimitMillis]] after it started; both are elapsed time, that of the
+    * requests included.
+    */
+  private def awaitDocuments(index: String, refresh: Boolean)(
+    complete: (Long, Long) => Boolean
+  ): (Boolean, Long) = {
+    val started = System.nanoTime()
+    var grown = started
+    var seen = -1L
+    var done = false
+    def since(instant: Long): Long = (System.nanoTime() - instant) / 1000000L
+    while (!done && since(grown) < reindexStallMillis && since(started) < reindexLimitMillis) {
+      scala.concurrent.blocking(Thread.sleep(reindexPollMillis))
+      if (refresh) this.refresh(index)
+      documentsOf(index).foreach { n =>
+        done = complete(seen, n)
+        if (n > seen) {
+          seen = n
+          grown = System.nanoTime()
+        }
+      }
+    }
+    (done, math.max(seen, 0L))
   }
 
   /** Check if an index exists.
@@ -1608,8 +1782,17 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     index: String,
     result: Future[BulkResult]
   )(implicit ec: ExecutionContext): Future[ElasticResult[DmlResult]] =
+    insertOutcome(
+      index,
+      result.map(r => DmlResult(inserted = r.successCount, rejected = r.failedCount))
+    )
+
+  private def insertOutcome[T](
+    index: String,
+    result: Future[T]
+  )(implicit ec: ExecutionContext): Future[ElasticResult[T]] =
     result
-      .map(r => ElasticSuccess(DmlResult(inserted = r.successCount, rejected = r.failedCount)))
+      .map(r => ElasticResult.success(r))
       .recover {
         case e: ElasticError =>
           ElasticFailure(
@@ -1649,6 +1832,36 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     insertResultFinalize(index, result)
   }
 
+  /** The rows of a `CREATE OR REPLACE TABLE ... AS SELECT` written into `index`, the temporary
+    * index that replaces the table once they are all there: [[insertByQuery]] (or, given `checked`,
+    * [[insertCheckedByQuery]]) answering what the caller judges the build by, each document refused
+    * with its reason.
+    *
+    * @param insert
+    *   the judged population statement, whose target is `index`
+    * @param built
+    *   the schema of `index`, which its caller loaded
+    */
+  private[client] def populate(
+    index: String,
+    insert: Insert,
+    checked: Option[Array[String]],
+    built: Schema
+  )(implicit system: ActorSystem): Future[ElasticResult[BulkResult]] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    val result = for {
+      _ <- Future.fromTry(validateInsertIndex(index).toTry)
+      out <- runInsertByQuery(
+        index,
+        insert,
+        refresh = true,
+        checked = checked,
+        loaded = Some(built)
+      )
+    } yield out
+    insertOutcome(index, result)
+  }
+
   /** TF-2c (A-3, A-13) -- the rows `single` answers, written into `target` -- an AGGREGATION into a
     * table with a PRIMARY KEY ([[IndicesApi.checksNullKeys]]) --, each converted to the document it
     * is written as (`target`'s dates, `WriteDates.target`) and its key read there
@@ -1683,22 +1896,28 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
   }
 
   /** Shared post-parse path for both [[insertByQuery]] overloads -- and for
-    * [[insertCheckedByQuery]], whose `checked` documents replace the SELECT's search (A-13).
+    * [[insertCheckedByQuery]], whose `checked` documents replace the SELECT's search (A-13), and
+    * [[populate]], which gives it the schema of `index` (`loaded`).
     */
   private def runInsertByQuery(
     index: String,
     parsed: Insert,
     refresh: Boolean,
-    checked: Option[Array[String]] = None
+    checked: Option[Array[String]] = None,
+    loaded: Option[Schema] = None
   )(implicit system: ActorSystem): Future[BulkResult] = {
     implicit val ec: ExecutionContext = system.dispatcher
     for {
       // 3. Load index metadata
-      idx <- Future.fromTry(getIndex(index).toEither.flatMap {
-        case Some(i) => Right(i.schema)
+      idx <- loaded match {
+        case Some(schema) => Future.successful(schema)
         case None =>
-          Left(ElasticError.notFound(index, "insertByQuery"))
-      }.toTry)
+          Future.fromTry(getIndex(index).toEither.flatMap {
+            case Some(i) => Right(i.schema)
+            case None =>
+              Left(ElasticError.notFound(index, "insertByQuery"))
+          }.toTry)
+      }
 
       // 3.b Compute effective insert columns (handles INSERT ... AS SELECT without column list)
       val effectiveInsertCols: Seq[String] = parsed.values match {
@@ -2542,6 +2761,25 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       )
     )
 
+  /** `PUT <source>/_clone/<target>` with `body` as it is, its JSON nulls included (they reset a
+    * setting of the source): whether it was acknowledged AND the shards of `target` are active. The
+    * default answers a 501 failure: Elasticsearch 6 has no `_clone`, and the caller copies the
+    * documents instead.
+    */
+  private[client] def executeCloneIndex(
+    source: String,
+    target: String,
+    body: String
+  ): ElasticResult[Boolean] =
+    ElasticFailure(
+      ElasticError(
+        message = s"_clone is not implemented by ${getClass.getSimpleName}",
+        statusCode = Some(501),
+        index = Some(target),
+        operation = Some("cloneIndex")
+      )
+    )
+
   private[client] def executeDeleteIndex(index: String): ElasticResult[Boolean]
 
   private[client] def executeCloseIndex(index: String): ElasticResult[Boolean]
@@ -2613,6 +2851,20 @@ object IndicesApi {
     missing
   }
 
+  /** A failure that says nothing of the request's effect: the connection was lost, or timed out,
+    * after it was sent (no HTTP status). A connection refused sent nothing.
+    */
+  private[client] def answerLost(error: ElasticError): Boolean =
+    error.statusCode.isEmpty && {
+      val causes = Iterator
+        .iterate[Throwable](error.cause.orNull)(_.getCause)
+        .take(10)
+        .takeWhile(_ != null)
+        .toList
+      causes.exists(_.isInstanceOf[java.io.IOException]) &&
+      !causes.exists(_.isInstanceOf[java.net.ConnectException])
+    }
+
   /** A FROM expression that names several indices: a `*` wildcard or a comma list. */
   private[client] def isPattern(source: String): Boolean =
     source.contains("*") || source.contains(",")
@@ -2661,6 +2913,13 @@ object IndicesApi {
   private[client] def patternKeysReading(keys: Iterable[String], index: String): List[String] =
     if (isPattern(index)) Nil
     else keys.filter(key => isPattern(key) && patternMatches(key, index)).toList
+
+  /** Does the FROM expression `parts` (its names and patterns, `a, b` and `logs_*,-logs_1` alike)
+    * read `index`: one of them names or matches it, and none EXCLUDES it?
+    */
+  private[client] def reads(parts: Seq[String], index: String): Boolean =
+    parts.exists(patternMatches(_, index)) &&
+    !parts.exists(p => p.startsWith("-") && patternMatches(p.drop(1), index))
 
   /** Does the index `pattern` -- a comma list of names and `*` wildcards, as Elasticsearch reads
     * one -- match `index`? An EXCLUSION (`-logs-old`) is not read: a pattern that matches `index`

@@ -710,10 +710,9 @@ trait GatewayApiIntegrationSpec extends GatewayIntegrationTestKit with ElasticCo
   }
 
   it should "refuse a CREATE OR REPLACE … AS SELECT without destroying the existing table (#385)" in {
-    // 🔴 The blocking defect of the #385 review, at cluster level: the rejection used to live inside
-    // `createNonExistentIndex`, which `replaceExistingIndex` reaches AFTER `deleteIndex` — so a
-    // refused statement deleted the user's index and put nothing back. A stub can count the delete;
-    // only a cluster can say the documents are still readable afterwards.
+    // 🔴 The blocking defect of the #385 review, at cluster level: a rejection raised after the
+    // index was deleted put nothing back. A stub can count the delete; only a cluster can say the
+    // documents are still readable afterwards.
     val create =
       """CREATE TABLE IF NOT EXISTS ccr_existing (
         |  id INT,
@@ -757,11 +756,10 @@ trait GatewayApiIntegrationSpec extends GatewayIntegrationTestKit with ElasticCo
     ) shouldBe before
   }
 
-  it should "refuse a CTAS that selects from itself, leaving the table and its documents (#385)" in {
-    // 🔴 A regression the #385 rework itself created and then closed: with the target table built
-    // BEFORE the delete, `CREATE OR REPLACE TABLE t AS SELECT … FROM t` stopped failing — it
-    // deleted `t`, recreated it EMPTY and answered 200. On `main` it failed too, but only after
-    // destroying the index. Its own fixture, so a regression here cannot cascade into the rows above.
+  it should "replace a table by its own rows, transformed (#385)" in {
+    // They are read, and the new ones written beside the table, before it is deleted. Refused until
+    // then: the table was deleted first, and the statement read an empty one. Its own fixture, so a
+    // regression here cannot cascade into the rows above.
     assertDdl(
       System.nanoTime(),
       client.run("CREATE TABLE IF NOT EXISTS ccr_self (id INT, v KEYWORD);").futureValue
@@ -772,21 +770,16 @@ trait GatewayApiIntegrationSpec extends GatewayIntegrationTestKit with ElasticCo
       Some(DmlResult(inserted = 2))
     )
 
-    val refused =
-      client.run("CREATE OR REPLACE TABLE ccr_self AS SELECT id, v FROM ccr_self").futureValue
-    renderResults(System.nanoTime(), refused)
-    refused.isSuccess shouldBe false
-    // 🔴 The DOCUMENTS come first, deliberately: MEASURED with the guard removed, Elasticsearch
-    // really does log `Index 'ccr_self' deleted successfully` and then recreate it empty, so this
-    // is the assertion that carries the data-loss claim. Asserting the wording first would let a
-    // regression redden on a message instead of on the rows.
-    assertSelectResult(
+    val replaced =
+      client
+        .run("CREATE OR REPLACE TABLE ccr_self AS SELECT id, UPPER(v) AS v FROM ccr_self")
+        .futureValue
+    renderResults(System.nanoTime(), replaced)
+    assertDml(System.nanoTime(), replaced, Some(DmlResult(inserted = 2)))
+    collectRows(
       System.nanoTime(),
-      client.run("SELECT id, v FROM ccr_self ORDER BY id LIMIT 10").futureValue,
-      nbResults = Some(2)
-    )
-    refused.toEither.left.get.message shouldBe "CREATE TABLE ccr_self cannot select from itself."
-    refused.toEither.left.get.statusCode shouldBe Some(400)
+      client.run("SELECT id, v FROM ccr_self ORDER BY id LIMIT 10").futureValue
+    ).map(row => row("id").toString -> row("v").toString) shouldBe Seq("1" -> "A", "2" -> "B")
   }
 
   it should "refuse a CTAS whose target is only a JOIN leg, leaving it intact (#385)" in {

@@ -23,7 +23,7 @@ import app.softnetwork.elastic.client.result.{
   ElasticSuccess
 }
 import app.softnetwork.elastic.schema.IndexMappings
-import app.softnetwork.elastic.sql.schema.{copyableSettings, TableAlias}
+import app.softnetwork.elastic.sql.schema.{copyableSettings, Schema, TableAlias}
 import com.fasterxml.jackson.databind.node.ObjectNode
 
 import java.util.UUID
@@ -475,7 +475,7 @@ trait MappingApi extends ElasticClientHelpers {
     settings: String
   ): ElasticResult[Boolean] = {
 
-    val tempIndex = s"${index}_tmp_${UUID.randomUUID().toString.take(8)}"
+    val tempIndex = IndexMigration.temporaryName(index)
 
     // Backup original state: the mapping as a create request takes it (TF-4 D5)
     val backupResult = for {
@@ -561,6 +561,9 @@ trait MappingApi extends ElasticClientHelpers {
 
     var failedAt: MigrationStep = CreateTemp
 
+    // every copy was answered complete: one whose documents were only counted keeps `tempIndex`
+    var answered = true
+
     def at[T](step: MigrationStep)(request: => ElasticResult[T]): ElasticResult[T] = {
       failedAt = step
       ElasticResult.attempt(request).flatMap(r => r)
@@ -579,9 +582,9 @@ trait MappingApi extends ElasticClientHelpers {
         refresh(index)
           .filter(_ == true, s"❌ Failed to refresh index '$index'")
           .flatMap(_ =>
-            reindex(index, tempIndex, refresh = true)
-              .filter(_._1 == true, s"❌ Failed to reindex to temp")
+            copyDocuments(index, tempIndex, refresh = true, pipeline = None, alone = true)
           )
+          .map(complete => answered &&= complete)
       )
 
       // Delete original
@@ -598,8 +601,8 @@ trait MappingApi extends ElasticClientHelpers {
 
       // Reindex back from temp
       _ <- at(CopyBack)(
-        reindex(tempIndex, index, refresh = true)
-          .filter(_._1 == true, s"❌ Failed to reindex from temp")
+        copyDocuments(tempIndex, index, refresh = true, pipeline = None, alone = false)
+          .map(complete => answered &&= complete)
       )
 
       _ <- at(OpenOriginal)(
@@ -609,6 +612,14 @@ trait MappingApi extends ElasticClientHelpers {
     } yield true
 
     forward match {
+      case ElasticSuccess(_) if !answered =>
+        logger.warn(
+          s"⚠️ Index '$index' was migrated; the temporary index '$tempIndex' was kept: ${IndexMigration
+            .onlyCounted(index)
+            .message}. Before you delete it, check that '$index' holds every document of '$tempIndex'."
+        )
+        ElasticSuccess(true)
+
       case ElasticSuccess(_) =>
         // Cleanup temp
         at(DeleteTemp)(deleteIndex(tempIndex)) match {
@@ -701,153 +712,21 @@ trait MappingApi extends ElasticClientHelpers {
 
     logger.warn(s"Rolling back migration for '$index' (failed to ${failedAt.name})")
 
-    def step[T](request: => ElasticResult[T]): ElasticResult[T] =
-      ElasticResult.attempt(request).flatMap(r => r)
-
-    def removeTemp(): Option[ElasticError] =
-      step(indexExists(tempIndex, pattern = false)) match {
-        case ElasticSuccess(false) => None
-        case ElasticSuccess(true) =>
-          step(deleteIndex(tempIndex)) match {
-            case ElasticSuccess(true)  => None
-            case ElasticSuccess(_)     => Some(ElasticError("its deletion was not acknowledged"))
-            case ElasticFailure(error) => Some(error)
-          }
-        case ElasticFailure(error) =>
-          Some(error.copy(message = s"could not tell whether it exists: ${error.message}"))
-      }
-
-    def restore(): RollbackOutcome =
-      step(indexExists(tempIndex, pattern = false)) match {
-        case ElasticSuccess(false) => NoTemporaryCopy
-        case ElasticFailure(error) =>
-          Kept(
-            error.copy(message =
-              s"could not tell whether the temporary index exists: ${error.message}"
-            )
-          )
-        case ElasticSuccess(true) =>
-          val copiedBack = for {
-            // The original settings without the generated ones, its pipelines detached: the
-            // documents copied back are already as the original held them
-            detached <- step(
-              ElasticResult.success(
-                IndexMigration.detachPipelines(copyableSettings(original.settings))
-              )
-            )
-
-            // Delete the index left by the forward steps, if any
-            _ <- step(indexExists(index, pattern = false)).flatMap {
-              case true =>
-                step(deleteIndex(index))
-                  .filter(_ == true, s"the deletion of index '$index' was not acknowledged")
-              case false => ElasticResult.success(true)
-            }
-
-            // Recreate with the original settings and mapping (a create body, TF-4 D5), no
-            // pipeline, without aliases
-            _ <- step(
-              createIndex(index, detached._1, Some(original.mapping), Nil)
-            ).filter(_ == true, s"the creation of index '$index' was not acknowledged")
-
-            // Copy the documents back, through no pipeline
-            _ <- step(reindex(tempIndex, index, refresh = true))
-              .filter(_._1 == true, s"the copy back to index '$index' failed")
-          } yield detached._2
-
-          copiedBack match {
-            case ElasticFailure(error)           => Kept(error)
-            case ElasticSuccess(attachPipelines) =>
-              // From here the index holds every document
-              val reopened = for {
-                // Attach the original pipelines back (close, update, open), else open the index
-                _ <- attachPipelines match {
-                  case Some(pipelines) =>
-                    step(updateSettings(index, pipelines)) match {
-                      case ElasticSuccess(true) => ElasticResult.success(true)
-                      case ElasticSuccess(_) =>
-                        ElasticResult.failure(
-                          ElasticError(
-                            s"re-attaching the original pipelines to index '$index' (close, update the settings, open) was not acknowledged, the index may be left closed"
-                          )
-                        )
-                      case ElasticFailure(error) =>
-                        // TF-4 (D8, D-TF-71): the index's state is said once. updateSettings
-                        // re-opened it after a failure that followed its close: the outcome it
-                        // appended says it. It closed nothing (a close refused with a status, or
-                        // its own validation, the one updateSettings failure without that
-                        // outcome): nothing to say. Else it may be closed with no open sent (the
-                        // open after a successful update failed, the close failed in transport):
-                        // said here.
-                        val state =
-                          if (reopenOutcomeIn(index, error)) ""
-                          else if (
-                            error.operation.contains("updateSettings") ||
-                            (error.operation.contains("closeIndex") && error.statusCode.isDefined)
-                          ) ""
-                          else ", the index may be left closed"
-                        ElasticResult.failure(
-                          error.copy(message =
-                            s"re-attaching the original pipelines to index '$index' (close, update the settings, open) failed$state: ${error.message}"
-                          )
-                        )
-                    }
-                  case None =>
-                    step(openIndex(index))
-                      .filter(_ == true, s"the opening of index '$index' was not acknowledged")
-                }
-
-                // Re-add the original aliases (their filter raw since TF-4 D1)
-                _ <- original.aliases.foldLeft(ElasticResult.success(true)) { (previous, alias) =>
-                  previous.flatMap { _ =>
-                    step(addAlias(alias.copy(table = index)))
-                      .filter(_ == true, s"alias '${alias.alias}' was not added back")
-                  }
-                }
-              } yield true
-
-              reopened match {
-                case ElasticFailure(error) => Kept(error)
-                case ElasticSuccess(_)     =>
-                  // Cleanup temp, LAST
-                  step(deleteIndex(tempIndex)) match {
-                    case ElasticSuccess(true) =>
-                      logger.info(s"✅ Rollback index completed for '$index'")
-                      Restored(None)
-                    case ElasticSuccess(_) =>
-                      Restored(Some(ElasticError("its deletion was not acknowledged")))
-                    case ElasticFailure(error) =>
-                      Restored(Some(error))
-                  }
-              }
-          }
-      }
-
-    failedAt match {
-      case CreateTemp | CopyToTemp =>
-        removeTemp() match {
-          case None =>
-            logger.info(s"✅ Rollback index completed for '$index'")
-            Unchanged(None)
-          case kept => Unchanged(kept)
-        }
+    val outcome = failedAt match {
+      case CreateTemp | CopyToTemp => Unchanged(removeTemporary(tempIndex))
 
       case DeleteOriginal =>
         step(indexExists(index, pattern = false)) match {
           case ElasticSuccess(true) =>
-            Unchanged(
-              Some(
-                ElasticError(s"the deletion of index '$index' failed and may still take effect")
-              )
-            )
-          case ElasticSuccess(false) => restore()
+            Unchanged(Some(IndexMigration.mayStillBeDeleted(index)))
+          case ElasticSuccess(false) => restoreFrom(index, tempIndex, original, whole = false)
           case ElasticFailure(error) =>
             // nothing is deleted
             Kept(error.copy(message = s"could not tell whether it was deleted: ${error.message}"))
         }
 
       case RecreateOriginal | CopyBack | OpenOriginal =>
-        restore()
+        restoreFrom(index, tempIndex, original, whole = false)
 
       case DeleteTemp =>
         Unchanged(
@@ -855,6 +734,360 @@ trait MappingApi extends ElasticClientHelpers {
             ElasticError(s"index '$index' already holds every document; nothing was rolled back")
           )
         )
+    }
+    outcome match {
+      case Unchanged(None) | Restored(None) =>
+        logger.info(s"✅ Rollback index completed for '$index'")
+      case _ =>
+    }
+    outcome
+  }
+
+  private def step[T](request: => ElasticResult[T]): ElasticResult[T] =
+    ElasticResult.attempt(request).flatMap(r => r)
+
+  /** Deletes the temporary index `tempIndex` if it exists; the reason when it is, or may be, left.
+    */
+  private[client] def removeTemporary(tempIndex: String): Option[ElasticError] =
+    step(indexExists(tempIndex, pattern = false)) match {
+      case ElasticSuccess(false) => None
+      case ElasticSuccess(true) =>
+        step(deleteIndex(tempIndex)) match {
+          case ElasticSuccess(true)  => None
+          case ElasticSuccess(_)     => Some(ElasticError("its deletion was not acknowledged"))
+          case ElasticFailure(error) => Some(error)
+        }
+      case ElasticFailure(error) =>
+        Some(error.copy(message = s"could not tell whether it exists: ${error.message}"))
+    }
+
+  /** Makes `index` as `definition` says it with the documents `tempIndex` holds, copied through no
+    * pipeline: the restore of a failed migration, given the ORIGINAL definition
+    * ([[rollbackMigration]]), and the replacement of a table by its new rows where an index cannot
+    * be cloned, given the NEW one ([[putInPlace]]). An index named `index` is deleted first: the
+    * caller knows `tempIndex` holds every document that matters.
+    *
+    * `Kept` when a step fails: `tempIndex` then holds every document. It is deleted last, and only
+    * if Elasticsearch answered that the copy is complete ([[copyDocuments]]).
+    *
+    * @param whole
+    *   `index` is created as it stays, with its pipelines and aliases, and none of its settings is
+    *   changed afterwards: this asks no right but those of a deletion, a creation and a write. The
+    *   copy names no pipeline (`dest.pipeline`), which leaves out a default pipeline, never a final
+    *   one ([[IndexMigration.runsFinalPipeline]]). `false`: the pipelines are detached during the
+    *   copy, then attached back (close, update, open), and the aliases added last.
+    */
+  private[client] def restoreFrom(
+    index: String,
+    tempIndex: String,
+    definition: IndexBackup,
+    whole: Boolean
+  ): RollbackOutcome = {
+    import RollbackOutcome._
+
+    step(indexExists(tempIndex, pattern = false)) match {
+      case ElasticSuccess(false) => NoTemporaryCopy
+      case ElasticFailure(error) =>
+        Kept(
+          error.copy(message =
+            s"could not tell whether the temporary index exists: ${error.message}"
+          )
+        )
+      case ElasticSuccess(true) =>
+        val copiedBack = for {
+          // The definition's settings without the generated ones, its pipelines detached: the
+          // documents of the temporary index already went through them
+          detached <- step(
+            ElasticResult.success {
+              val settings = copyableSettings(definition.settings)
+              if (whole) (settings, None) else IndexMigration.detachPipelines(settings)
+            }
+          )
+
+          // Delete the index left by the forward steps, if any
+          _ <- step(indexExists(index, pattern = false)).flatMap {
+            case true =>
+              step(deleteIndex(index))
+                .filter(_ == true, s"the deletion of index '$index' was not acknowledged")
+            case false => ElasticResult.success(true)
+          }
+
+          // Create it with the definition's settings and mapping (a create body, TF-4 D5), no
+          // pipeline, without aliases
+          _ <- step(
+            createIndex(
+              index,
+              detached._1,
+              Some(definition.mapping),
+              if (whole) definition.aliases else Nil
+            )
+          ).filter(_ == true, s"the creation of index '$index' was not acknowledged")
+
+          // Copy the documents back, through no pipeline. A refresh asked of the reindex itself
+          // would fail it for a user who may not refresh
+          answered <- step(
+            copyDocuments(
+              tempIndex,
+              index,
+              refresh = !whole,
+              pipeline =
+                if (whole && IndexMigration.runsDefaultPipeline(definition.settings))
+                  Some(IndexMigration.NoPipeline)
+                else None,
+              alone = false
+            )
+          )
+        } yield (detached._2, answered)
+
+        copiedBack match {
+          case ElasticFailure(error) => Kept(error)
+          case ElasticSuccess((_, answered)) if whole =>
+            step(refresh(index))
+            Restored(leftBehind(index, tempIndex, answered))
+          case ElasticSuccess((attachPipelines, answered)) =>
+            // From here the index holds every document
+            val reopened = for {
+              // Attach the definition's pipelines (close, update, open), else open the index
+              _ <- attachPipelines match {
+                case Some(pipelines) =>
+                  step(updateSettings(index, pipelines)) match {
+                    case ElasticSuccess(true) => ElasticResult.success(true)
+                    case ElasticSuccess(_) =>
+                      ElasticResult.failure(
+                        ElasticError(
+                          s"re-attaching the original pipelines to index '$index' (close, update the settings, open) was not acknowledged, the index may be left closed"
+                        )
+                      )
+                    case ElasticFailure(error) =>
+                      // TF-4 (D8, D-TF-71): the index's state is said once. updateSettings
+                      // re-opened it after a failure that followed its close: the outcome it
+                      // appended says it. It closed nothing (a close refused with a status, or
+                      // its own validation, the one updateSettings failure without that
+                      // outcome): nothing to say. Else it may be closed with no open sent (the
+                      // open after a successful update failed, the close failed in transport):
+                      // said here.
+                      val state =
+                        if (reopenOutcomeIn(index, error)) ""
+                        else if (
+                          error.operation.contains("updateSettings") ||
+                          (error.operation.contains("closeIndex") && error.statusCode.isDefined)
+                        ) ""
+                        else ", the index may be left closed"
+                      ElasticResult.failure(
+                        error.copy(message =
+                          s"re-attaching the original pipelines to index '$index' (close, update the settings, open) failed$state: ${error.message}"
+                        )
+                      )
+                  }
+                case None =>
+                  step(openIndex(index))
+                    .filter(_ == true, s"the opening of index '$index' was not acknowledged")
+              }
+
+              // Add the definition's aliases (their filter raw since TF-4 D1)
+              _ <- definition.aliases.foldLeft(ElasticResult.success(true)) { (previous, alias) =>
+                previous.flatMap { _ =>
+                  step(addAlias(alias.copy(table = index)))
+                    .filter(_ == true, s"alias '${alias.alias}' was not added back")
+                }
+              }
+            } yield true
+
+            reopened match {
+              case ElasticFailure(error) => Kept(error)
+              case ElasticSuccess(_)     =>
+                // Cleanup temp, LAST
+                Restored(leftBehind(index, tempIndex, answered))
+            }
+        }
+    }
+  }
+
+  /** Deletes `tempIndex` once `index` holds its documents, but only if Elasticsearch `answered`
+    * that their copy is complete; why it is left, else `None`.
+    */
+  private def leftBehind(
+    index: String,
+    tempIndex: String,
+    answered: Boolean
+  ): Option[ElasticError] =
+    if (!answered) Some(IndexMigration.onlyCounted(index))
+    else
+      step(deleteIndex(tempIndex)) match {
+        case ElasticSuccess(true)  => None
+        case ElasticSuccess(_)     => Some(ElasticError("its deletion was not acknowledged"))
+        case ElasticFailure(error) => Some(error)
+      }
+
+  /** Replaces the table `index` by the new rows `tempIndex` holds, the definition `definition`
+    * says, and deletes `tempIndex` last. Nothing is deleted before `tempIndex` holds every new row,
+    * and a failure after the deletion of `index` never deletes `tempIndex`: it is named.
+    *
+    *   - `clones`: `tempIndex` is cloned under the name `index`: no row is copied. It is deleted
+    *     only once the clone's shards are active: before, they are read from it.
+    *   - Else, or when the clone failed, [[restoreFrom]] copies the rows. So it does for a user who
+    *     may not change a setting (the `manage` privilege): a clone asks for a write block.
+    *
+    * @param definition
+    *   the table to put in place: its settings, mapping and aliases. Its pipelines are those that
+    *   ran on the rows of `tempIndex`, an index template's included
+    * @param tempMapping
+    *   the mapping `tempIndex` was created with
+    * @param built
+    *   `tempIndex` as Elasticsearch created it: what a clone does not copy (the replicas, and the
+    *   aliases an index template gave it) is read from it
+    * @param rows
+    *   the documents written into `tempIndex`
+    * @param clones
+    *   an index can be cloned, by this version of Elasticsearch and by this user as far as is known
+    * @param hidden
+    *   `tempIndex` is hidden
+    * @param installPipelines
+    *   writes the table's ingest pipelines, run once `index` is deleted
+    * @return
+    *   whether `tempIndex` is deleted; `index` holds the new rows either way
+    */
+  private[client] def putInPlace(
+    index: String,
+    tempIndex: String,
+    definition: IndexBackup,
+    tempMapping: String,
+    built: Schema,
+    rows: Long,
+    clones: Boolean,
+    hidden: Boolean,
+    installPipelines: () => ElasticResult[Boolean]
+  ): ElasticResult[Boolean] = {
+    import RollbackOutcome._
+
+    def unchanged(cause: ElasticError, tempLeft: Option[ElasticError]): ElasticResult[Boolean] =
+      ElasticFailure(
+        IndexMigration.migrationError(index, tempIndex, cause, Unchanged(tempLeft))
+      )
+
+    def lost(cause: ElasticError, reason: Option[ElasticError]): ElasticResult[Boolean] = {
+      val error = IndexMigration.replacementError(index, tempIndex, cause, reason)
+      logger.error(s"❌ ${error.message}")
+      ElasticFailure(error)
+    }
+
+    def inPlace(tempLeft: Option[ElasticError]): ElasticResult[Boolean] = {
+      tempLeft match {
+        case Some(why) =>
+          logger.warn(
+            s"⚠️ Index '$index' was replaced; the temporary index '$tempIndex' was kept: ${why.message}. Before you delete it, check that '$index' holds every document of '$tempIndex'."
+          )
+        case None => logger.info(s"✅ Index '$index' replaced")
+      }
+      ElasticSuccess(tempLeft.isEmpty)
+    }
+
+    def copied(cause: Option[ElasticError]): ElasticResult[Boolean] =
+      step(installPipelines()) match {
+        case ElasticFailure(error) => lost(cause.getOrElse(error), cause.map(_ => error))
+        case ElasticSuccess(_) =>
+          val whole = !IndexMigration.runsFinalPipeline(definition.settings)
+          restoreFrom(index, tempIndex, definition, whole) match {
+            case Restored(tempLeft) => inPlace(tempLeft)
+            case Kept(reason)       => lost(cause.getOrElse(reason), cause.map(_ => reason))
+            case outcome            =>
+              // `tempIndex` is gone: someone else deleted it
+              ElasticFailure(
+                IndexMigration.migrationError(
+                  index,
+                  tempIndex,
+                  cause.getOrElse(ElasticError(s"index '$index' was deleted")),
+                  outcome
+                )
+              )
+          }
+      }
+
+    // `_clone` refuses an index that can be written. The index stays open: no close, as
+    // `updateSettings` sends
+    val blocked = clones && {
+      step(executeUpdateSettings(tempIndex, IndexMigration.WriteBlock))
+        .filter(_ == true, s"the write block of index '$tempIndex' was not acknowledged") match {
+        case ElasticSuccess(_) => true
+        // the user may not change a setting: the rows are copied, if nothing is lost by it
+        case ElasticFailure(error) if error.statusCode.contains(403) =>
+          IndexMigration.copyRefusal(index, definition, tempMapping, error) match {
+            case Some(refusal) => return unchanged(refusal, removeTemporary(tempIndex))
+            case None          => false
+          }
+        case ElasticFailure(error) => return unchanged(error, removeTemporary(tempIndex))
+      }
+    }
+
+    // a reindex copies what a search sees, and nothing else holds the rows once `index` is deleted
+    def visible: ElasticResult[Boolean] =
+      step(searchable(tempIndex, rows))
+        .filter(_ == true, s"index '$tempIndex' was not refreshed")
+
+    if (!blocked)
+      visible match {
+        case ElasticFailure(error) => return unchanged(error, removeTemporary(tempIndex))
+        case _                     =>
+      }
+
+    logger.warn(
+      s"Index '$index' is deleted, then replaced by the index '$tempIndex', which holds its new rows: if this client stops before '$index' is back, they are in '$tempIndex'"
+    )
+    val deleted = step(deleteIndex(index))
+    // whatever was answered, `index` may be gone: what is remembered of it is what it was
+    invalidateSchema(index)
+    deleted match {
+      case ElasticSuccess(true) =>
+      // already gone
+      case ElasticFailure(error) if error.statusCode.contains(404) =>
+      case ElasticFailure(error) if error.statusCode.exists(s => s >= 400 && s < 500 && s != 408) =>
+        return unchanged(error, removeTemporary(tempIndex))
+      case answer =>
+        // a deletion that answered nothing, or a server error, may still take effect
+        val cause = answer match {
+          case ElasticFailure(error) => error
+          case _ => ElasticError(s"the deletion of index '$index' was not acknowledged")
+        }
+        step(indexExists(index, pattern = false)) match {
+          case ElasticSuccess(false) =>
+          case ElasticSuccess(true) =>
+            return unchanged(cause, Some(IndexMigration.mayStillBeDeleted(index)))
+          case ElasticFailure(error) =>
+            return ElasticFailure(
+              IndexMigration.undecidedError(index, tempIndex, cause, error)
+            )
+        }
+    }
+
+    if (!blocked) copied(None)
+    else {
+      val cloned = for {
+        _ <- step(installPipelines())
+        active <- step(
+          cloneIndex(
+            tempIndex,
+            index,
+            IndexMigration.cloneBody(index, definition, built, hidden)
+          )
+        ).filter(_ == true, s"the copy of index '$tempIndex' to '$index' was not active in time")
+      } yield active
+      cloned match {
+        case ElasticSuccess(_) =>
+          inPlace(leftBehind(index, tempIndex, answered = true))
+        case ElasticFailure(error) =>
+          logger.warn(
+            s"⚠️ Index '$tempIndex' could not be cloned to '$index': ${error.message}. Its rows are copied instead."
+          )
+          // a clone keeps what `_source` leaves out, a copy loses it
+          IndexMigration.sourceRefusal(tempIndex, tempMapping, tempMapping) match {
+            case Some(refusal) => lost(error, Some(refusal))
+            case None =>
+              visible match {
+                case ElasticFailure(unseen) => lost(error, Some(unseen))
+                case _                      => copied(Some(error))
+              }
+          }
+      }
     }
   }
 

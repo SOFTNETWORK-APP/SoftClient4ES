@@ -17,10 +17,11 @@
 package app.softnetwork.elastic.client
 
 import akka.actor.ActorSystem
+import app.softnetwork.elastic.client.bulk.BulkResult
 import app.softnetwork.elastic.client.result._
 import app.softnetwork.elastic.sql.parser.Parser
 import app.softnetwork.elastic.sql.query.{CreateTable, Insert, Select, SingleSearch}
-import app.softnetwork.elastic.sql.schema.TableAlias
+import app.softnetwork.elastic.sql.schema.{Schema, TableAlias}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -89,10 +90,12 @@ class CtasPopulationPreCheckSpec extends AnyFlatSpec with Matchers with BeforeAn
     * reached it. (An exclusion part never reaches `GET`: the pattern read refuses it client-side,
     * and the lookup's 404 is what Elasticsearch's `_field_caps` answers for a list matching none.)
     */
-  private class Cluster extends NopeClientApi {
+  private class Cluster extends NopeClientApi with ReplacementStub {
     override protected def logger: Logger = LoggerFactory.getLogger(getClass)
 
     @volatile var reads: List[String] = Nil
+
+    /** The deletions of the target (a temporary index is deleted too, once in its place). */
     val deleted = new AtomicInteger(0)
     val created = new AtomicInteger(0)
 
@@ -104,9 +107,6 @@ class CtasPopulationPreCheckSpec extends AnyFlatSpec with Matchers with BeforeAn
 
     /** The mapping reads of the CTAS's sources (the target's own excluded). */
     def sourceReads: List[String] = reads.filterNot(Set(target, fresh))
-
-    override private[client] def executeVersion(): ElasticResult[String] =
-      ElasticResult.success("8.18.3")
 
     override private[client] def executeIndexExists(index: String): ElasticResult[Boolean] =
       ElasticResult.success(index == target)
@@ -181,15 +181,26 @@ class CtasPopulationPreCheckSpec extends AnyFlatSpec with Matchers with BeforeAn
     }
 
     override private[client] def executeDeleteIndex(index: String): ElasticResult[Boolean] = {
-      deleted.incrementAndGet()
+      if (index == target) deleted.incrementAndGet()
       ElasticResult.success(true)
+    }
+
+    /** The population of an `OR REPLACE`, built beside its target. */
+    override private[client] def populate(
+      index: String,
+      insert: Insert,
+      checked: Option[Array[String]],
+      built: Schema
+    )(implicit system: ActorSystem): Future[ElasticResult[BulkResult]] = {
+      judgedRuns.incrementAndGet()
+      Future.successful(populated(insert).map(_ => ReplacementStub.written(index)))
     }
 
     override def insertByQuery(index: String, insert: Insert, refresh: Boolean)(implicit
       system: ActorSystem
     ): Future[ElasticResult[DmlResult]] = {
       judgedRuns.incrementAndGet()
-      Future.successful(populate(insert))
+      Future.successful(populated(insert))
     }
 
     override def insertByQuery(index: String, query: String, refresh: Boolean)(implicit
@@ -197,7 +208,7 @@ class CtasPopulationPreCheckSpec extends AnyFlatSpec with Matchers with BeforeAn
     ): Future[ElasticResult[DmlResult]] = {
       reparsedRuns.incrementAndGet()
       Future.successful(Parser(query) match {
-        case Right(insert: Insert) => populate(insert)
+        case Right(insert: Insert) => populated(insert)
         case Right(other) =>
           ElasticFailure(ElasticError(message = s"not an INSERT: $other", statusCode = Some(400)))
         case Left(error) =>
@@ -208,7 +219,7 @@ class CtasPopulationPreCheckSpec extends AnyFlatSpec with Matchers with BeforeAn
     }
 
     /** The run up to its first write: `scroll` resolves the statement (the run's mode). */
-    private def populate(insert: Insert): ElasticResult[DmlResult] =
+    private def populated(insert: Insert): ElasticResult[DmlResult] =
       insert.values match {
         case Left(select: SingleSearch) =>
           resolveWithSchema(select).map(_ => DmlResult(inserted = 1L))

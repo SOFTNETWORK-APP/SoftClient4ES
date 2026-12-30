@@ -41,7 +41,7 @@ import scala.util.control.NonFatal
   *
   * Requests are named `(op, role, n)`: `op` in create, copy, delete, open, close, exists, addAlias,
   * removeAlias, updateSettings; `role` is the index name, `tmp` for a temporary index
-  * (`<name>_tmp_…`), `cmp` for the index that compares a mapping (`<name>_tmp_cmp_…`, TF-4 D3), and
+  * (`<name>~tmp~…`), `cmp` for the index that compares a mapping (`<name>_tmp_cmp_…`, TF-4 D3), and
   * `<source role>><target role>` for a copy; `n` counts the requests of that op on that role.
   */
 class IndexCluster(
@@ -63,7 +63,9 @@ class IndexCluster(
   val indices: mutable.LinkedHashMap[String, Idx] = mutable.LinkedHashMap()
   val live: mutable.Map[String, String] = mutable.Map(pipelines.toSeq: _*)
 
-  /** Every request, in order, with its arguments (temporary names normalised to `_tmp_X`). */
+  /** Every request, in order, with its arguments (temporary names normalised:
+    * [[IndexCluster.normalise]]).
+    */
   val calls: mutable.ListBuffer[String] = mutable.ListBuffer()
 
   /** Every request answered with an error, `false` or a throw: its position in [[calls]], `op:role`
@@ -98,7 +100,7 @@ class IndexCluster(
     landing.reverse.foreach(_())
   }
 
-  private def call[T](op: String, role: String, desc: String, unacknowledged: => T)(
+  protected def call[T](op: String, role: String, desc: String, unacknowledged: => T)(
     effect: => ElasticResult[T]
   ): ElasticResult[T] = {
     calls += normalise(desc)
@@ -123,6 +125,11 @@ class IndexCluster(
         case Some(Unacknowledged) =>
           effect match {
             case ElasticSuccess(_) => ElasticSuccess(unacknowledged)
+            case failure           => failure
+          }
+        case Some(AnswerLost) =>
+          effect match {
+            case ElasticSuccess(_) => ElasticFailure(lostAnswer(op))
             case failure           => failure
           }
         case Some(Late) =>
@@ -214,7 +221,7 @@ class IndexCluster(
     */
   private def createdAlias(alias: TableAlias): ObjectNode = alias.node
 
-  private def notFound(index: String): ElasticFailure =
+  protected def notFound(index: String): ElasticFailure =
     ElasticFailure(
       ElasticError(s"no such index [$index]", statusCode = Some(404), index = Some(index))
     )
@@ -222,7 +229,7 @@ class IndexCluster(
   /** Does `doc` fit `mapping`? An integer field takes an integral number; a `yyyy-MM-dd` date takes
     * that pattern only.
     */
-  private def fits(mapping: ObjectNode, doc: ObjectNode): Boolean = {
+  protected def fits(mapping: ObjectNode, doc: ObjectNode): Boolean = {
     val properties = mapping.path("properties")
     doc.properties().asScala.forall { entry =>
       val field = properties.path(entry.getKey)
@@ -432,16 +439,26 @@ class IndexCluster(
       }
     }
 
+  /** The aliases of `index`, or, given an alias, what each index that has it holds of it. */
   override private[client] def executeGetAliases(index: String): ElasticResult[String] = {
     calls += normalise(s"getAliases($index)")
-    indices.get(index) match {
-      case Some(idx) =>
-        val doc = mapper.createObjectNode()
-        doc.set[JsonNode]("aliases", aliasesNode(idx))
-        val root = mapper.createObjectNode()
-        root.set[JsonNode](index, doc)
-        ElasticResult.success(mapper.writeValueAsString(root))
-      case None => notFound(index)
+    val holders: Seq[(String, ObjectNode)] = indices.get(index) match {
+      case Some(idx) => Seq(index -> aliasesNode(idx))
+      case None =>
+        indices.toList.collect {
+          case (name, idx) if idx.aliases.contains(index) =>
+            val one = mapper.createObjectNode()
+            one.set[JsonNode](index, idx.aliases(index).deepCopy())
+            name -> one
+        }
+    }
+    if (holders.isEmpty) notFound(index)
+    else {
+      val root = mapper.createObjectNode()
+      holders.foreach { case (name, aliases) =>
+        root.putObject(name).set[JsonNode]("aliases", aliases)
+      }
+      ElasticResult.success(mapper.writeValueAsString(root))
     }
   }
 
@@ -466,6 +483,9 @@ class IndexCluster(
   ): ElasticResult[Boolean] =
     call("removeAlias", roleOf(index), s"removeAlias($index, $alias)", false) {
       indices.get(index) match {
+        case Some(idx) if alias == "*" && idx.aliases.nonEmpty =>
+          idx.aliases.clear()
+          ElasticResult.success(true)
         case Some(idx) if idx.aliases.remove(alias).isDefined => ElasticResult.success(true)
         case _ =>
           ElasticFailure(ElasticError(s"aliases [$alias] missing", statusCode = Some(404)))
@@ -520,23 +540,36 @@ object IndexCluster {
     */
   case object Late extends Fault
 
+  /** It takes effect, but the client's socket times out before the answer: no HTTP status. */
+  case object AnswerLost extends Fault
+
+  /** What a client reports when its socket times out: the transport's exception, no status. */
+  def lostAnswer(op: String): ElasticError =
+    ElasticError(
+      s"IO error during $op: 30,000 milliseconds timeout on connection",
+      cause = Some(new java.net.SocketTimeoutException("30,000 milliseconds timeout"))
+    )
+
   /** It throws and changes nothing. */
   case object Throws extends Fault
 
   /** What a [[Throws]] fault throws. */
   final class PlannedThrow(message: String) extends IllegalStateException(message)
 
-  /** What Elasticsearch refuses in a create: the settings it generates. */
-  val refusedKeys: Seq[String] = Seq("uuid", "creation_date", "provided_name", "version")
+  /** What Elasticsearch refuses in a create: the settings it generates, those of a clone included
+    * (`index.resize.source.*`).
+    */
+  val refusedKeys: Seq[String] =
+    Seq("uuid", "creation_date", "provided_name", "version", "resize")
 
   def roleOf(index: String): String =
-    if (index.contains("_tmp_cmp_")) "cmp" else if (index.contains("_tmp_")) "tmp" else index
+    if (index.contains("_tmp_cmp_")) "cmp" else if (index.contains("tmp~")) "tmp" else index
 
-  /** One line per request: temporary names as `_tmp_X` (`_tmp_cmp_X` for a mapping probe), line
-    * breaks folded.
+  /** One line per request: a temporary index as `~tmp~X`, its pipelines as `_tmp_X_ddl_…`, a
+    * mapping probe as `_tmp_cmp_X`, line breaks folded.
     */
   def normalise(s: String): String =
     s.replaceAll("_tmp_cmp_[0-9a-f]{8}", "_tmp_cmp_X")
-      .replaceAll("_tmp_[0-9a-f]{8,13}", "_tmp_X")
+      .replaceAll("tmp([~_])[0-9a-f]{8}", "tmp$1X")
       .replaceAll("\\s*\\n\\s*", " ")
 }
