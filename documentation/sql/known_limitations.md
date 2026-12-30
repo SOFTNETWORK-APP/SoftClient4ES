@@ -776,6 +776,11 @@ and an index whose setting is lower fails at the first fetch with Elasticsearch'
   type (`COALESCE(ip, 2)`, `COALESCE(sf, k)`, `GREATEST(dn, n)`), and the same over a field the
   indices of a pattern map as `keyword` and `long` (a VARCHAR). Cast one side first
   (`CAST(u AS VARCHAR) = k`).
+- **`=`, `<>` and `IN` on a `VARCHAR` / `TEXT` column compare the analyzed words of the text, not
+  its value.** `WHERE name = 'Paris Nord'` answers no row, and `WHERE name <> 'Paris Nord'` every
+  row that has a name; only a value made of one lower-case word compares as expected. Declare the
+  column `KEYWORD`, or give it a sub-field and compare that one: `name VARCHAR FIELDS (raw KEYWORD)`
+  and `WHERE name.raw = 'Paris Nord'`.
 - **A `type` written in a column's options is that field's mapping type** (`c VARCHAR OPTIONS (type
   = 'keyword')`): beside another mapping type in an index pattern, a native one included, the column
   has no type (*since `0.25.0`*: `w KEYWORD OPTIONS (type = 'wildcard')` in one index beside a
