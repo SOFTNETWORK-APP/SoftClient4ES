@@ -367,6 +367,46 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
   override private[client] def executeFieldCaps(source: String): ElasticResult[Option[String]] =
     delegate.executeFieldCaps(source)
 
+  override private[client] def cloneIndex(
+    source: String,
+    target: String,
+    body: String
+  ): ElasticResult[Boolean] =
+    delegate.cloneIndex(source, target, body)
+
+  override private[client] def executeCloneIndex(
+    source: String,
+    target: String,
+    body: String
+  ): ElasticResult[Boolean] =
+    delegate.executeCloneIndex(source, target, body)
+
+  override private[client] def populate(
+    index: String,
+    insert: Insert,
+    checked: Option[Array[String]],
+    built: Schema
+  )(implicit system: ActorSystem): Future[ElasticResult[BulkResult]] =
+    delegate.populate(index, insert, checked, built)
+
+  override private[client] def copyDocuments(
+    source: String,
+    target: String,
+    refresh: Boolean,
+    pipeline: Option[String],
+    alone: Boolean
+  ): ElasticResult[Boolean] =
+    delegate.copyDocuments(source, target, refresh, pipeline, alone)
+
+  override private[client] def searchable(
+    index: String,
+    documents: Long
+  ): ElasticResult[Boolean] =
+    delegate.searchable(index, documents)
+
+  override private[client] def holdersOf(alias: String): ElasticResult[Seq[TableAlias]] =
+    delegate.holdersOf(alias)
+
   override private[client] def executeCloseIndex(index: String): ElasticResult[Boolean] =
     delegate.executeCloseIndex(index)
 
@@ -756,6 +796,44 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
     failedAt: MigrationStep
   ): RollbackOutcome =
     delegate.rollbackMigration(index, tempIndex, original, failedAt)
+
+  override private[client] def removeTemporary(tempIndex: String): Option[ElasticError] =
+    delegate.removeTemporary(tempIndex)
+
+  override private[client] def restoreFrom(
+    index: String,
+    tempIndex: String,
+    definition: IndexBackup,
+    whole: Boolean
+  ): RollbackOutcome =
+    delegate.restoreFrom(index, tempIndex, definition, whole)
+
+  /** Replace a table by the rows of its temporary index.
+    * @see
+    *   [[MappingApi.putInPlace]]
+    */
+  override private[client] def putInPlace(
+    index: String,
+    tempIndex: String,
+    definition: IndexBackup,
+    tempMapping: String,
+    built: Schema,
+    rows: Long,
+    clones: Boolean,
+    hidden: Boolean,
+    installPipelines: () => ElasticResult[Boolean]
+  ): ElasticResult[Boolean] =
+    delegate.putInPlace(
+      index,
+      tempIndex,
+      definition,
+      tempMapping,
+      built,
+      rows,
+      clones,
+      hidden,
+      installPipelines
+    )
 
   override private[client] def executeSetMapping(
     index: String,

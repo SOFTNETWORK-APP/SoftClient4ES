@@ -380,6 +380,31 @@ trait RestHighLevelClientIndicesApi extends IndicesApi with RestHighLevelClientH
       request = new Request("GET", s"/$source/_field_caps?fields=*")
     )(resp => Some(scala.io.Source.fromInputStream(resp.getEntity.getContent).mkString))
 
+  override private[client] def executeCloneIndex(
+    source: String,
+    target: String,
+    body: String
+  ): ElasticResult[Boolean] =
+    executeRestLowLevelAction[Boolean](
+      operation = "cloneIndex",
+      index = Some(target),
+      retryable = false
+    )(
+      request = {
+        val req = new Request(
+          "PUT",
+          s"/$source/_clone/$target?wait_for_active_shards=1&timeout=10s"
+        )
+        req.setJsonEntity(body)
+        req
+      }
+    )(resp => {
+      val answer = JsonParser
+        .parseString(scala.io.Source.fromInputStream(resp.getEntity.getContent).mkString)
+        .getAsJsonObject
+      answer.get("acknowledged").getAsBoolean && answer.get("shards_acknowledged").getAsBoolean
+    })
+
   override private[client] def executeDeleteIndex(index: String): ElasticResult[Boolean] =
     executeRestBooleanAction[DeleteIndexRequest, AcknowledgedResponse](
       operation = "deleteIndex",
@@ -437,7 +462,9 @@ trait RestHighLevelClientIndicesApi extends IndicesApi with RestHighLevelClientH
              |    "index": "$sourceIndex"
              |  },
              |  "dest": {
-             |    "index": "$targetIndex"
+             |    "index": "$targetIndex"${pipeline
+            .map(p => s""", "pipeline": "$p"""")
+            .getOrElse("")}
              |  }
              |}
            """.stripMargin
@@ -876,6 +903,12 @@ trait RestHighLevelClientFlushApi extends FlushApi with RestHighLevelClientHelpe
   */
 trait RestHighLevelClientCountApi extends CountApi with RestHighLevelClientHelpers {
   _: RestHighLevelClientCompanion =>
+  private def countRequest(query: ElasticQuery): CountRequest =
+    new CountRequest()
+      .indices(query.indices: _*)
+      .types(query.types: _*)
+      .source(new SearchSourceBuilder().query(QueryBuilders.wrapperQuery(countedQuery(query))))
+
   override private[client] def executeCount(
     query: ElasticQuery
   ): ElasticResult[Option[Double]] =
@@ -884,10 +917,10 @@ trait RestHighLevelClientCountApi extends CountApi with RestHighLevelClientHelpe
       index = Some(query.indices.mkString(",")),
       retryable = true
     )(
-      request = new CountRequest().indices(query.indices: _*).types(query.types: _*)
+      request = countRequest(query)
     )(
       executor = req => apply().count(req, RequestOptions.DEFAULT)
-    )(response => Option(response.getCount.toDouble))
+    )(response => completeCount(response.getCount.toDouble, response.getFailedShards))
 
   override private[client] def executeCountAsync(
     query: ElasticQuery
@@ -897,10 +930,10 @@ trait RestHighLevelClientCountApi extends CountApi with RestHighLevelClientHelpe
       index = Some(query.indices.mkString(",")),
       retryable = true
     )(
-      request = new CountRequest().indices(query.indices: _*).types(query.types: _*)
+      request = countRequest(query)
     )(
       executor = (req, listener) => apply().countAsync(req, RequestOptions.DEFAULT, listener)
-    )(response => Option(response.getCount.toDouble))
+    )(response => completeCount(response.getCount.toDouble, response.getFailedShards))
   }
 
 }

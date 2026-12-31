@@ -1458,6 +1458,20 @@ class SettingsApiSpec
         result.isSuccess shouldBe true
       }
 
+      "leave out what a clone reset, and the traces of the clone" in {
+        // Given: MEASURED, 7.17.29, the settings of an index made by _clone
+        val jsonResponse =
+          """{"my-index":{"settings":{"index":{"routing":{"allocation":{"include":{"_tier_preference":"data_content"},"initial_recovery":{"_id":null}}},"hidden":null,"number_of_shards":"1","routing_partition_size":"1","blocks":{"write":null},"resize":{"source":{"name":"src","uuid":"Gun4i6IQSTCDLPyiK8wEDQ"}},"number_of_replicas":"0","version":{"created":"7172999"}}}}}"""
+        settingsApi.executeLoadSettingsResult = ElasticSuccess(jsonResponse)
+
+        // When
+        val result = settingsApi.loadSettings("my-index")
+
+        // Then
+        result.get shouldBe
+        """{"routing":{"allocation":{"include":{"_tier_preference":"data_content"}}},"number_of_shards":"1","routing_partition_size":"1","number_of_replicas":"0","version":{"created":"7172999"}}"""
+      }
+
       "handle empty index settings object" in {
         // Given
         val jsonResponse = """{"my-index":{"settings":{"index":{}}}}"""

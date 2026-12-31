@@ -466,15 +466,16 @@ The gateway:
 > type the function cannot take, say — the statement is **rejected**, and the reason is worded
 > exactly as the equivalent `CREATE TABLE` / `ALTER TABLE` rejection words it (the surrounding
 > sentence differs: each statement names itself, and the `ALTER` form adds a remedy that does not
-> apply here). The check runs **before anything is created, and before `CREATE OR REPLACE` deletes
-> the existing index**, so a refused statement leaves the cluster exactly as it was.
+> apply here). The check runs **before anything is created or replaced**, so a refused statement
+> leaves the cluster exactly as it was.
 >
-> A query may not select from the table it is creating: `CREATE TABLE t AS SELECT … FROM t` is
-> refused (*"CREATE TABLE t cannot select from itself."*), and so is a query that reads it as a
-> `JOIN` leg or in a `WHERE` subquery at any depth. A `CREATE OR REPLACE` is also refused when an
-> index pattern or a list it reads matches the table it replaces and does not exclude it
-> (`CREATE OR REPLACE TABLE logs_1 AS SELECT … FROM logs_*`); `FROM logs_*,-logs_1`, and a new table
-> name the pattern matches, run.
+> A `CREATE OR REPLACE` may select from the table it replaces (*since `0.26.0`*), by its name, by an
+> index pattern that matches it or in a `WHERE` subquery: `CREATE OR REPLACE TABLE t AS SELECT id,
+> v + 1 AS v FROM t` stores the rows of `t` transformed. It is refused (*"CREATE TABLE t cannot
+> select from itself."*) in a `JOIN`, when the rows go to partitions, and where `t` would be deleted
+> before its rows are written (see [Replacing a table](#replacing-a-table)): below Elasticsearch 7.7,
+> when the pattern matches every index (`*`). So is a `CREATE TABLE t AS SELECT … FROM t` that
+> creates `t`.
 >
 > The table inherits the source's `PRIMARY KEY` when that key tells every row of the query from the
 > others: the query reads one index and selects all the key's columns, each as itself (`SELECT b AS a`
@@ -492,13 +493,68 @@ The gateway:
 >
 > A `GROUP BY` answers one row for the rows whose key is `NULL` (*since `0.26.0`*), and a document id
 > cannot be `NULL`: a `GROUP BY` or aggregate query answering such a row for an inherited key column is
-> refused with a 400 naming the column, **before anything is created, and before `CREATE OR
-> REPLACE` deletes the existing index**. Filter that row out (`WHERE <key> IS NOT NULL`). A source
-> whose document id keeps a `NULL` key apart (`primary_key_null_aware = true` in its `SHOW CREATE
-> TABLE`) passes that id on to a table that selects its whole key, which stores the row instead.
+> refused with a 400 naming the column, **before anything is created or replaced**. Filter that row
+> out (`WHERE <key> IS NOT NULL`). A source whose document id keeps a `NULL` key apart
+> (`primary_key_null_aware = true` in its `SHOW CREATE TABLE`) passes that id on to a table that
+> selects its whole key, which stores the row instead.
 >
 > A table created this way is an ordinary table, even when the query selects from a materialized
 > view: it is not itself a view, and nothing refreshes it.
+
+### Replacing a table
+
+`CREATE OR REPLACE TABLE t AS SELECT …` builds the new table, with its rows, in a temporary index
+beside `t`, and only then puts it in the place of `t` (*since `0.26.0`*). A statement that fails
+before that (the query, the definition of the table, a row Elasticsearch refuses) leaves `t` as it
+was, and its error says so: *"… Index 't' is unchanged."*
+
+Where Elasticsearch takes no temporary index (see *Disk and shards* and *Rights* below), `t` is
+deleted before its rows are written, as in earlier versions, and none of this holds: a warning in the
+client's log says so. A table is never deleted when the statement reads it, or when Elasticsearch
+would not let the user create it again or write into it: the statement is refused.
+
+- **Every row, or none.** A row Elasticsearch refuses fails the statement: *"CREATE OR REPLACE TABLE
+  t AS SELECT: Elasticsearch refused 3 of 1000 rows (first: …). Index 't' is unchanged."* Earlier
+  versions answered a success with `rejected: 3`.
+- **Readers** see the old rows until the new ones take their place, then no table for the time
+  Elasticsearch needs to delete `t` and put the new index under its name: well under a second,
+  whatever the number of rows, on a node with disk to spare. Above the
+  [low disk watermark](https://www.elastic.co/guide/en/elasticsearch/reference/current/modules-cluster.html#disk-based-shard-allocation)
+  (85 % by default) Elasticsearch does not place the new index: after 10 seconds the rows are copied
+  instead. **Writers**: a row written into `t` while the statement runs goes with the old table.
+- **Disk and shards.** The old and the new rows are on disk together. In a cluster at its limit of
+  shards (`cluster.max_shards_per_node`), which takes no temporary index, `t` is deleted first.
+- **Rights.** The statement needs the rights it always did: read, write, create, delete and view
+  the metadata of `t`. To keep `t` until its new rows are written, it needs them on the temporary
+  index too, which is named `<t>~tmp~<8 hex>`: give a role limited to `t` those names (`<t>~tmp~*`).
+  For a user who has no right on them, `t` is deleted first. With the `manage` privilege on them
+  nothing is copied to put the new table in place. Without it, Elasticsearch copies the rows once
+  more, as below 7.4, and `t` is deleted first when it has a final pipeline (its own, or an index
+  template's), or when the user may index documents without the `write` privilege. When the
+  statement reads a pattern that would match that name, the temporary index is named `tmp~<8 hex>`.
+- **Below Elasticsearch 7.4** an index cannot be cloned: the rows are copied once more, by
+  Elasticsearch, from the temporary index to the new `t`. The table is missing, then partly filled,
+  while they are. When the answer of that copy is lost to the socket timeout, the client counts the
+  rows until they are there; the statement then succeeds, and keeps the temporary index: a warning
+  in the client's log names it, to delete once `t` is checked.
+- **Patterns.** The temporary index is hidden from Elasticsearch 7.7, if the user may hide it.
+  Otherwise a pattern another statement reads matches it while it exists if it matches any name that
+  begins with the table's (`logs*`); `logs_*`, `logs-*` and `logs.*` never do.
+- **Index templates** apply by the name of the temporary index from Elasticsearch 7.4: a template
+  whose pattern is `*` or begins as `t` does (`logs*`) applies; one that names `t` exactly, or ends
+  as `t` does (`*-events`), does not. A pipeline a template gives runs once on each row.
+- **Aliases** the table declares, or takes from the source of its `AS SELECT`, are checked before `t`
+  is deleted. So is a write alias another index already holds: *"CREATE OR REPLACE TABLE t: 'src' is
+  the write index of alias 'w', which can have only one. Index 't' is unchanged."*
+- A clone does not copy the setting `index.allocation.max_retries`: set it again if a table has it.
+- **If the new table cannot be put in place** once `t` is deleted, its rows are kept, and the error
+  names the index that holds them. The same index holds them if the client stops at that moment: a
+  warning in its log names it before `t` is deleted. A client that stops earlier leaves `t` as it was
+  and the temporary index behind, to delete.
+
+Without `AS SELECT`, Elasticsearch checks the new definition on an empty temporary index before `t`
+is deleted. So does the replacement of a table whose rows go to partitions (`<t>-<date>`), but an
+error while its rows are written comes after the deletion.
 
 ---
 
@@ -808,6 +864,11 @@ ALTER TABLE orders (
 The parentheses around the statement list are optional and independent of any single clause —
 `ALTER TABLE orders SET SETTING index.refresh_interval = '1s'` is equally valid.
 
+Settings and columns changed by one statement are both applied (*since `0.26.0`*: earlier versions
+left out, without a word, the settings of a statement that reindexes), but for the pipelines (see the
+note above). So is a setting that needs the reindex (`index.codec`), set or dropped alone. One
+Elasticsearch refuses fails the statement, and the table is unchanged.
+
 A value may be a scalar (`'1s'`, `true`, `2`), an array (`['a', 'b']`), or a nested object
 written with **parentheses**: `(key = value, key = (nested = value))`. The `{…}` brace form is
 for `STRUCT` column values in `INSERT`, and is not accepted here.
@@ -858,7 +919,7 @@ Type changes fall into two categories:
 	The change is allowed but requires a full **reindex** of the underlying data.  
 	The Gateway automatically performs the reindex operation through a temporary index. The table's index is re-created with its aliases; the temporary index never carries one. The index and its aliases are absent from the deletion of the index to its re-creation, and read part of the documents during the copy back.  
 	A migration is refused before it starts when the new mapping disables or filters `_source`, or the index's own `_source` is filtered: a reindex copies each document only through its `_source`. The error ends with `Index '<table>' is unchanged.` A table holding no document is migrated all the same.  
-	If the reindex fails, the statement fails with the cause and says where the documents are: `Index '<table>' is unchanged.` (the failure came before the table's index was deleted), `Index '<table>' was restored with its documents.` (it came after; the index is re-created with its definition, aliases included), or `Index '<table>' could not be restored: …; its documents are kept in index '<table>_tmp_…'.` (the restore failed too; copy them back once the cause is fixed). The rollback never deletes the last copy of the documents. A reindex copies the documents as they are when it starts: pause the writes to the table while it runs.  
+	If the reindex fails, the statement fails with the cause and says where the documents are: `Index '<table>' is unchanged.` (the failure came before the table's index was deleted), `Index '<table>' was restored with its documents.` (it came after; the index is re-created with its definition, aliases included), or `Index '<table>' could not be restored: …; its documents are kept in index '<table>~tmp~…'.` (the restore failed too; copy them back once the cause is fixed). The rollback never deletes the last copy of the documents. A reindex copies the documents as they are when it starts: pause the writes to the table while it runs.  
 	These changes are classified as `UnsafeReindex`.
 
 - **Incompatible types** (`SQLTypeUtils.canConvert(from, to) = false`)  
@@ -2048,9 +2109,10 @@ SELECT id, name FROM old_users;
 Steps:
 
 1. infer schema
-2. create new index/template
+2. create the new index beside the existing one
 3. bulk-copy data
-4. atomically replace
+4. put it in the place of the existing one, which a failure before that leaves as it was (see
+   [Replacing a table](#replacing-a-table))
 
 ---
 

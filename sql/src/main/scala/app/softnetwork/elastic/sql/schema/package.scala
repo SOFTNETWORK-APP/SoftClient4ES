@@ -3737,6 +3737,37 @@ package object schema {
   def copyableSettings(settings: ListMap[String, Value[_]]): ListMap[String, Value[_]] =
     settings -- generatedIndexSettings
 
+  /** The settings `declared` in an `OPTIONS (settings = (...))`, under the names a [[Table]] holds
+    * them by: see [[withSetting]]. A name without the `index` prefix is kept as it is written.
+    */
+  def declaredSettings(declared: ListMap[String, Value[_]]): ListMap[String, Value[_]] =
+    declared.foldLeft(ListMap.empty[String, Value[_]]) {
+      case (settings, (name, value)) if name == "index" || name.startsWith("index.") =>
+        withSetting(settings, name, value)
+      case (settings, setting) => settings + setting
+    }
+
+  /** `settings` with the setting a statement names `name` set to `value`.
+    *
+    * 🔴 A [[Table]] holds the content of Elasticsearch's `index` object, so a setting has no
+    * `index` prefix there, whatever the statement wrote: `index.refresh_interval`,
+    * `refresh_interval` and `index = (refresh_interval = ...)` are one setting. Kept under its
+    * prefix, it would be sent as `index.index.refresh_interval`.
+    */
+  def withSetting(
+    settings: ListMap[String, Value[_]],
+    name: String,
+    value: Value[_]
+  ): ListMap[String, Value[_]] =
+    (name, value) match {
+      case ("index", ObjectValue(nested)) =>
+        nested.foldLeft(settings) { case (all, (key, v)) => withSetting(all, key, v) }
+      case _ => ObjectValue(settings).set(settingName(name), value).value
+    }
+
+  /** The name a [[Table]] holds the setting `name` by. */
+  def settingName(name: String): String = name.stripPrefix("index.")
+
   /** Index settings as JSON, without [[generatedIndexSettings]]: the face the restore of a failed
     * migration reads, whose input is either a table's `{"index": {…}}` or the raw `index` object
     * `GET <index>/_settings` answers.
@@ -4463,12 +4494,10 @@ package object schema {
                 mappings = ObjectValue(table.mappings).remove(optionKey).value
               )
             case AlterTableSetting(optionKey, optionValue) =>
-              table.copy(
-                settings = ObjectValue(table.settings).set(optionKey, optionValue).value
-              )
+              table.copy(settings = withSetting(table.settings, optionKey, optionValue))
             case DropTableSetting(optionKey) =>
               table.copy(
-                settings = ObjectValue(table.settings).remove(optionKey).value
+                settings = ObjectValue(table.settings).remove(settingName(optionKey)).value
               )
             case AlterTableAlias(aliasName, aliasValue) =>
               table.copy(

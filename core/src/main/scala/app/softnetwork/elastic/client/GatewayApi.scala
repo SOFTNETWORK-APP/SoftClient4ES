@@ -33,6 +33,7 @@ import app.softnetwork.elastic.client.result.{
   SQLResult,
   TableResult
 }
+import app.softnetwork.elastic.client.bulk.BulkResult
 import app.softnetwork.elastic.sql
 import app.softnetwork.elastic.sql.parser.Parser
 import app.softnetwork.elastic.client.extensions.CoreDqlExtension
@@ -94,13 +95,19 @@ import app.softnetwork.elastic.sql.schema.{
   IngestPipelineType,
   PipelineRewrite,
   Safe,
+  Schema,
+  SettingRemoved,
+  SettingSet,
   Table,
+  TableAlias,
   TableDiff,
   UnsafeReindex
 }
 import app.softnetwork.elastic.sql.serialization._
+import com.fasterxml.jackson.databind.JsonNode
 import org.slf4j.Logger
 
+import java.util.UUID
 import scala.collection.immutable.ListMap
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -544,7 +551,10 @@ class TableExecutor(
     with SettingsApi
     with MappingApi
     with AliasApi
-    with SearchApi,
+    with SearchApi
+    with CountApi
+    with UpdateApi
+    with VersionApi,
   logger: Logger
 ) extends Executor[TableStatement] {
   override def execute(
@@ -675,18 +685,14 @@ class TableExecutor(
 
           // 3) Index exists + OR REPLACE → remplacement
           case ElasticSuccess(true) =>
-            // 🔴 The target table is built AND validated HERE, before either route runs, because
-            // `replaceExistingIndex` DELETES the existing index first. A rejection raised inside
-            // `createNonExistentIndex` would therefore destroy the user's index and put nothing
-            // back (issue #385 review, B-1): measured on `CREATE OR REPLACE TABLE t AS SELECT
-            // UPPER(d) AS d, c FROM src` -- a statement that succeeded before the rule existed.
-            // The check is pure and cheap; nothing about it belongs downstream of a destructive
-            // call. So is the judgement of an AS SELECT's population statement (TF-2d-F6), which
-            // the route then runs as judged.
+            // 🔴 The target table is built AND validated HERE, before either route runs: a statement
+            // refused by core itself costs no request to Elasticsearch, and nothing has been built
+            // beside the table yet (issue #385 review, B-1). So is the judgement of an AS SELECT's
+            // population statement (TF-2d-F6), which the route then runs as judged.
             ctasTargetTable(indexName, create, single, replacing = true) match {
               case Left(error)                => Future.successful(ElasticFailure(error))
               case Right((table, population)) =>
-                // TF-2c (A-13) -- the rows' key checked before the delete, as the table is
+                // TF-2c (A-13) -- the rows' key checked before anything is built, as the table is
                 withKeysChecked(indexName, table, population) { checked =>
                   // proceed with replacement
                   logger.info(s"♻️ Replacing index $indexName.")
@@ -976,9 +982,16 @@ class TableExecutor(
               migrateToNewSchema(
                 indexName,
                 schema,
+                // the settings the statement leaves, but those that cannot be copied and the
+                // pipelines: the migration sets them itself, and gives the index its own back
                 updatedTable.copy(
-                  settings =
-                    copyableSettings(schema.settings) // remove settings that cannot be copied
+                  settings = withoutReadOnlyBlocks(
+                    indexName,
+                    copyableSettings(updatedTable.settings -- IndexMigration.pipelineSettings)
+                  ) ++
+                    schema.settings.filter { case (key, _) =>
+                      IndexMigration.pipelineSettings.contains(key)
+                    }
                 ),
                 diff,
                 defaultPipelineRewrite,
@@ -1076,6 +1089,16 @@ class TableExecutor(
     }
   }
 
+  /** Replaces the existing index `indexName` by what a `CREATE OR REPLACE TABLE` says: nothing is
+    * deleted before Elasticsearch has accepted what takes its place.
+    *
+    *   - `AS SELECT`: the new table is built with its rows beside the existing one, which is then
+    *     replaced ([[replaceWithRows]]). A failure before that leaves the existing table as it was.
+    *   - no `AS SELECT`, or rows that go to a partition's own index (`<t>-<date>`), never to
+    *     `indexName`: the definition alone is judged, by an empty temporary index
+    *     ([[judgedDefinition]]), then the index is deleted and created. An error while the rows of
+    *     a partitioned table are written comes after the deletion.
+    */
   private def replaceExistingIndex(
     indexName: String,
     table: Table,
@@ -1085,6 +1108,49 @@ class TableExecutor(
   )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
 
     logger.info(s"♻️ Replacing existing index $indexName.")
+
+    population match {
+      case Some(insert) if !partitioned && table.partitionBy.isEmpty =>
+        replaceWithRows(indexName, table, insert, checked)
+      case _ => replaceOnceJudged(indexName, table, partitioned, population, checked)
+    }
+  }
+
+  /** Replaces the existing index `indexName` once Elasticsearch has accepted the definition of
+    * `table` ([[judgedDefinition]]): deleted, created, then filled. Never one whose rows the
+    * `population` reads ([[readsRowsOf]]).
+    *
+    * @param reason
+    *   why it is not filled beside the existing one, when it could have been
+    */
+  private def replaceOnceJudged(
+    indexName: String,
+    table: Table,
+    partitioned: Boolean,
+    population: Option[Insert],
+    checked: Option[Array[String]],
+    reason: Option[String] = None
+  )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
+    readsRowsOf(population.toList.flatMap(readBy), indexName) match {
+      case Left(error) =>
+        return Future.successful(ElasticFailure(unchanged(indexName, indexName, error)))
+      case Right(true) =>
+        return Future.successful(ElasticFailure(selfReadRefusal(indexName, reason)))
+      case Right(false) =>
+    }
+    // a partitioned table is a template: an alias of its name is taken by its partitions, once the
+    // index is deleted
+    val judged = if (partitioned) table.copy(aliases = table.aliases - indexName) else table
+    judgedDefinition(indexName, judged) match {
+      case Some(error) => return Future.successful(ElasticFailure(error))
+      case None        =>
+    }
+
+    reason.foreach(why =>
+      logger.warn(
+        s"⚠️ CREATE OR REPLACE TABLE deletes '$indexName' before it writes the new rows: $why"
+      )
+    )
 
     // 1. Delete existing index
     api.deleteIndex(indexName) match {
@@ -1104,17 +1170,795 @@ class TableExecutor(
     createNonExistentIndex(indexName, table, partitioned, population, checked)
   }
 
+  /** The temporary index a table is built in beside the one it replaces.
+    *
+    * @param pipelines
+    *   the names of the ingest pipelines created for it
+    * @param mapping
+    *   the mapping it was created with
+    * @param clones
+    *   it can be cloned under the name of the table, as far as is known before it is filled
+    */
+  private case class Aside(index: String, pipelines: Seq[String], mapping: String, clones: Boolean)
+
+  /** An [[Aside]] ready to be filled.
+    *
+    * @param built
+    *   the index as Elasticsearch created it, with the aliases an index template gave it
+    */
+  private case class Site(aside: Aside, built: Schema, hidden: Boolean)
+
+  /** Builds the new table with its rows in a temporary index, judges it, and only then puts it in
+    * the place of `indexName` ([[MappingApi.putInPlace]]). Whatever fails before (the definition,
+    * the query, a row Elasticsearch refuses) removes the temporary index and leaves the existing
+    * table untouched. Until the replacement, a reader sees the existing rows, so the statement may
+    * read the table it replaces.
+    */
+  private def replaceWithRows(
+    indexName: String,
+    table: Table,
+    insert: Insert,
+    checked: Option[Array[String]]
+  )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+
+    /** No index can be filled beside the table, for this `reason`: it is replaced as it was before
+      * `0.26.0`, deleted first. Never one the user may not write into.
+      */
+    def deletedFirst(reason: String): Future[ElasticResult[QueryResult]] =
+      // no document has this id: nothing is written
+      ElasticResult
+        .attempt(
+          api.executeUpdate(
+            indexName,
+            UUID.randomUUID().toString,
+            "{}",
+            upsert = false,
+            wait = false
+          )
+        )
+        .flatMap(r => r) match {
+        case ElasticFailure(error) if unauthorized(error) =>
+          Future.successful(ElasticFailure(unchanged(indexName, indexName, error)))
+        case _ =>
+          replaceOnceJudged(
+            indexName,
+            table,
+            partitioned = false,
+            Some(insert),
+            checked,
+            Some(reason)
+          )
+      }
+
+    createSite(indexName, table, readBy(insert).map(_.mkString(","))) match {
+      case Left(error)         => Future.successful(ElasticFailure(error))
+      case Right(Left(reason)) => deletedFirst(reason)
+      case Right(Right(Site(aside, built, hidden))) =>
+        logger.info(s"🚚 Building the new rows of $indexName in ${aside.index}.")
+        api.populate(aside.index, insert.copy(table = aside.index), checked, built).flatMap {
+          case ElasticFailure(error) if unauthorized(error, aside) =>
+            discard(indexName, aside)
+            deletedFirst(error.message)
+          case ElasticFailure(error) =>
+            Future.successful(ElasticFailure(abandoned(indexName, aside, error)))
+          case ElasticSuccess(result) =>
+            refusedRows(indexName, result) match {
+              case Some(error) if unauthorized(error) =>
+                discard(indexName, aside)
+                deletedFirst(error.message)
+              case Some(error) =>
+                Future.successful(ElasticFailure(abandoned(indexName, aside, error)))
+              case None =>
+                val replaced: ElasticResult[QueryResult] = api.putInPlace(
+                  index = indexName,
+                  tempIndex = aside.index,
+                  definition = definitionOf(table, built),
+                  tempMapping = aside.mapping,
+                  built = built,
+                  rows = result.successCount.toLong,
+                  clones = aside.clones,
+                  hidden = hidden,
+                  installPipelines = () => installPipelines(indexName, declaredPipelines(table))
+                ) match {
+                  case ElasticSuccess(removed) =>
+                    // a pipeline its index still names is kept with it
+                    if (removed) dropPipelines(indexName, aside.pipelines)
+                    logger.info(
+                      s"✅ Index $indexName populated successfully (${result.successCount} documents indexed)."
+                    )
+                    ElasticResult.success(
+                      DmlResult(inserted = result.successCount, rejected = result.failedCount)
+                    )
+                  case ElasticFailure(error) =>
+                    ElasticFailure(
+                      withoutTemporaryPipelines(indexName, aside.index, aside.pipelines, error)
+                        .copy(index = Some(indexName), operation = Some("schema"))
+                    )
+                }
+                Future.successful(replaced)
+            }
+        }
+    }
+  }
+
+  /** `settings` but the blocks that forbid what an ALTER TABLE that rebuilds the index does next:
+    * an index created `read_only` takes no document, and cannot be deleted either, so the temporary
+    * index would stay. As before, they are not applied by such a statement; a warning says so.
+    */
+  private def withoutReadOnlyBlocks(
+    indexName: String,
+    settings: ListMap[String, sql.Value[_]]
+  ): ListMap[String, sql.Value[_]] =
+    settings.get("blocks") match {
+      case Some(sql.ObjectValue(blocks)) =>
+        val (forbidding, others) = blocks.partition { case (key, _) =>
+          key == "read_only" || key == "metadata"
+        }
+        if (forbidding.isEmpty) settings
+        else {
+          logger.warn(
+            s"⚠️ ALTER TABLE rebuilds index '$indexName' and does not apply " +
+            s"${forbidding.keys.map(key => s"index.blocks.$key").mkString(", ")}: set it in an " +
+            "ALTER TABLE of its own"
+          )
+          if (others.isEmpty) settings - "blocks"
+          else settings + ("blocks" -> (sql.ObjectValue(others): sql.Value[_]))
+        }
+      case _ => settings
+    }
+
+  /** Why Elasticsearch refuses the definition of `table`, asked of it by an empty temporary index,
+    * with its pipelines, removed at once; `None` when it accepts it, or takes no index that would
+    * ask ([[createAside]]) but would take the table again once it is deleted ([[canBeRebuilt]]).
+    */
+  private def judgedDefinition(indexName: String, table: Table): Option[ElasticError] =
+    createAside(
+      indexName,
+      table,
+      IndexMigration.temporaryName(indexName),
+      clones = true
+    ) match {
+      case Left(error) => Some(error)
+      case Right(Left(refusal)) =>
+        if (canBeRebuilt(indexName, refusal)) None
+        else Some(unchanged(indexName, indexName, refusal))
+      case Right(Right(aside)) =>
+        ElasticResult.attempt(api.deleteIndex(aside.index)).flatMap(r => r) match {
+          case ElasticSuccess(true) => dropPipelines(indexName, aside.pipelines)
+          case other =>
+            val why = other match {
+              case ElasticFailure(error) => error.message
+              case _                     => "the deletion was not acknowledged"
+            }
+            logger.warn(
+              s"⚠️ The empty temporary index '${aside.index}' that checked the definition of '$indexName' could not be deleted: $why. Delete it."
+            )
+        }
+        None
+    }
+
+  /** `table` as [[MappingApi.putInPlace]] puts it in place of the one it replaces.
+    *
+    * 🔴 Its pipelines are those `built`, the temporary index, ran on its rows: its own, and those
+    * an index template gave that index. A copy of the rows leaves out the pipelines named here, so
+    * one left unnamed would run on them a second time; one `built` does not have has not run yet.
+    */
+  private def definitionOf(table: Table, built: Schema): IndexBackup = {
+    val own = running(table, declaredPipelines(table))
+    val fromTemplates = built.settings.filter { case (key, _) =>
+      IndexMigration.pipelineSettings.contains(key) && !own.settings.contains(key)
+    }
+    IndexBackup(
+      mapping = table.indexMappings,
+      settings = own.copy(settings = own.settings ++ fromTemplates).indexSettings,
+      aliases = table.indexAliases
+    )
+  }
+
+  /** The index the rows of `table` are written into beside the one it replaces, once everything
+    * Elasticsearch can refuse of its definition is judged ([[createAside]]).
+    *
+    * 🔴 Or the reason why the table is replaced without it, as it was before `0.26.0`: a statement
+    * that ran with the rights of its user, and in the room of its cluster, is not refused for the
+    * index that makes it safer. A pattern of the statement would read that index whatever its name;
+    * the user has no right on it; the cluster has no room for its shards; or the user may not
+    * change a setting, and a copy of its rows would not keep what they are
+    * ([[IndexMigration.copyRefusal]]).
+    *
+    *   - It is created visible, so that every index template that matches it applies: a hidden
+    *     index gets none whose pattern is `*`. It is hidden next (7.7), so that no pattern reads it
+    *     while it is filled.
+    *   - It holds no alias while it is filled, neither the table's nor a template's: no alias reads
+    *     two copies of a row.
+    *
+    * Both ask for a privilege (`manage`) a user who may delete, create and write the table does not
+    * always hold. A 403 on them stops nothing: the index stays visible, under a name the statement
+    * does not read, and its rows are then copied to the table.
+    *
+    * @param readBy
+    *   the FROM expressions of the statement that fills it
+    * @param denied
+    *   Elasticsearch's answer to a user who may not change a setting, once it is known
+    */
+  private def createSite(
+    indexName: String,
+    table: Table,
+    readBy: Seq[String],
+    denied: Option[ElasticError] = None
+  ): Either[ElasticError, Either[String, Site]] =
+    api.version match {
+      case ElasticFailure(error) => Left(error.copy(operation = Some("schema")))
+      case ElasticSuccess(version) =>
+        val manages = denied.isEmpty
+        val hides = manages && ElasticsearchVersion.supportsHiddenIndices(version)
+        IndexMigration.temporaryName(indexName, readBy, hides) match {
+          case None =>
+            Right(Left("its FROM reads every name a temporary index beside it could have"))
+          case Some(tempIndex) =>
+            val clones = manages && ElasticsearchVersion.supportsClone(version)
+            // the `_source` of the table is not that of an index its rows are copied from: it is
+            // judged apart, unless an index was created with it before the user's rights were known
+            val judged =
+              if (clones || !manages || !table.mappings.contains("_source")) None
+              else judgedDefinition(indexName, table)
+            judged.toLeft(tempIndex).flatMap(createAside(indexName, table, _, clones)) match {
+              case Left(error)          => Left(error)
+              case Right(Left(refusal)) => Right(Left(refusal.message))
+              case Right(Right(aside)) =>
+                def without(reason: ElasticError): Either[ElasticError, Either[String, Site]] = {
+                  discard(indexName, aside)
+                  Right(Left(reason.message))
+                }
+
+                def failed(error: ElasticError): Either[ElasticError, Either[String, Site]] =
+                  if (unauthorized(error)) without(error)
+                  else Left(abandoned(indexName, aside, error))
+
+                def ready(
+                  hidden: Boolean,
+                  from: Aside,
+                  denial: Option[ElasticError]
+                ): Either[ElasticError, Either[String, Site]] =
+                  ElasticResult.attempt(api.getIndex(from.index)).flatMap(r => r) match {
+                    case ElasticFailure(error) => failed(error)
+                    case ElasticSuccess(None) =>
+                      failed(ElasticError.notFound(from.index, "schema"))
+                    case ElasticSuccess(Some(index)) =>
+                      val site = Site(from, index.schema, hidden)
+                      denial.flatMap(
+                        IndexMigration
+                          .copyRefusal(indexName, definitionOf(table, site.built), from.mapping, _)
+                      ) match {
+                        case Some(refusal) => without(refusal)
+                        case None =>
+                          val aliased =
+                            if (site.built.indexAliases.isEmpty) None
+                            else
+                              request(
+                                api.executeRemoveAlias(from.index, "*"),
+                                s"the removal of the aliases of index '${from.index}'"
+                              ) match {
+                                case ElasticFailure(error) if !error.statusCode.contains(403) =>
+                                  Some(error)
+                                case _ => None
+                              }
+                          aliased match {
+                            case Some(error) => failed(error)
+                            case None =>
+                              cannotTakeThePlace(indexName, site, denial.nonEmpty) match {
+                                case Some(refusal) => without(refusal)
+                                case None          => Right(Right(site))
+                              }
+                          }
+                      }
+                  }
+
+                if (!manages) ready(hidden = false, aside, denied)
+                else
+                  request(
+                    api.executeUpdateSettings(
+                      aside.index,
+                      if (hides) IndexMigration.Hidden else IndexMigration.NoWriteBlock
+                    ),
+                    s"the hiding of index '${aside.index}'"
+                  ) match {
+                    case ElasticSuccess(_) => ready(hidden = hides, aside, None)
+                    case ElasticFailure(error) if error.statusCode.contains(403) =>
+                      val visibleName = IndexMigration.reads(readBy, aside.index, hidden = false)
+                      if (visibleName || aside.mapping != copiedMapping(table)) {
+                        // built again, as this user's rights let it be
+                        discard(indexName, aside)
+                        createSite(indexName, table, readBy, Some(error))
+                      } else ready(hidden = false, aside.copy(clones = false), Some(error))
+                    case ElasticFailure(error) => failed(error)
+                  }
+            }
+        }
+    }
+
+  /** Why Elasticsearch would not put the temporary index of `site` in the place of `indexName` once
+    * the table is deleted, asked while it is there; `None` when nothing says so.
+    *
+    *   - Its rows are copied: `_reindex` is refused to a role that may index documents and has no
+    *     `write`. Asked for a `limited` user, who may not change a setting either, by a copy of the
+    *     empty index into itself, which is no copy (400).
+    *   - The shards it has are taken a second time. When they are more than those the deletion
+    *     frees (one at least), an empty index of the difference says if there is room for them.
+    */
+  private def cannotTakeThePlace(
+    indexName: String,
+    site: Site,
+    limited: Boolean
+  ): Option[ElasticError] = {
+    val aside = site.aside
+    def answered[T](sent: => ElasticResult[T]): ElasticResult[T] =
+      ElasticResult.attempt(sent).flatMap(r => r)
+    val copied =
+      if (!limited) None
+      else
+        answered(
+          api.executeReindex(aside.index, aside.index, refresh = false, pipeline = None)
+        ) match {
+          case ElasticFailure(error) if unauthorized(error) => Some(error)
+          case _                                            => None
+        }
+    copied.orElse {
+      val taken = shardsOf(site.built.indexSettings.path("index"))
+      val more =
+        if (taken <= 1L) None
+        else openShardsOf(indexName).map(freed => taken - freed).filter(_ > 0L)
+      more.flatMap { shards =>
+        val probe = IndexMigration.temporaryName(indexName)
+        val settings = s"""{"index":{"number_of_shards":$shards,"number_of_replicas":0}}"""
+        answered(api.executeCreateIndex(probe, settings, None, Nil)) match {
+          case ElasticFailure(error) if noRoom(error) => Some(error)
+          case ElasticFailure(_)                      => None
+          case ElasticSuccess(_) =>
+            discard(indexName, Aside(probe, Nil, "", clones = false))
+            None
+        }
+      }
+    }
+  }
+
+  /** The shards, replicas included, `index` holds open: none when it is closed. `None`: its
+    * settings cannot be read.
+    */
+  private def openShardsOf(index: String): Option[Long] =
+    ElasticResult.attempt(api.loadSettings(index)).flatMap(r => r).toOption.map { settings =>
+      val root = mapper.readTree(settings)
+      if (root.path("verified_before_close").asBoolean(false)) 0L else shardsOf(root)
+    }
+
+  /** The shards, replicas included, of an index with these `settings`. */
+  private def shardsOf(settings: JsonNode): Long =
+    settings.path("number_of_shards").asLong(0L) *
+    (1L + settings.path("number_of_replicas").asLong(0L))
+
+  /** The mapping of an index the rows of `table` are COPIED from: a reindex reads each document
+    * through its `_source`, so what the table leaves out of its own must be there.
+    */
+  private def copiedMapping(table: Table): String =
+    if (table.mappings.contains("_source"))
+      table.copy(mappings = table.mappings - "_source").indexMappings
+    else table.indexMappings
+
+  /** `sent`, which must be acknowledged. */
+  private def request(sent: => ElasticResult[Boolean], what: String): ElasticResult[Boolean] =
+    ElasticResult
+      .attempt(sent)
+      .flatMap(r => r)
+      .filter(_ == true, s"$what was not acknowledged")
+
+  /** Creates the empty temporary index `tempIndex` with the settings, the mapping and the aliases
+    * of `table`, and its pipelines under names of their own: what Elasticsearch refuses of them is
+    * refused before the existing table is touched. An alias is not its write index: the existing
+    * table may be. Nor does it hold one the existing table holds hidden, or not, the other way
+    * ([[heldAlike]]).
+    *
+    * `Right(Left)`: Elasticsearch refuses the index itself, not its definition. The user has no
+    * right on its name, or the cluster no room for its shards.
+    *
+    * @param clones
+    *   the table is to be put in place by a clone, else by a copy of the rows ([[copiedMapping]])
+    */
+  private def createAside(
+    indexName: String,
+    table: Table,
+    tempIndex: String,
+    clones: Boolean
+  ): Either[ElasticError, Either[ElasticError, Aside]] = {
+    val pipelines = declaredPipelines(table).map(p =>
+      p.copy(name = IndexMigration.temporaryPipelineName(tempIndex, p.pipelineType))
+    )
+    val aside = Aside(
+      tempIndex,
+      pipelines.map(_.name),
+      if (clones) table.indexMappings else copiedMapping(table),
+      clones
+    )
+    val named = running(table, pipelines)
+    val settings: String = named
+      .copy(settings = named.settings.filterNot { case (key, interval) =>
+        key == IndexMigration.RefreshInterval && IndexMigration.knownInterval(interval.value)
+      })
+      .indexSettings
+    val aliases = table.indexAliases.map(_.copy(isWriteIndex = false))
+    writeAliasTaken(indexName, table).orElse(
+      ElasticResult.attempt(installPipelines(indexName, pipelines)).flatMap(r => r) match {
+        case ElasticFailure(error) => Some(error)
+        case ElasticSuccess(_)     => None
+      }
+    ) match {
+      case Some(error) =>
+        // no index was created yet: nothing is left but its pipelines
+        dropPipelines(indexName, aside.pipelines)
+        Left(unchanged(indexName, tempIndex, error))
+      case None =>
+        def create(aliases: Seq[TableAlias]): ElasticResult[Boolean] =
+          ElasticResult
+            .attempt(api.createIndex(tempIndex, settings, Some(aside.mapping), aliases))
+            .flatMap(r => r)
+        // Elasticsearch looks at this once it has accepted every alias, its filter included
+        def hiddenElsewhere(error: ElasticError): Boolean =
+          Option(error.message).exists(_.contains("has is_hidden set to true on indices"))
+        val created: ElasticResult[Boolean] = create(aliases) match {
+          case refused @ ElasticFailure(error) if hiddenElsewhere(error) =>
+            val alike = heldAlike(indexName, aliases)
+            if (alike.size == aliases.size) refused else create(alike)
+          case answer => answer
+        }
+        created match {
+          case ElasticSuccess(true) => Right(Right(aside))
+          case ElasticSuccess(_) =>
+            val error = ElasticError(
+              message = s"Failed to create index $indexName.",
+              statusCode = Some(500)
+            )
+            Left(abandoned(indexName, aside, error))
+          case ElasticFailure(error) if unauthorized(error) || noRoom(error) =>
+            // there is no such index: nothing is left but its pipelines
+            dropPipelines(indexName, aside.pipelines)
+            Right(Left(error))
+          case ElasticFailure(error) => Left(abandoned(indexName, aside, error))
+        }
+    }
+  }
+
+  /** The refusal of an alias `table` declares itself the write index of while another index is,
+    * else `None`. A partitioned table is no index: its partitions are judged when they are created.
+    */
+  private def writeAliasTaken(indexName: String, table: Table): Option[ElasticError] =
+    if (table.partitionBy.nonEmpty) None
+    else
+      table.indexAliases.iterator
+        .filter(_.isWriteIndex)
+        .map(alias =>
+          ElasticResult.attempt(api.holdersOf(alias.alias)).flatMap(r => r) match {
+            case ElasticFailure(error) => Some(error)
+            case ElasticSuccess(holders) =>
+              holders
+                .find(holder => holder.table != indexName && holder.isWriteIndex)
+                .map(other =>
+                  ElasticError(
+                    message =
+                      s"CREATE OR REPLACE TABLE $indexName: '${other.table}' is the write " +
+                      s"index of alias '${alias.alias}', which can have only one",
+                    statusCode = Some(400)
+                  )
+                )
+          }
+        )
+        .collectFirst { case Some(error) => error }
+
+  /** `aliases` but those the existing table alone holds with another `is_hidden`: Elasticsearch
+    * wants one for every index that has an alias, and the existing table is deleted before the new
+    * one takes it. An alias another index holds otherwise stays: it would be refused then, too.
+    */
+  private def heldAlike(indexName: String, aliases: Seq[TableAlias]): Seq[TableAlias] =
+    aliases.filterNot { alias =>
+      ElasticResult.attempt(api.holdersOf(alias.alias)).flatMap(r => r) match {
+        case ElasticSuccess(holders) =>
+          val otherwise = holders.filter(_.isHidden != alias.isHidden).map(_.table)
+          otherwise.nonEmpty && otherwise.forall(_ == indexName)
+        case ElasticFailure(_) => false
+      }
+    }
+
+  /** The user has no right to do it: Elasticsearch's security says so. A cluster that takes no new
+    * index (`cluster.blocks.create_index`) answers 403, too.
+    */
+  private def unauthorized(error: ElasticError): Boolean =
+    error.statusCode.contains(403) && Option(error.message).exists(_.contains("unauthorized"))
+
+  /** "index [t] blocked by: [FORBIDDEN/10/cluster create-index blocked (api)];" */
+  private val ClusterBlock = """\[[A-Z_]+/\d+/cluster """.r
+
+  /** "this action would add [2] [total] shards, but this cluster currently has [1000]/[1000]
+    * maximum [normal] shards open"
+    */
+  private val ShardLimit =
+    """would add \[(\d{1,9})\] .*currently has \[(\d{1,9})\]/\[(\d{1,9})\] .*shards open""".r.unanchored
+
+  /** The cluster is at its limit of shards. */
+  private def noRoom(error: ElasticError): Boolean =
+    Option(error.message).exists(ShardLimit.findFirstIn(_).isDefined)
+
+  /** Would Elasticsearch, which refuses an index beside `indexName` for `refusal`, take the table
+    * again once it is deleted? Nothing deletes it otherwise.
+    *
+    *   - A right on the name of that index: the user must have it on the table's, and the cluster
+    *     must take a new index. It is asked by a creation that changes nothing, the index being
+    *     there: 400. A block of the index itself (403) goes with the index; one of the cluster, and
+    *     any other answer, is a no.
+    *   - The room for its shards: those the deletion frees must be enough.
+    */
+  private def canBeRebuilt(indexName: String, refusal: ElasticError): Boolean =
+    refusal.message match {
+      case ShardLimit(added, open, limit) =>
+        openShardsOf(indexName).exists(freed => open.toLong - freed + added.toLong <= limit.toLong)
+      case _ =>
+        ElasticResult
+          .attempt(api.executeCreateIndex(indexName, """{"index":{}}""", None, Nil))
+          .flatMap(r => r) match {
+          case ElasticFailure(error) =>
+            error.statusCode.contains(400) || (
+              error.statusCode.contains(403) && !unauthorized(error) &&
+              ClusterBlock.findFirstIn(String.valueOf(error.message)).isEmpty
+            )
+          case ElasticSuccess(_) => true
+        }
+    }
+
+  /** The user has no right on the temporary index: Elasticsearch's security names it. */
+  private def unauthorized(error: ElasticError, aside: Aside): Boolean =
+    unauthorized(error) && error.message.contains(aside.index)
+
+  /** The refusal of a build Elasticsearch did not take every row of. A document that is already
+    * there (409) is no refusal: the population runs `ON CONFLICT DO NOTHING`. A row refused by a
+    * cluster that is busy or failing keeps that status: the same statement may run later.
+    */
+  private def refusedRows(
+    indexName: String,
+    result: BulkResult
+  ): Option[ElasticError] = {
+    val refused = result.failedDocuments.filterNot(_.error.status == 409)
+    refused.headOption.map { first =>
+      ElasticError(
+        message =
+          s"CREATE OR REPLACE TABLE $indexName AS SELECT: Elasticsearch refused ${refused.size} of " +
+          s"${result.totalCount} rows (first: ${first.error.message})",
+        statusCode = refused
+          .map(_.error.status)
+          .find(s => s == 429 || s >= 500)
+          .orElse(Some(if (first.error.status == 403) 403 else 400))
+      )
+    }
+  }
+
+  /** The error of a replacement that failed before the existing table was touched: the temporary
+    * index and its pipelines are removed, and the error says the table is unchanged. It names the
+    * table, never the temporary index.
+    */
+  private def abandoned(
+    indexName: String,
+    aside: Aside,
+    cause: ElasticError
+  ): ElasticError = {
+    val message = Option(cause.message).getOrElse("the statement failed")
+    val error = unchanged(
+      indexName,
+      aside.index,
+      cause.copy(message = message.replace(aside.index, indexName)),
+      api.removeTemporary(aside.index)
+    )
+    withoutTemporaryPipelines(indexName, aside.index, aside.pipelines, error)
+  }
+
+  /** `cause`, and that the existing table is unchanged; `left`: why the temporary index
+    * `tempIndex`, if there was one, is still there.
+    */
+  private def unchanged(
+    indexName: String,
+    tempIndex: String,
+    cause: ElasticError,
+    left: Option[ElasticError] = None
+  ): ElasticError = {
+    val error = IndexMigration
+      .migrationError(indexName, tempIndex, cause, RollbackOutcome.Unchanged(left))
+      .copy(index = Some(indexName), operation = Some("schema"))
+    logger.error(s"❌ ${error.message}")
+    error
+  }
+
+  /** Removes the temporary index `aside` and its pipelines: the statement goes on without it. */
+  private def discard(indexName: String, aside: Aside): Unit =
+    api.removeTemporary(aside.index) match {
+      case None =>
+        dropPipelines(indexName, aside.pipelines)
+        ()
+      case Some(why) =>
+        val pipelines =
+          if (aside.pipelines.isEmpty) ""
+          else s", then its pipelines ${aside.pipelines.map(p => s"'$p'").mkString(", ")}"
+        logger.warn(
+          s"⚠️ The empty temporary index '${aside.index}' could not be deleted: ${why.message}. Delete it$pipelines."
+        )
+    }
+
+  /** The ingest pipelines `table` declares a processor for, under the names it gives them. */
+  private def declaredPipelines(table: Table): Seq[IngestPipeline] =
+    Seq(table.defaultPipeline, table.finalPipeline).filter(_.processors.nonEmpty)
+
+  /** `table` with its settings naming `pipelines`. */
+  private def running(table: Table, pipelines: Seq[IngestPipeline]): Table =
+    pipelines.foldLeft(table) { (named, pipeline) =>
+      if (pipeline.pipelineType == IngestPipelineType.Final)
+        named.setFinalPipelineName(pipeline.name)
+      else named.setDefaultPipelineName(pipeline.name)
+    }
+
+  /** Writes `pipelines`; the first failure stops. */
+  private def installPipelines(
+    indexName: String,
+    pipelines: Seq[IngestPipeline]
+  ): ElasticResult[Boolean] =
+    pipelines.iterator
+      .map(pipeline =>
+        createIndexPipeline(
+          indexName,
+          CreatePipeline(
+            pipeline.name,
+            pipeline.pipelineType,
+            ifNotExists = true,
+            orReplace = false,
+            pipeline.processors
+          )
+        )
+      )
+      .collectFirst { case failure @ ElasticFailure(_) => failure }
+      .getOrElse(ElasticResult.success(true))
+
+  /** Deletes the temporary pipelines `names`, whose temporary index is gone: `'name': reason` for
+    * each one that could not be.
+    */
+  private def dropPipelines(indexName: String, names: Seq[String]): Seq[String] = {
+    val failures = names.flatMap { name =>
+      ElasticResult
+        .attempt(api.pipeline(DropPipeline(name, ifExists = true)))
+        .flatMap(r => r) match {
+        case ElasticSuccess(_)   => None
+        case ElasticFailure(err) => Some(s"'$name': ${err.message}")
+      }
+    }
+    if (failures.nonEmpty)
+      logger.error(
+        s"Temporary pipelines of index $indexName not deleted: ${failures.mkString("; ")}"
+      )
+    else if (names.nonEmpty)
+      logger.info(
+        s"Temporary pipelines ${names.map(p => s"'$p'").mkString(", ")} of index $indexName deleted"
+      )
+    failures
+  }
+
+  /** Story TF-4 (D7) -- after a failed migration, or a failed replacement, the temporary pipelines
+    * it created: deleted when no temporary index is left (`ifExists`; a failure is logged and
+    * named), kept and named when one is (it still names them), or when its existence is unknown.
+    * One RPC decides.
+    */
+  private def withoutTemporaryPipelines(
+    indexName: String,
+    tmpIndex: String,
+    tmpPipelines: Seq[String],
+    error: ElasticError
+  ): ElasticError =
+    if (tmpPipelines.isEmpty) error
+    else
+      ElasticResult
+        .attempt(api.indexExists(tmpIndex, pattern = false))
+        .flatMap(r => r) match {
+        case ElasticSuccess(false) =>
+          dropPipelines(indexName, tmpPipelines) match {
+            case Seq() => error
+            case failures =>
+              error.copy(message =
+                s"${error.message.trim} The temporary pipelines could not all be deleted: ${failures
+                  .mkString("; ")}."
+              )
+          }
+        case _ =>
+          val names = tmpPipelines.map(p => s"'$p'").mkString(", ")
+          error.copy(message =
+            s"${error.message.trim} The temporary pipelines $names are kept with the temporary index '$tmpIndex'."
+          )
+      }
+
+  /** Every FROM expression `select` READS, at any depth: its own sources -- which Elasticsearch
+    * reads as ONE expression, `a, b` and `logs_*,-logs_1` alike -- and the same for every WHERE
+    * subquery body, each branch of a UNION body included. (A derived table is refused before.)
+    * Quoted names arrive unquoted from the parser.
+    */
+  private def readExpressions(select: SingleSearch): Seq[Seq[String]] =
+    expressions(select)(s => Seq(s.sources))
+
+  /** The FROM expressions of the statement that fills a table. */
+  private def readBy(population: Insert): Seq[Seq[String]] = population.values match {
+    case Left(select: SingleSearch) => readExpressions(select)
+    case _                          => Nil
+  }
+
+  /** The FROM expressions of the statements of `select` that JOIN, their legs included. */
+  private def joinedExpressions(select: SingleSearch): Seq[Seq[String]] =
+    expressions(select) { s =>
+      val legs = s.from.joins.collect { case sj: StandardJoin => Seq(sj.source.name) }
+      if (legs.isEmpty) Nil else s.sources +: legs
+    }
+
+  private def expressions(
+    select: SingleSearch
+  )(of: SingleSearch => Seq[Seq[String]]): Seq[Seq[String]] =
+    of(select) ++ select.whereSubqueries.flatMap(_.query match {
+      case inner: SingleSearch => expressions(inner)(of)
+      case union: MultiSearch  => union.requests.flatMap(expressions(_)(of))
+      case _                   => Nil
+    })
+
+  /** Does the FROM expression `expression` read the index `indexName`, its exclusions read? */
+  private def readsIndex(expression: Seq[String], indexName: String): Boolean =
+    expression.contains(indexName) ||
+    IndicesApi.reads(
+      expression.flatMap(_.split(",")).map(_.trim).filter(_.nonEmpty),
+      indexName
+    )
+
+  /** Does one of the FROM expressions `readBy` read a row of the index `indexName`, by its name, a
+    * pattern or an alias? The rows of `indexName` it sees are counted, which asks what the
+    * statement itself does: the right to read, over the same names. `Left`: no answer, and the
+    * statement would have none either.
+    */
+  private def readsRowsOf(
+    readBy: Seq[Seq[String]],
+    indexName: String
+  ): Either[ElasticError, Boolean] =
+    readBy.distinct.foldLeft[Either[ElasticError, Boolean]](Right(false)) {
+      case (Right(false), expression) if !readsIndex(expression, indexName) =>
+        val rows = ElasticQuery(
+          s"""{"query":{"term":{"_index":{"value":"$indexName"}}}}""",
+          expression.flatMap(_.split(",")).map(_.trim).filter(_.nonEmpty)
+        )
+        ElasticResult.attempt(api.executeCount(rows)).flatMap(r => r) match {
+          case ElasticSuccess(Some(count)) => Right(count > 0d)
+          case ElasticSuccess(None) =>
+            Left(ElasticError(s"the rows of '${expression.mkString(",")}' could not be counted"))
+          case ElasticFailure(error) => Left(error)
+        }
+      case (Right(false), _) => Right(true)
+      case (told, _)         => told
+    }
+
+  private def selfReadRefusal(indexName: String, reason: Option[String] = None): ElasticError = {
+    val error = ElasticError(
+      // ASCII only: customer-facing, and the lint job sets no `-encoding`.
+      message = s"CREATE TABLE $indexName cannot select from itself" +
+        s"${reason.map(r => s": ${r.trim.stripSuffix(".")}").getOrElse("")}.",
+      statusCode = Some(400),
+      operation = Some("schema")
+    )
+    logger.error(s"❌ ${error.message}")
+    error
+  }
+
   /** The table a `CREATE TABLE` will create, VALIDATED, and -- `AS SELECT` -- the population
     * statement it will run, JUDGED ([[judgedPopulation]]) — the single place both CREATE routes get
     * their target and their population from, and, with [[withKeysChecked]], the only place either
-    * of them may be refused before the target is touched. What the judgement cannot see -- a WHERE
-    * subquery's own query and answer among it -- is raised after (see [[judgedPopulation]]), but
-    * where [[withKeysChecked]] runs the SELECT before any DDL (an aggregation into a template
-    * PRIMARY KEY, `IndicesApi.checksNullKeys`): there it is raised before the target is touched.
+    * of them is refused before anything is written. What the judgement cannot see -- a WHERE
+    * subquery's own query and answer among it -- is raised when the statement runs (see
+    * [[judgedPopulation]]).
     *
-    * 🔴 It is called BEFORE `replaceExistingIndex`'s `deleteIndex`, which is the whole point: this
-    * method writes nothing (schema reads, a parse, a resolve and a merge) and a refusal must not
-    * cost the user their index.
+    * It writes nothing (schema reads, a parse, a resolve and a merge), and is called before either
+    * route is entered.
     *
     * 🔴 The validation covers BOTH shapes — the AS-SELECT merge, whose scripts `CreateTable
     * .validate()` never looks at (`case Left(select) => select.validate()` validates the QUERY),
@@ -1129,55 +1973,26 @@ class TableExecutor(
     single: Option[SingleSearch],
     replacing: Boolean
   ): Either[ElasticError, (Table, Option[Insert])] = {
-    // 🔴 A self-referential CTAS must FAIL, and this guard is what keeps it failing now that the
-    // target table is built BEFORE `replaceExistingIndex` deletes the index. On `main`
-    // `CREATE OR REPLACE TABLE src AS SELECT c FROM src` failed -- after destroying `src`, because
-    // the delete invalidates the schema cache and the subsequent `GET /src` 404s. With the build
-    // hoisted above the delete it would instead find the schema, survive the delete, recreate an
-    // EMPTY index and answer 200 (`0 documents indexed`). Restoring the failure is the whole job.
-    //
-    // Every FROM the statement READS, at any depth: its own sources -- which Elasticsearch reads as
-    // ONE expression, `a, b` and `logs_*,-logs_1` alike -- every standard JOIN leg (`SELECT o.c
-    // FROM other o JOIN src s ON ...` empties `src` just as surely), and the same for every WHERE
-    // subquery body, each branch of a UNION body included: `... FROM other WHERE id IN (SELECT id
-    // FROM src)` reads `src` AFTER the OR REPLACE route has emptied it. (A derived table is refused
-    // before this method runs.) Quoted names arrive unquoted from the parser.
+    // A CTAS that reads its own target. One that REPLACES it may: its rows are built beside the
+    // target, which is deleted once they are all there (`replaceWithRows`). It is refused where
+    // that does not hold: a new table (there is nothing to read); a partitioned one, whose index is
+    // deleted before its rows are written; and a JOIN, which core cannot run.
     //
     // An expression reads the target when it names it exactly, or -- when the statement REPLACES
     // the target -- when it is a wildcard or comma-list expression that matches it by THE pattern
     // rule the schema cache and the remembered misses use (`IndicesApi.patternKeysReading`) and
-    // does not EXCLUDE it (`logs_*,-logs_1`). `CREATE OR REPLACE TABLE logs_1 AS SELECT ... FROM
-    // logs_*` would delete `logs_1` and refill it from the pattern without its own rows, behind a
-    // 200. The rule ignores exclusions, which is right for invalidation and too wide for a
-    // refusal, so the exclusion is read here, within the same expression. A CTAS into a NEW name
-    // the pattern matches destroys nothing and runs. Nothing is RESOLVED: an Elasticsearch ALIAS
-    // and a qualified reference spelled differently are UNCOVERED, deliberately -- reading them
-    // needs the round trip this check runs before, and each behaves as it does on `main`.
-    def readExpressions(s: SingleSearch): Seq[Seq[String]] =
-      (s.sources +: s.from.joins.collect { case sj: StandardJoin => Seq(sj.source.name) }) ++
-      s.whereSubqueries.flatMap(_.query match {
-        case inner: SingleSearch => readExpressions(inner)
-        case union: MultiSearch  => union.requests.flatMap(readExpressions)
-        case _                   => Nil
-      })
+    // does not EXCLUDE it (`logs_*,-logs_1`). The rule ignores exclusions, which is right for
+    // invalidation and too wide for a refusal, so the exclusion is read here, within the same
+    // expression. A CTAS into a NEW name the pattern matches destroys nothing and runs. Nothing is
+    // RESOLVED: an Elasticsearch ALIAS and a qualified reference spelled differently are UNCOVERED,
+    // deliberately -- reading them needs the round trip this check runs before.
     def readsTarget(expression: Seq[String]): Boolean =
-      expression.contains(indexName) || (replacing && {
-        val parts = expression.flatMap(_.split(",")).map(_.trim).filter(_.nonEmpty)
-        IndicesApi.patternKeysReading(Seq(parts.mkString(",")), indexName).nonEmpty &&
-        !parts.exists(p => p.startsWith("-") && IndicesApi.patternMatches(p.drop(1), indexName))
-      })
-    single
-      .filter(s => readExpressions(s).exists(readsTarget))
-      .foreach { _ =>
-        val error = ElasticError(
-          // ASCII only: customer-facing, and the lint job sets no `-encoding`.
-          message = s"CREATE TABLE $indexName cannot select from itself.",
-          statusCode = Some(400),
-          operation = Some("schema")
-        )
-        logger.error(s"❌ ${error.message}")
-        return Left(error)
-      }
+      expression.contains(indexName) || (replacing && readsIndex(expression, indexName))
+    val selfRead = single.exists(readExpressions(_).exists(readsTarget))
+    if (
+      (selfRead && (!replacing || create.partitioned)) ||
+      single.exists(joinedExpressions(_).exists(readsTarget))
+    ) return Left(selfReadRefusal(indexName))
 
     val (table, population): (Table, Option[Insert]) =
       single match {
@@ -1189,13 +2004,12 @@ class TableExecutor(
                   // 🔴 The refusals of the SELECT the population runs -- a TYPE refusal (`MAX(d)
                   // / 1000`, `d + d2`), a partition key or an `ARRAY_AGG` LIMIT over a list of
                   // indices, an invalid date literal, a list member that does not exist -- are
-                  // asked HERE, before the target is created or -- `OR REPLACE` -- the existing one
-                  // deleted: no type is refused when a statement is parsed (the lead's ruling of
-                  // 2026-10-05), so a refusal raised only when it runs loses the user's index and
-                  // puts nothing back. NOT a WHERE subquery's own refusals: describe's mode leaves
-                  // its body unresolved, so they still come after the delete or the create
-                  // (`judgedPopulation`) -- before both on `withKeysChecked`'s route, which runs
-                  // the SELECT first.
+                  // asked HERE, before the target is created or -- `OR REPLACE` -- a new one is built
+                  // beside it: no type is refused when a statement is parsed (the lead's ruling of
+                  // 2026-10-05), so a refusal raised only when it runs comes after a new table was
+                  // created. NOT a WHERE subquery's own refusals: describe's mode leaves its body
+                  // unresolved, so they come when the statement runs (`judgedPopulation`) -- before
+                  // anything is created on `withKeysChecked`'s route, which runs the SELECT first.
                   val insert: Insert = judgedPopulation(indexName, single) match {
                     case Right(statement) => statement
                     case Left(error)      => return Left(error)
@@ -1260,7 +2074,9 @@ class TableExecutor(
             operation = Some("ddl")
           )
         )
-      case Right(_) => Right((table, population))
+      // the partition key a SELECT copies from its source: the rows go to `<t>-<date>`
+      case Right(_) if selfRead && table.partitionBy.isDefined => Left(selfReadRefusal(indexName))
+      case Right(_)                                            => Right((table, population))
     }
   }
 
@@ -1277,22 +2093,20 @@ class TableExecutor(
     *
     * Before, a second derivation stood here -- the SELECT validated against its FIRST source's
     * schema alone -- so a refusal only the run raised (over `a,b`, an invalid date literal, a
-    * missing list member) came after `OR REPLACE` had deleted the target.
+    * missing list member) came once the target was touched.
     *
-    * Still raised AFTER `OR REPLACE`'s delete, or after a plain CTAS's create (whose index no
-    * failure removes, `createNonExistentIndex`) -- but on the route [[withKeysChecked]] takes (an
-    * aggregation into a template PRIMARY KEY, `IndicesApi.checksNullKeys`), which runs the SELECT,
-    * its WHERE subqueries included, before any DDL: there every item below but Elasticsearch's
-    * errors while copying is raised before the target is touched:
+    * Still raised when the statement runs, so AFTER a plain CTAS's create (whose index no failure
+    * removes, `createNonExistentIndex`); an `OR REPLACE` then leaves its target as it was
+    * ([[replaceWithRows]]). But on the route [[withKeysChecked]] takes (an aggregation into a
+    * template PRIMARY KEY, `IndicesApi.checksNullKeys`), which runs the SELECT, its WHERE
+    * subqueries included, before any DDL: there every item below but Elasticsearch's errors while
+    * copying is raised before anything is created:
     *   - a WHERE subquery's own refusals. Describe's mode never resolves its body
     *     (`SubqueryResolver.resolveOne`, `case None if !executes`), so the body's resolve refusals
     *     (a type, a date literal: the inner search's own resolve, surfaced by
     *     `SubqueryResolver.run`), `SubqueryResolver.bounded`'s LIMIT/OFFSET window beyond
     *     `MaxTerms` (decided without executing) and the refusals of its answer (too many values; a
-    *     scalar subquery's several rows or multi-valued cell) come only when phase one executes.
-    *     MEASURED on Elasticsearch 8.18.3 for a type, a date literal, a window and a multi-valued
-    *     cell: each refused 400 (the first three before any search), the target left empty -- as
-    *     before this judgement existed;
+    *     scalar subquery's several rows or multi-valued cell) come only when phase one executes;
     *   - a client module's translation refusal (Elasticsearch 6);
     *   - Elasticsearch's own errors on the query or while copying.
     */
@@ -1344,57 +2158,14 @@ class TableExecutor(
     // index does not exist, proceed with creation
     logger.info(s"✅ Creating index $indexName.")
     // built and validated by `ctasTargetTable`, before this route -- or `replaceExistingIndex`'s
-    // delete -- was entered
-    var table: Table = validatedTable
-
-    // create index pipeline(s) if needed
-    table.defaultPipeline match {
-      case pipeline if pipeline.processors.nonEmpty =>
-        createIndexPipeline(
-          indexName,
-          CreatePipeline(
-            pipeline.name,
-            pipeline.pipelineType,
-            ifNotExists = true,
-            orReplace = false,
-            pipeline.processors
-          )
-        ) match {
-          case ElasticSuccess(_) =>
-            table = table.setDefaultPipelineName(pipelineName = pipeline.name)
-          case ElasticFailure(elasticError) =>
-            return Future.successful(
-              ElasticFailure(
-                elasticError.copy(operation = Some("schema"))
-              )
-            )
-        }
-      case _ =>
+    // delete -- was entered; its pipelines are created first, if it declares any
+    val pipelines = declaredPipelines(validatedTable)
+    installPipelines(indexName, pipelines) match {
+      case ElasticFailure(elasticError) =>
+        return Future.successful(ElasticFailure(elasticError.copy(operation = Some("schema"))))
+      case ElasticSuccess(_) =>
     }
-
-    table.finalPipeline match {
-      case pipeline if pipeline.processors.nonEmpty =>
-        createIndexPipeline(
-          indexName,
-          CreatePipeline(
-            pipeline.name,
-            pipeline.pipelineType,
-            ifNotExists = true,
-            orReplace = false,
-            pipeline.processors
-          )
-        ) match {
-          case ElasticSuccess(_) =>
-            table = table.setFinalPipelineName(pipelineName = pipeline.name)
-          case ElasticFailure(elasticError) =>
-            return Future.successful(
-              ElasticFailure(
-                elasticError.copy(operation = Some("schema"))
-              )
-            )
-        }
-      case _ =>
-    }
+    val table: Table = running(validatedTable, pipelines)
 
     // create index / template
     createIndexOrTemplate(table, partitioned = partitioned) match {
@@ -1631,7 +2402,21 @@ class TableExecutor(
 
     val settingsUpdate =
       if (diff.settings.nonEmpty)
-        api.updateSettings(indexName, updated.indexSettings)
+        api.updateSettings(
+          indexName,
+          // the settings the statement changes alone: Elasticsearch refuses an update that names the
+          // number of shards, or a setting it generates. A null resets the one it drops
+          updated
+            .copy(settings =
+              diff.settings
+                .foldLeft(sql.ObjectValue.empty) {
+                  case (changed, SettingSet(key, value)) => changed.set(key, value)
+                  case (changed, SettingRemoved(key))    => changed.set(key, sql.Null)
+                }
+                .value
+            )
+            .indexSettings
+        )
       else ElasticSuccess(true)
 
     val aliasUpdate =
@@ -1701,7 +2486,7 @@ class TableExecutor(
   ): Either[ElasticError, Boolean] = {
 
     // create temporary index name
-    val tmpIndex = s"${indexName}_tmp_${System.currentTimeMillis()}"
+    val tmpIndex = IndexMigration.temporaryName(indexName)
 
     // handle all steps for migration
     var steps = collection.mutable.Seq[() => Either[ElasticError, Boolean]]()
@@ -1737,8 +2522,8 @@ class TableExecutor(
       case Some(pipelineName) =>
         updatingSchema = updatingSchema.setDefaultPipelineName(pipelineName)
         // 🔴 The rewrite is installed only when it is the pipeline the setting is restored to.
-        // `newSchema` carries the loaded table's settings, so a pipeline renamed in the same
-        // statement is not the one the index ends on: writing the rewrite to it would leave the
+        // `newSchema` carries the loaded table's pipelines, so one renamed in the same statement
+        // is not the one the index ends on: writing the rewrite to it would leave the
         // declared change off the index. That case writes the declaration, as before.
         val rewritten =
           defaultPipelineRewrite.filter(_.written.name == newSchema.defaultPipeline.name)
@@ -1863,15 +2648,11 @@ class TableExecutor(
           // merged, its computed columns already re-derived, and only `indexSettings` is read
           // here -- a second `merge` would parse and render every one of them again. The restore
           // of a failed migration runs this same step.
-          val schema = updatingSchema.mergeSettings(alterTableSettings)
-          api
-            .updateSettings(
-              indexName,
-              schema
-                .copy(settings = schema.settings - "number_of_shards" - "number_of_replicas")
-                .indexSettings
-            )
-            .toEither
+          // 🔴 The pipelines alone: the index was created with every other setting, and an update
+          // refuses those that are final (`sort.*`), once the documents are migrated.
+          val pipelines =
+            updatingSchema.copy(settings = ListMap.empty).mergeSettings(alterTableSettings)
+          api.updateSettings(indexName, pipelines.indexSettings).toEither
         } else Right(true)
       }
 
@@ -1911,44 +2692,10 @@ class TableExecutor(
       }
     }
 
-    /* Story TF-4 (D7) -- after a failed migration, the temporary pipelines it created: deleted
-     * when no temporary index is left (`ifExists`; a failure is logged and named), kept and named
-     * when one is (it still names them), or when its existence is unknown. One RPC decides. */
-    def afterFailedMigration(error: ElasticError): ElasticError =
-      if (tmpPipelines.isEmpty) error
-      else {
-        val names = tmpPipelines.map(p => s"'$p'").mkString(", ")
-        scala.util.Try(api.indexExists(tmpIndex, pattern = false)) match {
-          case scala.util.Success(ElasticSuccess(false)) =>
-            val failures = dropTmpPipelines.zip(tmpPipelines).flatMap { case (drop, name) =>
-              scala.util.Try(drop()) match {
-                case scala.util.Success(Right(_))  => None
-                case scala.util.Success(Left(err)) => Some(s"'$name': ${err.message}")
-                case scala.util.Failure(t)         => Some(s"'$name': ${t.getMessage}")
-              }
-            }
-            if (failures.isEmpty) {
-              logger.info(s"Temporary pipelines $names of index $indexName deleted")
-              error
-            } else {
-              logger.error(
-                s"Temporary pipelines of index $indexName not deleted: ${failures.mkString("; ")}"
-              )
-              error.copy(message =
-                s"${error.message.trim} The temporary pipelines could not all be deleted: ${failures
-                  .mkString("; ")}."
-              )
-            }
-          case _ =>
-            error.copy(message =
-              s"${error.message.trim} The temporary pipelines $names are kept with the temporary index '$tmpIndex'."
-            )
-        }
-      }
-
     run(steps) match {
-      case Left(error) => Left(afterFailedMigration(error))
-      case Right(_)    =>
+      case Left(error) =>
+        Left(withoutTemporaryPipelines(indexName, tmpIndex, tmpPipelines, error))
+      case Right(_) =>
         // A step fails in two ways, and both restore: it THROWS (the exception then propagates),
         // or it answers an error RESULT -- a pipeline Elasticsearch refuses (a `split` or a `join`
         // written without its `separator` answers 400) -- which is returned as it was. The error
@@ -2056,7 +2803,7 @@ class TableExecutor(
           (Some(NoPipeline), () => Right(true))
         case Some(processors) =>
           val tmpDefaultPipeline =
-            s"${tmpIndexName}_ddl_${oldPipeline.pipelineType.name.toLowerCase}_pipeline"
+            IndexMigration.temporaryPipelineName(tmpIndexName, oldPipeline.pipelineType)
           logger.warn(
             s"⚠️ Default ingesting pipeline ${oldPipeline.name} for index $indexName has been updated. Creating a temporary pipeline $tmpDefaultPipeline that will be used for reindex."
           )

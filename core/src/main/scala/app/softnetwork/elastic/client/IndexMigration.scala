@@ -17,9 +17,11 @@
 package app.softnetwork.elastic.client
 
 import app.softnetwork.elastic.client.result.ElasticError
-import app.softnetwork.elastic.sql.schema.TableAlias
+import app.softnetwork.elastic.sql.schema.{IngestPipelineType, Schema, TableAlias}
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
+
+import java.util.UUID
 
 import scala.jdk.CollectionConverters._
 
@@ -94,6 +96,216 @@ private[client] object RollbackOutcome {
 private[client] object IndexMigration {
   import RollbackOutcome._
 
+  /** The longest index name Elasticsearch accepts, in bytes. */
+  private val MaxNameBytes = 255
+
+  /** The name of the temporary index built beside `index`: `<index>~tmp~<8 hex>`, or `tmp~<8 hex>`
+    * when that would be longer than Elasticsearch accepts.
+    *
+    * Elasticsearch takes `~` in the name of an index, and a URL carries it as it is. The names of
+    * the indices of one application are parted by `_`, `-` or `.`: a pattern or an index template
+    * on them (`logs_*`) never matches the temporary index of `logs`.
+    */
+  def temporaryName(index: String): String = {
+    val short = s"tmp~${UUID.randomUUID().toString.take(8)}"
+    val name = s"$index~$short"
+    if (name.getBytes("UTF-8").length <= MaxNameBytes) name else short
+  }
+
+  /** [[temporaryName]] for an index filled by a statement that reads `readBy` (its FROM
+    * expressions): a name none of them reads, so the statement never reads the rows it writes;
+    * `None` when a pattern (`*`) reads every name.
+    *
+    * @param hidden
+    *   the index is hidden (`index.hidden`) while it is filled: Elasticsearch leaves it out of a
+    *   pattern, unless the pattern and the name both start with a dot
+    */
+  def temporaryName(index: String, readBy: Seq[String], hidden: Boolean): Option[String] = {
+    val name = temporaryName(index)
+    Seq(name, name.substring(name.lastIndexOf("tmp~"))).find(!reads(readBy, _, hidden))
+  }
+
+  /** Does one of the FROM expressions `readBy` read the index `name`, `hidden` or not? */
+  def reads(readBy: Seq[String], name: String, hidden: Boolean): Boolean =
+    readBy.exists { expression =>
+      val parts = expression.split(",").map(_.trim).toList
+      IndicesApi.reads(
+        if (hidden)
+          parts.filter(p => p.startsWith("-") || (p.startsWith(".") && name.startsWith(".")))
+        else parts,
+        name
+      )
+    }
+
+  /** The name of an ingest pipeline of the temporary index `tempIndex`: a pipeline's name takes no
+    * `~` ([[ElasticClientHelpers.validatePipelineName]]).
+    */
+  def temporaryPipelineName(tempIndex: String, pipelineType: IngestPipelineType): String =
+    s"${tempIndex.replace('~', '_')}_ddl_${pipelineType.name.toLowerCase}_pipeline"
+
+  /** What makes an index read-only for writes, its metadata still open to change: the state
+    * `_clone` asks of the index it clones.
+    */
+  val WriteBlock: String = """{"index":{"blocks":{"write":true}}}"""
+
+  /** What a new index already is: a change that tells whether the user may change a setting. */
+  val NoWriteBlock: String = """{"index":{"blocks":{"write":false}}}"""
+
+  /** What leaves an index out of a pattern (Elasticsearch 7.7). */
+  val Hidden: String = """{"index":{"hidden":true}}"""
+
+  /** The body of the `_clone` that puts the temporary index under the name of the table: every
+    * setting the clone takes from the temporary index and the table does not have is reset, and
+    * what a clone does not copy (the replicas, the aliases) is given.
+    *
+    * @param definition
+    *   the table: its settings (its pipelines included) and aliases
+    * @param built
+    *   the temporary index as Elasticsearch created it, the defaults of the cluster and of an index
+    *   template included; an alias it had and the table does not declare comes from a template
+    *   (`{index}` in its name is the name of the index), and an alias of the table wins over it
+    * @param hidden
+    *   the temporary index is hidden
+    */
+  def cloneBody(
+    index: String,
+    definition: IndexBackup,
+    built: Schema,
+    hidden: Boolean
+  ): String = {
+    val own = mapper.readTree(definition.settings).path("index")
+    val actual = built.indexSettings.path("index")
+    val body = mapper.createObjectNode()
+    val settings = body.putObject("settings")
+    def give(key: String, value: JsonNode): Unit = {
+      settings.set[JsonNode](
+        s"index.$key",
+        if (value.isMissingNode) mapper.getNodeFactory.nullNode() else value
+      )
+      ()
+    }
+    give("blocks.write", own.path("blocks").path("write"))
+    if (hidden) give("hidden", own.path("hidden"))
+    Seq("number_of_replicas", "auto_expand_replicas")
+      .filter(actual.has(_))
+      .foreach(key => give(key, actual.path(key)))
+    (pipelineSettings :+ RefreshInterval)
+      .filter(own.has(_))
+      .foreach(key => give(key, own.path(key)))
+    val aliases =
+      (built.indexAliases.map(a => a.copy(alias = a.alias.replace(built.name, index))) ++
+        definition.aliases).map(a => a.alias -> a.node).toMap
+    if (aliases.nonEmpty) {
+      val node = body.putObject("aliases")
+      aliases.foreach { case (name, alias) =>
+        node.set[JsonNode](name, alias)
+        ()
+      }
+    }
+    mapper.writeValueAsString(body)
+  }
+
+  private def text(e: ElasticError): String = e.message.trim.stripSuffix(".")
+
+  /** The setting a temporary index does not take from its table: its rows must be seen by the
+    * search that copies them, and a user may not hold the right to refresh an index.
+    */
+  val RefreshInterval: String = "refresh_interval"
+
+  /** Is `interval` one Elasticsearch takes for sure? Any other goes to the temporary index, so that
+    * Elasticsearch judges it before the table is deleted.
+    */
+  def knownInterval(interval: Any): Boolean =
+    String.valueOf(interval).matches("-1|0|[0-9]{1,9}(ms|s|m|h|d)")
+
+  /** Why a table cannot be replaced by a user who may not change a setting (the `manage`
+    * privilege), or `None`. Its rows are then copied to the new table, which is created as it
+    * stays: a default pipeline is left out of the copy (`dest.pipeline`), a final one is not, and
+    * the values that `_source` leaves out are lost.
+    *
+    * @param tempMapping
+    *   the mapping of the temporary index, which the rows are copied from
+    */
+  def copyRefusal(
+    index: String,
+    definition: IndexBackup,
+    tempMapping: String,
+    denied: ElasticError
+  ): Option[ElasticError] = {
+    val reason =
+      if (runsFinalPipeline(definition.settings))
+        Some("its final pipeline would run on them a second time")
+      else
+        sourceRefusal(index, tempMapping, tempMapping)
+          .map(_ => "the values its _source leaves out would be lost")
+    reason.map(why =>
+      denied.copy(message =
+        s"${text(denied)}. CREATE OR REPLACE TABLE needs the 'manage' privilege on the indices " +
+        s"'$index~tmp~*' to replace this table: without it the new rows are copied to '$index', " +
+        s"and $why"
+      )
+    )
+  }
+
+  /** Does an index with these settings run a default pipeline? */
+  def runsDefaultPipeline(settings: String): Boolean = runs(settings, "default_pipeline")
+
+  /** Does an index with these settings run a final pipeline? */
+  def runsFinalPipeline(settings: String): Boolean = runs(settings, "final_pipeline")
+
+  private def runs(settings: String, key: String): Boolean = {
+    val root = mapper.readTree(settings)
+    val pipeline = Option(root.get("index")).getOrElse(root).path(key).asText("")
+    pipeline.nonEmpty && pipeline != NoPipeline
+  }
+
+  /** Why the temporary index is kept once `index` holds its documents: Elasticsearch never said the
+    * copy was complete, they were only counted.
+    */
+  def onlyCounted(index: String): ElasticError =
+    ElasticError(
+      s"the answer of the copy to index '$index' was lost and its documents were only counted"
+    )
+
+  /** Why a temporary index is kept after a deletion of `index` that failed while `index` is still
+    * there.
+    */
+  def mayStillBeDeleted(index: String): ElasticError =
+    ElasticError(s"the deletion of index '$index' failed and may still take effect")
+
+  /** The error of a table's replacement that failed once the table was deleted: `cause`, then where
+    * the new rows are, with the reason of the second way when both failed. 500: nothing the
+    * statement holds is wrong.
+    */
+  def replacementError(
+    index: String,
+    tempIndex: String,
+    cause: ElasticError,
+    reason: Option[ElasticError]
+  ): ElasticError =
+    cause.copy(
+      message =
+        s"${text(cause)}. Index '$index' was deleted and its new rows could not be put in its place" +
+        s"${reason.map(r => s": ${text(r)}").getOrElse("")}; they are kept in index '$tempIndex'.",
+      statusCode = Some(500)
+    )
+
+  /** The error of a table's replacement whose deletion failed and whose table could not be looked
+    * up: nothing more is deleted.
+    */
+  def undecidedError(
+    index: String,
+    tempIndex: String,
+    cause: ElasticError,
+    reason: ElasticError
+  ): ElasticError =
+    cause.copy(
+      message = s"${text(cause)}. Whether index '$index' was deleted is unknown: ${text(
+        reason
+      )}; its new rows are kept in index '$tempIndex'.",
+      statusCode = Some(500)
+    )
+
   /** The error of a failed migration: the cause, then ONE sentence saying where the documents are.
     * Unchanged and Restored keep the cause's status; any other outcome answers 500.
     */
@@ -103,7 +315,6 @@ private[client] object IndexMigration {
     cause: ElasticError,
     outcome: RollbackOutcome
   ): ElasticError = {
-    def text(e: ElasticError): String = e.message.trim.stripSuffix(".")
     def kept(tempLeft: Option[ElasticError]): String =
       tempLeft.map(e => s"; the temporary index '$tempIndex' was kept: ${text(e)}").getOrElse("")
     val (state, status) = outcome match {

@@ -937,6 +937,8 @@ def reindex(
 - Source and target must be different
 - Both indices must exist (404 if not found)
 
+**Long copies:** a copy longer than the client's socket timeout (`elastic.socket-timeout`) fails without an HTTP status while Elasticsearch goes on copying: raise the timeout, or count the target before you run it again. The copies `updateMapping`, `ALTER TABLE` and `CREATE OR REPLACE TABLE` make are waited for: see [Mappings](mappings.md).
+
 **Examples:**
 
 ```scala

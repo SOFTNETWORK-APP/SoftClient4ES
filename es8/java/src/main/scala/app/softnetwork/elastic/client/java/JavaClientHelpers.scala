@@ -17,7 +17,7 @@
 package app.softnetwork.elastic.client.java
 
 import app.softnetwork.elastic.client.{ElasticClientHelpers, ShardFailures}
-import app.softnetwork.elastic.client.result.{ElasticError, ElasticResult}
+import app.softnetwork.elastic.client.result.{ElasticError, ElasticFailure, ElasticResult}
 import app.softnetwork.elastic.sql.serialization.JacksonConfig
 import com.fasterxml.jackson.databind.JsonNode
 
@@ -240,6 +240,41 @@ trait JavaClientHelpers extends ElasticClientHelpers with JavaClientConversion {
   ): ElasticResult[Boolean] = {
     executeJavaAction[Resp, Boolean](operation, index, retryable)(action)(acknowledgedExtractor)
   }
+
+  /** `PUT <endpoint>` by the low-level client: the JSON `body` goes as it is, where a typed request
+    * rebuilds it from the fields it reads and drops its nulls, which reset a setting.
+    *
+    * @param acknowledged
+    *   reads the answer
+    */
+  private[client] def executeJavaPutAction(
+    operation: String,
+    index: String,
+    endpoint: String,
+    body: String
+  )(acknowledged: JsonNode => Boolean): ElasticResult[Boolean] =
+    executeJavaBooleanAction(operation, Some(index), retryable = false) {
+      val request = new org.elasticsearch.client.Request("PUT", endpoint)
+      request.setJsonEntity(body)
+      apply()._transport() match {
+        case transport: co.elastic.clients.transport.rest_client.RestClientTransport =>
+          transport.restClient().performRequest(request)
+        case other =>
+          throw new IllegalStateException(s"no low-level client in ${other.getClass.getName}")
+      }
+    }(response =>
+      acknowledged(JacksonConfig.objectMapper.readTree(response.getEntity.getContent))
+    ) match {
+      // a refusal comes as the low-level client's exception: its status is read from it
+      case ElasticFailure(error) =>
+        ElasticFailure(
+          error.copy(statusCode = error.statusCode.orElse(error.cause.flatMap(statusOf)))
+        )
+      case success => success
+    }
+
+  private[client] def holdsNull(node: JsonNode): Boolean =
+    node.isNull || node.elements().asScala.exists(holdsNull)
 
   //format:off
   /** Variant to execute an action and extract a specific field from the response.

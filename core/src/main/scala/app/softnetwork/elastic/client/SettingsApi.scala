@@ -22,6 +22,7 @@ import app.softnetwork.elastic.client.result.{
   ElasticResult,
   ElasticSuccess
 }
+import app.softnetwork.elastic.schema.IndexSettings
 import com.google.gson.JsonParser
 
 import scala.jdk.CollectionConverters._
@@ -216,7 +217,8 @@ trait SettingsApi { _: IndicesApi =>
     }
   }
 
-  /** Load the settings of an index.
+  /** Load the settings of an index, as a table's are read (`IndexSettings.read`): a setting reset
+    * by a clone, and the traces of the clone, are left out.
     * @param index
     *   - the name of the index to load the settings for
     * @return
@@ -252,7 +254,7 @@ trait SettingsApi { _: IndicesApi =>
               .getAsJsonObject(index)
               .getAsJsonObject("settings")
               .getAsJsonObject("index")
-            ElasticSuccess(settingsObj.toString)
+            ElasticSuccess(IndexSettings.read(settingsObj.toString))
           } else {
             val message = s"Index '$index' not found in the loaded settings."
             logger.error(s"❌ $message")

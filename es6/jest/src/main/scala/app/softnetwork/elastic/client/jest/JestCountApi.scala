@@ -37,14 +37,17 @@ trait JestCountApi extends CountApi with JestClientHelpers { _: JestClientCompan
       operation = "count",
       index = Some(query.indices.mkString(","))
     ) {
-      val count = new Count.Builder().query(query.query)
+      val count = new Count.Builder().query(s"""{"query":${countedQuery(query)}}""")
       import query._
       for (indice <- indices) count.addIndex(indice)
       for (t      <- types) count.addType(t)
       count.build()
     } { result =>
       if (result.isSucceeded) {
-        Some(result.getCount)
+        completeCount(
+          result.getCount,
+          result.getJsonObject.getAsJsonObject("_shards").get("failed").getAsInt
+        )
       } else {
         None
       }
@@ -62,13 +65,16 @@ trait JestCountApi extends CountApi with JestClientHelpers { _: JestClientCompan
       index = Some(elasticQuery.indices.mkString(","))
     ) {
       import elasticQuery._
-      val count = new Count.Builder().query(query)
+      val count = new Count.Builder().query(s"""{"query":${countedQuery(elasticQuery)}}""")
       for (indice <- indices) count.addIndex(indice)
       for (t      <- types) count.addType(t)
       count.build()
     } { result =>
       if (result.isSucceeded) {
-        Some(result.getCount)
+        completeCount(
+          result.getCount,
+          result.getJsonObject.getAsJsonObject("_shards").get("failed").getAsInt
+        )
       } else {
         None
       }

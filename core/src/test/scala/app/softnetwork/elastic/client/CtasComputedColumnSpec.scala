@@ -17,6 +17,7 @@
 package app.softnetwork.elastic.client
 
 import akka.actor.ActorSystem
+import app.softnetwork.elastic.client.bulk.BulkResult
 import app.softnetwork.elastic.client.result._
 import app.softnetwork.elastic.licensing.LogbackCapture
 import app.softnetwork.elastic.sql.parser.Parser
@@ -104,6 +105,12 @@ class CtasComputedColumnSpec
     val indicesCreated = new AtomicInteger(0)
     val indicesDeleted = new AtomicInteger(0)
 
+    /** What reached Elasticsearch and wrote, in order, temporary names as `~tmp~X`. */
+    @volatile var writes: List[String] = Nil
+
+    protected def wrote(request: String): Unit =
+      synchronized { writes = writes :+ IndexCluster.normalise(request) }
+
     override protected def logger: Logger = LoggerFactory.getLogger(getClass)
 
     override private[client] def executeCreatePipeline(
@@ -121,11 +128,13 @@ class CtasComputedColumnSpec
       aliases: Seq[TableAlias]
     ): ElasticResult[Boolean] = {
       indicesCreated.incrementAndGet()
+      wrote(s"create($index)")
       ElasticResult.success(true)
     }
 
     override private[client] def executeDeleteIndex(index: String): ElasticResult[Boolean] = {
       indicesDeleted.incrementAndGet()
+      wrote(s"delete($index)")
       ElasticResult.success(true)
     }
 
@@ -145,10 +154,35 @@ class CtasComputedColumnSpec
       scala.concurrent.Future.successful(ElasticResult.success(DmlResult(inserted = 1L)))
   }
 
-  /** The same client, for the `OR REPLACE` route: the target index already exists. */
-  private class ExistingTargetClient extends CountingClient {
+  /** The same client, for the `OR REPLACE` route: the target index already exists, and its new rows
+    * are built beside it.
+    */
+  private class ExistingTargetClient(existing: String = "t2")
+      extends CountingClient
+      with ReplacementStub {
     override private[client] def executeIndexExists(index: String): ElasticResult[Boolean] =
-      ElasticResult.success(index == "t2")
+      ElasticResult.success(index == existing)
+
+    override private[client] def populate(
+      index: String,
+      insert: app.softnetwork.elastic.sql.query.Insert,
+      checked: Option[Array[String]],
+      built: Schema
+    )(implicit
+      system: ActorSystem
+    ): scala.concurrent.Future[ElasticResult[BulkResult]] = {
+      wrote(s"populate($index)")
+      scala.concurrent.Future.successful(ElasticResult.success(ReplacementStub.written(index)))
+    }
+
+    override private[client] def executeCloneIndex(
+      source: String,
+      target: String,
+      body: String
+    ): ElasticResult[Boolean] = {
+      wrote(s"clone($source, $target)")
+      ElasticResult.success(true)
+    }
   }
 
   private def seeded[C <: CountingClient](client: C, schema: Schema = src): C = {
@@ -180,11 +214,10 @@ class CtasComputedColumnSpec
   }
 
   it should "reject it on the OR REPLACE route WITHOUT deleting the existing index" in {
-    // 🔴 B-1, and the reason the validation was hoisted out of `createNonExistentIndex`:
-    // `replaceExistingIndex` DELETES the target first and only then delegates. A rejection raised
-    // downstream of that destroys the user's index and puts nothing back — measured, on a
-    // statement that succeeded before this rule existed. The delete counter is the assertion that
-    // says so; the message alone cannot.
+    // 🔴 B-1, and the reason the validation was hoisted out of `createNonExistentIndex`: a
+    // rejection raised once the target is deleted destroys the user's index and puts nothing back
+    // — measured, on a statement that succeeded before this rule existed. The delete counter is the
+    // assertion that says so; the message alone cannot.
     val client = seeded(new ExistingTargetClient)
     assertComputedColumnRejection(
       client.run(s"CREATE OR REPLACE TABLE t2 AS $rejected").futureValue
@@ -211,42 +244,55 @@ class CtasComputedColumnSpec
     }
   }
 
-  it should "still create it on the OR REPLACE route, deleting exactly once" in {
+  it should "still create it on the OR REPLACE route, deleting it once its rows are built" in {
     val client = seeded(new ExistingTargetClient)
     client.run("CREATE OR REPLACE TABLE t2 AS SELECT c FROM src").futureValue shouldBe a[
       ElasticSuccess[_]
     ]
-    client.indicesDeleted.get() shouldBe 1
-    client.indicesCreated.get() shouldBe 1
+    client.writes shouldBe List(
+      "create(t2~tmp~X)",
+      "populate(t2~tmp~X)",
+      "delete(t2)",
+      "clone(t2~tmp~X, t2)",
+      "delete(t2~tmp~X)"
+    )
   }
 
-  /** 🔴 C-1, a defect the HOIST itself introduced: with the target table built before the delete,
-    * `CREATE OR REPLACE TABLE src AS SELECT c FROM src` stopped failing — it deleted `src`,
-    * recreated it EMPTY and answered 200 (`0 documents indexed`). It failed on `main` (after
-    * destroying the index) and it must keep failing; that is the whole point of the guard.
+  /** 🔴 C-1. A table may be replaced by its own rows, transformed: they are read, and the new ones
+    * written beside it, before it is deleted. Refused until then: the table was deleted first, and
+    * the statement read an empty one.
     */
-  "a CTAS that selects from itself" should "fail, without deleting the index" in {
-    val client = new CountingClient {
-      override private[client] def executeIndexExists(index: String): ElasticResult[Boolean] =
-        ElasticResult.success(index == "src")
-    }
+  "a CREATE OR REPLACE that selects from the table it replaces" should "read it before it is deleted" in {
+    val client = new ExistingTargetClient("src")
     client.updateSchema("src", src)
-    client.run("CREATE OR REPLACE TABLE src AS SELECT c FROM src").futureValue match {
+    client.run("CREATE OR REPLACE TABLE src AS SELECT c FROM src").futureValue shouldBe a[
+      ElasticSuccess[_]
+    ]
+    client.writes shouldBe List(
+      "create(src~tmp~X)",
+      "populate(src~tmp~X)",
+      "delete(src)",
+      "clone(src~tmp~X, src)",
+      "delete(src~tmp~X)"
+    )
+  }
+
+  "a CTAS that selects from itself" should "be refused when it creates a new table" in {
+    val client = new CountingClient
+    client.updateSchema("src", src)
+    client.run("CREATE TABLE src AS SELECT c FROM src").futureValue match {
       case ElasticFailure(error) =>
         error.message shouldBe "CREATE TABLE src cannot select from itself."
         error.statusCode shouldBe Some(400)
         error.operation shouldBe Some("schema")
       case other => fail(s"expected a 400, got $other")
     }
-    withClue("the self-referential statement must not have destroyed the index: ") {
-      client.indicesDeleted.get() shouldBe 0
-    }
-    client.indicesCreated.get() shouldBe 0
+    client.writes shouldBe Nil
   }
 
   /** The target named ONLY as a JOIN leg empties the index just as surely, and `SingleSearch
-    * .sources` is `from.tables` alone — it does not see a join. Measured: without the join half of
-    * the guard this statement deletes `src`, recreates it and answers 200 on an empty index.
+    * .sources` is `from.tables` alone — it does not see a join. Core cannot run a JOIN, so the
+    * guard stays there.
     */
   it should "be refused when the target is only a JOIN leg" in {
     val client = new CountingClient {

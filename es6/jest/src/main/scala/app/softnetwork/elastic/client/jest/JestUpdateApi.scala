@@ -50,7 +50,7 @@ trait JestUpdateApi extends UpdateApi with JestClientHelpers {
         if (upsert)
           docAsUpsert(source)
         else
-          source
+          s"""{"doc":$source}"""
       )
         .index(index)
         .`type`("_doc")
@@ -75,7 +75,7 @@ trait JestUpdateApi extends UpdateApi with JestClientHelpers {
         if (upsert)
           docAsUpsert(source)
         else
-          source
+          s"""{"doc":$source}"""
       )
         .index(index)
         .`type`("_doc")

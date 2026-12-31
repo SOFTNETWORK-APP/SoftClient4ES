@@ -137,6 +137,20 @@ object ElasticsearchVersion {
     isAtLeast(version, 7, 6)
   }
 
+  /** Check if an index can be cloned, `PUT <index>/_clone/<target>` (ES >= 7.4): a table's new rows
+    * are put under its name without copying them. Below, only a reindex can.
+    */
+  def supportsClone(version: String): Boolean = {
+    isAtLeast(version, 7, 4)
+  }
+
+  /** Check if an index can be hidden, `index.hidden` (ES >= 7.7): a pattern (`sales_*`) then skips
+    * it. Below, the setting does not exist and a create request holding it is refused.
+    */
+  def supportsHiddenIndices(version: String): Boolean = {
+    isAtLeast(version, 7, 7)
+  }
+
   /** Check if Data Streams are supported (ES >= 7.9)
     */
   def supportsDataStreams(version: String): Boolean = {
