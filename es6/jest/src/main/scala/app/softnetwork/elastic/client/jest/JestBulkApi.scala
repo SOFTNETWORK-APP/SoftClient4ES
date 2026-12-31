@@ -147,37 +147,29 @@ trait JestBulkApi extends BulkApi {
       }
     }
 
-    // process failed items
-    val failedItems = result.getFailedItems.asScala.toSeq.map { item =>
-      val itemIndex = Option(item.index).getOrElse("unknown_index")
-      val itemId = Option(item.id).getOrElse("unknown_id")
-
-      val bulkError = parseJestError(item.error, item.status)
-
-      Left(
-        FailedDocument(
-          id = itemId,
-          index = itemIndex,
-          document = originalBatch
-            .find(o => o.id.contains(itemId) && o.index == itemIndex)
-            .map(_.document)
-            .getOrElse("{}"),
-          error = bulkError,
-          retryable = bulkError.isRetryable
-        )
-      )
-    }
-
-    // process successful items
-    val items =
-      result.getItems.asScala.toSeq.filter(i => i.error == null || i.error.trim.isEmpty).map {
-        item =>
-          //val itemIndex = Option(item.index).getOrElse("unknown_index")
-          //val itemId = Option(item.id).getOrElse("unknown_id")
+    val results: Seq[Either[FailedDocument, SuccessfulDocument]] =
+      result.getItems.asScala.toSeq.zipWithIndex.map { case (item, position) =>
+        if (item.error == null || item.error.trim.isEmpty)
           Right(SuccessfulDocument(id = item.id, index = item.index))
-      }
+        else {
+          val itemIndex = Option(item.index).getOrElse("unknown_index")
+          val itemId = Option(item.id).getOrElse("unknown_id")
 
-    val results = failedItems ++ items
+          val bulkError = parseJestError(item.error, item.status)
+
+          Left(
+            FailedDocument(
+              id = itemId,
+              index = itemIndex,
+              document = itemAt(originalBatch, position, itemIndex, itemId)
+                .map(_.document)
+                .getOrElse("{}"),
+              error = bulkError,
+              retryable = bulkError.isRetryable
+            )
+          )
+        }
+      }
 
     // if no individual results but overall failure, mark all as failed
     if (results.isEmpty && originalBatch.nonEmpty && !result.isSucceeded) {

@@ -553,10 +553,13 @@ class NullGroupOfSpec extends AnyFlatSpec with Matchers {
     val whole = nullAwareView.mergeWithSearch(single("SELECT g, kw, c FROM v"))
     metaOf(whole).get(CompositeKey.NullAwareMetaKey) shouldBe Some(BooleanValue(true))
     keyProcessors(whole) shouldBe Seq(viewKey)
-    // a subset of the key: neither the key nor the NULL-aware processor
+    // a subset of the key does not tell the rows apart: no key at all, nor its processor
     val subset = nullAwareView.mergeWithSearch(single("SELECT g, c FROM v"))
     metaOf(subset).contains(CompositeKey.NullAwareMetaKey) shouldBe false
-    keyProcessors(subset).map(_.processorType) shouldBe Seq(IngestProcessorType.Set)
+    subset.primaryKey shouldBe Nil
+    keyProcessors(subset) shouldBe empty
+    // nor does `*`, which inherits none
+    keyProcessors(nullAwareView.mergeWithSearch(single("SELECT * FROM v"))) shouldBe empty
   }
 
   it should "follow it from a CTAS source loaded with no pipeline (U5b)" in {
@@ -565,10 +568,10 @@ class NullGroupOfSpec extends AnyFlatSpec with Matchers {
     val whole = source.mergeWithSearch(single("SELECT g, kw, c FROM v"))
     metaOf(whole).get(CompositeKey.NullAwareMetaKey) shouldBe Some(BooleanValue(true))
     keyProcessors(whole) shouldBe Seq(viewKey)
-    // a subset of the key: neither the key nor the NULL-aware processor
+    // a subset of the key: no key, nor its processor
     val subset = source.mergeWithSearch(single("SELECT g, c FROM v"))
     metaOf(subset).contains(CompositeKey.NullAwareMetaKey) shouldBe false
-    keyProcessors(subset).map(_.processorType) shouldBe Seq(IngestProcessorType.Set)
+    keyProcessors(subset) shouldBe empty
   }
 
   // ------------------- Amendment 2: a write's client `_id`, as the key's pipeline writes it (U6)
@@ -577,7 +580,7 @@ class NullGroupOfSpec extends AnyFlatSpec with Matchers {
     val e = "x||"
     val n = "x||\u0000"
     def nullAwareId(document: Map[String, Any], columns: String*): String =
-      CompositeKey.idOf(document, columns, nullAware = true)
+      CompositeKey.idOf(document, columns, CompositeKey.Form.NullAware)
     nullAwareId(Map("a" -> "x", "b" -> null), "a", "b") shouldBe n
     nullAwareId(Map("a" -> "x"), "a", "b") shouldBe n
     // "" is a value, apart from NULL
@@ -587,10 +590,15 @@ class NullGroupOfSpec extends AnyFlatSpec with Matchers {
     // a value is its text, each column in the key's order, equal values kept apart
     nullAwareId(Map("a" -> 7, "b" -> 7), "a", "b") shouldBe "7||7"
     nullAwareId(Map("a" -> "x", "b" -> "y"), "b", "a") shouldBe "y||x"
+    // its script's `toString()`: nothing is escaped, and a dotted column is read along its path
+    nullAwareId(Map("a" -> """DOM\bob"""), "a") shouldBe """DOM\bob"""
+    nullAwareId(Map("a" -> Map("b" -> 1)), "a.b") shouldBe "1"
+    nullAwareId(Map("a" -> null), "a.b") shouldBe CompositeKey.NullComponent
     // the counterfactual: the template key renders an absent column "", the `_id` of ''
-    CompositeKey.idOf(Map("a" -> "x"), Seq("a", "b"), nullAware = false) shouldBe e
-    CompositeKey.idOf(Map("a" -> "x", "b" -> ""), Seq("a", "b"), nullAware = false) shouldBe e
-    CompositeKey.idOf(Map("a" -> 7, "b" -> 7), Seq("a", "b"), nullAware = false) shouldBe "7||7"
+    val template = CompositeKey.Form.Template("t_ddl_default_pipeline")
+    CompositeKey.idOf(Map("a" -> "x"), Seq("a", "b"), template) shouldBe e
+    CompositeKey.idOf(Map("a" -> "x", "b" -> ""), Seq("a", "b"), template) shouldBe e
+    CompositeKey.idOf(Map("a" -> 7, "b" -> 7), Seq("a", "b"), template) shouldBe "7||7"
   }
 
   "a view's terms group source" should "ask for the NULL group only when it keeps one" in {

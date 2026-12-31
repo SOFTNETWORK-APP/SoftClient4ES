@@ -429,6 +429,14 @@ the name breaks.
 > indices in your production cluster until the per-node shard limit refused **all** index creation,
 > yours included.
 
+## A table created with `PARTITION BY` is not reached by its name
+
+`CREATE TABLE t (...) PARTITION BY d (DAY)` creates an index template, not an index. `INSERT INTO t`
+and `COPY INTO t` answer a 404, and so do the other statements that name `t` (`SELECT`, `UPDATE`,
+`DELETE`, `ALTER`, `TRUNCATE` and `DROP TABLE`). `DESCRIBE` and `SHOW CREATE TABLE` answer its
+definition. Write to its partitions (`t-2025-12-10`) with another client: Elasticsearch creates each
+one from the template with its first document. Read them with `SELECT ... FROM t-*`.
+
 ## `STDDEV` / `VARIANCE` over a transformed expression — Elasticsearch 6 refuses it
 
 `STDDEV(YEAR(hire_date))`, `VARIANCE(ABS(salary))` and the rest of the `extended_stats` family over
