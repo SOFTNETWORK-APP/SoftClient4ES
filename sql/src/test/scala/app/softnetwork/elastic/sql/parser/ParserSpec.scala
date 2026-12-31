@@ -764,14 +764,17 @@ class ParserSpec extends AnyFlatSpec with Matchers {
       .equalsIgnoreCase("SELECT * FROM Table ORDER BY identifier ASC NULLS LAST") shouldBe true
   }
 
-  it should "reject NULLS FIRST / NULLS LAST on a GROUP BY / aggregation ORDER BY" in {
-    // ES terms aggregations have no `missing` parameter, so null ordering cannot
-    // be honored on a grouped/aggregated sort and must be rejected rather than
-    // silently dropped.
-    val result = Parser(
-      "SELECT identifier, COUNT(identifier2) FROM Table GROUP BY identifier ORDER BY identifier DESC NULLS LAST"
-    )
-    result.isLeft shouldBe true
+  it should "parse NULLS FIRST / NULLS LAST on a GROUP BY's ORDER BY, and reject it beside a window" in {
+    // the groups are ordered once they are rows, NULLs where the clause says
+    Seq("identifier DESC NULLS LAST", "ct ASC NULLS FIRST").foreach { sort =>
+      val sql =
+        s"SELECT identifier, COUNT(identifier2) AS ct FROM Table GROUP BY identifier ORDER BY $sort"
+      withClue(s"[$sql] ")(Parser(sql).toOption.map(_.sql).getOrElse("") should include(sort))
+    }
+    Parser(
+      "SELECT identifier, SUM(n) OVER (PARTITION BY identifier) AS s FROM Table " +
+      "ORDER BY identifier DESC NULLS LAST"
+    ).isLeft shouldBe true
   }
 
   // ── ORDER BY qualifier preservation in SQL round-trip (Issue #158) ─────────

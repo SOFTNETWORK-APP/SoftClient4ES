@@ -293,4 +293,177 @@ class GroupedAggregateEmissionSpec extends AnyFlatSpec with Matchers {
       "g1"
     ) shouldBe 65536
   }
+
+  behavior of "the order of the last level of a GROUP BY"
+
+  /** The `order` the level `name` is sent with, key by key. */
+  private def ordersOf(node: JsonNode, name: String): Seq[(String, String)] = {
+    val order = aggNamed(node, name)
+      .map(_.path("terms").path("order"))
+      .getOrElse(fail(s"no level $name"))
+    val keys = if (order.isArray) order.elements().asScala.toSeq else Seq(order)
+    keys.flatMap(_.fields().asScala.toSeq.map(e => e.getKey -> e.getValue.asText()))
+  }
+
+  /** The request of `sql` with no mapping attached (an UNNEST over a field `t` does not map). */
+  private def unmapped(sql: String): JsonNode =
+    Parser(sql) match {
+      case Right(s: SingleSearch) =>
+        val request: ElasticSearchRequest = s
+        mapper.readTree(request.query)
+      case other => fail(s"[$sql] did not parse as a SingleSearch: $other")
+    }
+
+  private val oneLevel = "SELECT k, SUM(n) AS s, COUNT(*) AS c FROM t GROUP BY k ORDER BY "
+
+  it should "be the ORDER BY's, key by key" in {
+    Seq(
+      // the key first: it is unique, nothing after it orders anything
+      "k, c DESC"         -> Seq("_key" -> "asc"),
+      "k DESC, c DESC"    -> Seq("_key" -> "desc"),
+      "c DESC, k DESC"    -> Seq("c" -> "desc", "_key" -> "desc"),
+      "c DESC, k DESC, s" -> Seq("c" -> "desc", "_key" -> "desc"),
+      // two aggregates, whatever their order in the SELECT
+      "c, s DESC"         -> Seq("c" -> "asc", "s" -> "desc"),
+      "s DESC, c"         -> Seq("s" -> "desc", "c" -> "asc"),
+      "c, s DESC, k DESC" -> Seq("c" -> "asc", "s" -> "desc", "_key" -> "desc"),
+      // an aggregate spelled by its expression, one named twice
+      "COUNT(*) DESC, s"    -> Seq("c" -> "desc", "s" -> "asc"),
+      "c, s, COUNT(*) DESC" -> Seq("c" -> "asc", "s" -> "asc"),
+      // an expression no bucket order can say is left out, as before
+      "LENGTH(k), c DESC" -> Seq("c" -> "desc")
+    ).foreach { case (orderBy, expected) =>
+      withClue(s"[$orderBy] ")(ordersOf(body(oneLevel + orderBy), "k") shouldBe expected)
+    }
+    // more aggregates than a small Map keeps in order
+    val five = Seq("e" -> "asc", "a" -> "desc", "d" -> "asc", "b" -> "desc", "c" -> "asc")
+    ordersOf(
+      body(
+        "SELECT k, SUM(n) AS a, MIN(n) AS b, COUNT(*) AS c, MAX(n) AS d, SUM(x) AS e FROM t " +
+        "GROUP BY k ORDER BY " + five.map { case (name, way) => s"$name $way" }.mkString(", ")
+      ),
+      "k"
+    ) shouldBe five
+    // a key that shares its name with an aggregate of it: the key
+    ordersOf(
+      body("SELECT n, COUNT(n) FROM t GROUP BY n ORDER BY n DESC"),
+      "n"
+    ) shouldBe Seq("_key" -> "desc")
+  }
+
+  it should "keep the request of an ORDER BY Elasticsearch answered right" in {
+    def same(orderBy: String, as: String): Unit =
+      withClue(s"[$orderBy] as [$as] ")(body(oneLevel + orderBy) shouldBe body(oneLevel + as))
+    // its own tie-break, never sent
+    same("c DESC, k", "c DESC")
+    same("c DESC, k ASC", "c DESC")
+    orderOf(body(oneLevel + "c DESC"), "k") shouldBe """{"c":"desc"}"""
+    orderOf(body(oneLevel + "k DESC"), "k") shouldBe """{"_key":"desc"}"""
+    ordersOf(body(oneLevel + "s DESC, c DESC"), "k") shouldBe Seq("s" -> "desc", "c" -> "desc")
+  }
+
+  it should "leave out the keys of the levels above, constant inside a parent" in {
+    val two = "SELECT g1, k, COUNT(*) AS c, SUM(n) AS s FROM t GROUP BY g1, k ORDER BY "
+    Seq(
+      "g1, c DESC, k"      -> Seq("c" -> "desc"),
+      "g1, c DESC, k DESC" -> Seq("c" -> "desc", "_key" -> "desc"),
+      "c DESC, g1, k DESC" -> Seq("c" -> "desc", "_key" -> "desc"),
+      "k, c DESC"          -> Seq("_key" -> "asc"),
+      "s, g1 DESC, c DESC" -> Seq("s" -> "asc", "c" -> "desc")
+    ).foreach { case (orderBy, expected) =>
+      withClue(s"[$orderBy] ")(ordersOf(body(two + orderBy), "k") shouldBe expected)
+    }
+  }
+
+  it should "be the ORDER BY's inside an UNNEST" in {
+    val unnested =
+      "SELECT i.sku AS sku, MIN(i.qty) AS m, MAX(i.qty) AS x FROM t JOIN UNNEST(t.items) AS i " +
+      "GROUP BY i.sku ORDER BY "
+    Seq(
+      "m DESC, sku DESC" -> Seq("m" -> "desc", "_key" -> "desc"),
+      "sku, m DESC"      -> Seq("_key" -> "asc"),
+      "x, m DESC"        -> Seq("x" -> "asc", "m" -> "desc"),
+      "m DESC, sku"      -> Seq("m" -> "desc")
+    ).foreach { case (orderBy, expected) =>
+      withClue(s"[$orderBy] ")(ordersOf(unmapped(unnested + orderBy), "sku") shouldBe expected)
+    }
+  }
+
+  // core orders a level by the paths `GroupedRowOrder.placed` answers, in a body rendered here: the
+  // two name an aggregation alike
+  it should "read each key by the path core places the groups with no value by" in {
+    val percentile = "PERCENTILE_CONT(%s) WITHIN GROUP (ORDER BY n)"
+    Seq(
+      "SELECT k, MIN(n) AS m FROM t GROUP BY k ORDER BY m DESC LIMIT 2",
+      // an aggregate with no alias, one the SELECT does not return
+      "SELECT k, MIN(n) FROM t GROUP BY k ORDER BY MIN(n) DESC LIMIT 2",
+      "SELECT k FROM t GROUP BY k ORDER BY MAX(x), COUNT(*) DESC LIMIT 2",
+      // two percents of one column, in one aggregation
+      s"SELECT k, ${percentile.format("0.5")} AS p50, ${percentile.format("0.9")} AS p90 FROM t " +
+      "GROUP BY k ORDER BY p90 DESC, p50 DESC LIMIT 2",
+      "SELECT g1, k, AVG(n) AS a FROM t GROUP BY g1, k ORDER BY a DESC, g1, k DESC LIMIT 2",
+      "SELECT i.sku AS sku, MIN(i.qty) AS m FROM t JOIN UNNEST(t.items) AS i GROUP BY i.sku " +
+      "ORDER BY m DESC, sku DESC LIMIT 2"
+    ).foreach { sql =>
+      withClue(s"[$sql] ") {
+        val request = Parser(sql) match {
+          case Right(s: SingleSearch) => s
+          case other                  => fail(s"did not parse as a SingleSearch: $other")
+        }
+        val level = GroupedRowOrder.placed(request).getOrElse(fail("not placed")).levels.last
+        ordersOf(unmapped(sql), level.name) shouldBe
+        level.keys.map(key => key.path -> (if (key.direction == Asc) "asc" else "desc"))
+        // and it is an aggregation of the level
+        level.keys.map(_.path.takeWhile(_ != '[')).filterNot(_ == "_key").foreach { name =>
+          childrenOf(unmapped(sql), level.name) should contain(name)
+        }
+      }
+    }
+  }
+
+  it should "ask every group where NULLS FIRST needs them" in {
+    def sizeWith(orderBy: String): Int =
+      sizeOf(
+        body(s"SELECT k, MIN(n) AS m, AVG(n) AS a FROM t GROUP BY k ORDER BY $orderBy LIMIT 2"),
+        "k"
+      )
+    sizeWith("m NULLS FIRST") shouldBe 65536
+    sizeWith("a DESC NULLS FIRST") shouldBe 65536
+    sizeWith("m DESC NULLS FIRST") shouldBe 2
+    sizeWith("k NULLS FIRST") shouldBe 2
+    sizeWith("m NULLS LAST") shouldBe 2
+    sizeOf(
+      unmapped(
+        "SELECT i.sku AS sku, MIN(i.qty) AS m FROM t JOIN UNNEST(t.items) AS i GROUP BY i.sku " +
+        "ORDER BY m NULLS FIRST LIMIT 2"
+      ),
+      "sku"
+    ) shouldBe 65536
+  }
+
+  it should "ask every group of a level an aggregate over an UNNEST orders" in {
+    val grouped =
+      "SELECT t.cat AS cat, MIN(i.qty) AS m FROM t JOIN UNNEST(t.items) AS i GROUP BY t.cat ORDER BY "
+    // no `order` of the level reaches the aggregate: its rows are sorted once they are read
+    sizeOf(unmapped(grouped + "m DESC LIMIT 2"), "cat") shouldBe 65536
+    orderOf(unmapped(grouped + "m DESC LIMIT 2"), "cat") shouldBe ""
+    // the key first is unique: the level is ordered by it, and keeps the LIMIT
+    sizeOf(unmapped(grouped + "cat DESC, m LIMIT 2"), "cat") shouldBe 2
+    orderOf(unmapped(grouped + "cat DESC, m LIMIT 2"), "cat") shouldBe """{"_key":"desc"}"""
+  }
+
+  behavior of "a ranking of the groups of a GROUP BY"
+
+  it should "send no top_hits and no partition, but every group and the aggregates it reads" in {
+    val request = body(
+      "SELECT g1, k, COUNT(*) AS c, RANK() OVER (PARTITION BY k ORDER BY SUM(n) DESC) AS r FROM t " +
+      "GROUP BY g1, k ORDER BY r LIMIT 2"
+    )
+    request.toString should not include "top_hits"
+    sizeOf(request, "g1") shouldBe 65536
+    sizeOf(request, "k") shouldBe 65536
+    request.get("aggs").fieldNames().asScala.count(_ == "k") shouldBe 0
+    childrenOf(request, "k") should have size 2
+    childrenOf(request, "k") should contain("c")
+  }
 }

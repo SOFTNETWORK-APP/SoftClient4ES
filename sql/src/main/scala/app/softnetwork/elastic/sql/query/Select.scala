@@ -266,6 +266,19 @@ object SQLAggregation {
   /** Is `name` the name of a `value_count` sent beside an aggregation ([[valueCountName]])? */
   def isValueCountName(name: String): Boolean = name.endsWith(ValueCountSuffix)
 
+  private val HasValueSuffix = "__has_value"
+
+  /** The name of the aggregation sent beside the one named `name` to order its level by: 1 over a
+    * group with a value, none over another (`GroupedRowOrder.PlacedKey.valued`).
+    */
+  def hasValueName(name: String): String = name + HasValueSuffix
+
+  /** Is `name` the name of an aggregation sent beside another one, which no statement asked: a
+    * count of its values ([[valueCountName]]), or whether it has one ([[hasValueName]])?
+    */
+  def isCompanionName(name: String): Boolean =
+    isValueCountName(name) || name.endsWith(HasValueSuffix)
+
   /** The aggregations of `fields` (each with the aggregation built from it), where the aggregates
     * that read a value count ([[SQLAggregation.readsValueCount]]) of ONE expression at ONE place --
     * the same column or script, the same bucket path, outside any nested scope and any window --

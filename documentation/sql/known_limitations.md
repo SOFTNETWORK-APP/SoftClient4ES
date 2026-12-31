@@ -631,8 +631,6 @@ not give yet:
   [GROUP BY and HAVING](dql_statements.md#group-by-and-having).
 - **`COALESCE(MAX(n), 0)` without a `GROUP BY`** fails with a script compile error. Read `MAX(n)` and
   apply the default to the result.
-- **On Elasticsearch 6.8, `ORDER BY AVG(x) DESC` over several `GROUP BY` keys** places a group whose
-  `AVG` is NULL first.
 - **A scripted `MIN` alone** (`MIN(n + 1)`) runs its script twice per document on Elasticsearch 8: a
   cost, not a wrong answer.
 
@@ -735,7 +733,34 @@ and an index whose setting is lower fails at the first fetch with Elasticsearch'
   that close to the limit — 65,536 groups of one level at the default — fails with *too many
   buckets* with them, so it is answered without its `NULL` group, as before `0.26.0`, and a warning
   naming `search.max_buckets` is logged. Raise `search.max_buckets` to keep it. A `NOT IN` over
-  such a `GROUP BY` body does not see its `NULL` either.
+  such a `GROUP BY` body does not see its `NULL` either. A statement that is asked again because its
+  page could not tell its first groups, or that must read every group, follows the next point instead.
+- **Past 65,536 groups in all, a `GROUP BY` with a `LIMIT` is answered, answered with a warning, or
+  refused.** Elasticsearch answers no more groups than that, counted over all the levels of a
+  multi-column `GROUP BY` (its `search.max_buckets`). The statement is answered as usual when the
+  groups it does answer hold the first ones: `ORDER BY` the keys, or `COUNT`, `SUM`, `MIN`, `MAX`,
+  `AVG` or a percentile, ascending or descending, `NULLS FIRST` or not, however many groups have no
+  value. It is refused with a `400` that says why when every group must be read: `NULLS FIRST` over an
+  index of several shards, with a `HAVING` or not (a group with no value on one shard may have one on
+  another), a ranking of the
+  groups [whose first ones do not carry their ranks](dql_statements.md#row_number--rank--dense_rank-ranking-windows), and an `ORDER BY` over an
+  aggregate of the elements of an `UNNEST`; and, over several keys, when `NULLS FIRST` or a ranking
+  needs every value of the first key and it has more. With a `HAVING`, and none of those, it is not
+  refused, unless Elasticsearch refuses the first request itself (too many buckets): it is answered
+  from the groups Elasticsearch gives, and where the `HAVING` may have removed some of the first ones a
+  warning is logged, as a group it keeps may then be missing
+  (`HAVING COUNT(*) = 100 ORDER BY COUNT(*) DESC`); `HAVING COUNT(*) >= 100 ORDER BY COUNT(*) DESC` and
+  `HAVING AVG(n) > 5 ORDER BY AVG(n) DESC` are exact. One case is neither refused nor warned
+  of: over several keys ordered by an aggregate, or by a key other than the first, where
+  Elasticsearch accepts more buckets than that (6.8, or a raised `search.max_buckets`), only the
+  65,536 values of the first key with the most rows are read. Narrow such a statement with a `WHERE`.
+- **The first groups by an aggregate are approximate over an index of several shards.** For
+  `GROUP BY city ORDER BY AVG(price) DESC LIMIT 10`, each shard sends its own first groups, ordered by
+  its own part of their documents, and Elasticsearch merges those: a group whose documents are split
+  between the shards may be missing, or its aggregate computed over some of them only. The ranks
+  of `RANK() OVER (ORDER BY COUNT(*) DESC) ... LIMIT 10` count those first groups. An index of one
+  shard, a `LIMIT` that covers every group, an `ORDER BY` of the keys, and one whose groups with no
+  value come first (`NULLS FIRST`) are exact.
 - **A key whose script is not one expression forms no `NULL` group**, as before `0.26.0`: a
   `GROUP BY` key the engine computes with a script it writes as several statements cannot be
   tested for `NULL` in a query condition. A materialized view stores no `NULL` group for such a key

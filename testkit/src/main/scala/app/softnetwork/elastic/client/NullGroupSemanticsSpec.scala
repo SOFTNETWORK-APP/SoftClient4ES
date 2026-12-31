@@ -240,6 +240,35 @@ trait NullGroupSemanticsSpec extends GatewayIntegrationTestKit {
     """{"id":"v8","pz":"b","g":"y","y":3.0}"""
   )
 
+  private val ogMapping =
+    """{"properties":{"id":{"type":"keyword"},"k":{"type":"keyword"},"g":{"type":"keyword"},""" +
+    """"n":{"type":"integer"},"q":{"type":"integer"},"d":{"type":"date"}}}"""
+
+  /** 1,300 groups `k_0001` to `k_1300`: one in three has no `n` and no `d` (433 of them), the
+    * others `n` = their number and `d` = 2020-01-01 and as many days; `g` is `e` for the even ones,
+    * `o` for the odd ones; `q` is 10. `k_0400`, `k_0800` and `k_1200` hold a second document, with
+    * no `n`.
+    */
+  private val ogDocs: List[String] = {
+    def start(id: String, i: Int): String =
+      s"""{"id":"$id$i","k":"${"k_%04d".format(i)}","g":"${if (i % 2 == 0) "e" else "o"}","q":10"""
+    (1 to 1300).map { i =>
+      val day = _root_.java.time.LocalDate.of(2020, 1, 1).plusDays(i.toLong)
+      start("o", i) + (if (i % 3 == 0) "}" else s""","n":$i,"d":"$day"}""")
+    }.toList ++ List(400, 800, 1200).map(start("p", _) + "}")
+  }
+
+  /** 200 groups of six documents over three shards, ONE of which holds a value of `n`, but in three
+    * groups: on most shards, a group has no value.
+    */
+  private val osDocs: List[String] =
+    (1 to 200).toList.flatMap { i =>
+      val k = "k_%03d".format(i)
+      val value = if (i % 50 == 0 && i < 200) "" else s""","n":$i"""
+      s"""{"id":"v$i","k":"$k"$value}""" ::
+      (1 to 5).toList.map(j => s"""{"id":"w${i}_$j","k":"$k"}""")
+    }
+
   private lazy val fixtures: Unit = {
     load("ngs_w", oneShard, wMapping, wDocs)
     load("ngs_nv", oneShard, nvMapping, nvDocs)
@@ -249,6 +278,8 @@ trait NullGroupSemanticsSpec extends GatewayIntegrationTestKit {
     load("ngs_hk", oneShard, hkMapping, hkDocs)
     load(gbcIndex, threeShards, gbcMapping, gbcDocs)
     load(mbIndex, oneShard, mbMapping, mbDocs)
+    load("ngs_og", oneShard, ogMapping, ogDocs)
+    load("ngs_os", threeShards, ogMapping, osDocs)
   }
 
   // ---- the population and its oracle -----------------------------------------------------------
@@ -381,11 +412,92 @@ trait NullGroupSemanticsSpec extends GatewayIntegrationTestKit {
     Shape("L5", Grouped, "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY UPPER(pz) LIMIT 2", "OK 2 {c=2,pz=b} {c=3,pz=a}"),
     Shape("L6", Among("OK 3 {c=3,pz=a} {c=2,pz=b} {c=2,pz=NULL}"), "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY COUNT(*) + 1 DESC LIMIT 2", "OK 2 {c=3,pz=a}"),
     Shape("L14", Among("OK 5 {cat=NULL,m=4,sku=a} {cat=NULL,m=5,sku=NULL} {cat=a,m=1,sku=a} {cat=a,m=2,sku=NULL} {cat=b,m=3,sku=b}"), "SELECT t.cat AS cat, i.sku AS sku, MIN(i.qty) AS m FROM ngs_n t JOIN UNNEST(t.items) AS i GROUP BY t.cat, i.sku LIMIT 2", "OK 2 "),
-    // `r` not compared: the RANK of a GROUP BY's aggregate answers NULL on 0.25.0 already, NULL group or not
-    Shape("L17", Among("OK 4 {c=1,pz=c} {c=2,pz=NULL} {c=2,pz=b} {c=3,pz=a}", Set("r")), "SELECT pz, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM ngs_w GROUP BY pz LIMIT 2", "OK 2 "),
+    Shape("L17", Among("OK 4 {c=1,pz=c,r=4} {c=2,pz=NULL,r=2} {c=2,pz=b,r=2} {c=3,pz=a,r=1}"), "SELECT pz, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM ngs_w GROUP BY pz LIMIT 2", "OK 2 "),
     Shape("N3L", Among("OK 3 {m=1,sku=a} {m=2,sku=NULL} {m=3,sku=b}"), "SELECT i.sku AS sku, MIN(i.qty) AS m FROM ngs_n t JOIN UNNEST(t.items) AS i GROUP BY i.sku LIMIT 2", "OK 2 "),
     // the L5 shape as the legs of a UNION ALL (A-9: each leg's order is `GroupedRowOrder.of(leg)`), each leg cut as written
-    Shape("U2", Grouped, "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY UPPER(pz) LIMIT 2 UNION ALL SELECT pz, COUNT(*) AS c FROM ngs_s GROUP BY pz ORDER BY UPPER(pz) LIMIT 2", "OK 4 {c=1,pz=b} {c=2,pz=a} {c=2,pz=b} {c=3,pz=a}")
+    Shape("U2", Grouped, "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY UPPER(pz) LIMIT 2 UNION ALL SELECT pz, COUNT(*) AS c FROM ngs_s GROUP BY pz ORDER BY UPPER(pz) LIMIT 2", "OK 4 {c=1,pz=b} {c=2,pz=a} {c=2,pz=b} {c=3,pz=a}"),
+    // the order of the groups, key by key: a key before an aggregate, ties by a key DESC, aggregates in another order than the SELECT's
+    Shape("OT1", Ordered, "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY pz, c LIMIT 2", "OK 2 {c=3,pz=a} {c=2,pz=b}"),
+    Shape("O20", Ordered, "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY pz, c DESC", "OK 4 {c=3,pz=a} {c=2,pz=b} {c=1,pz=c} {c=2,pz=NULL}"),
+    Shape("OT2", Ordered, "SELECT s AS k, COUNT(*) AS c FROM ngs_hk GROUP BY s ORDER BY c DESC, s DESC LIMIT 3", "OK 3 {c=2,k=a} {c=1,k=bb} {c=1,k=ba}"),
+    Shape("O21", Ordered, "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY c DESC, pz DESC", "OK 4 {c=3,pz=a} {c=2,pz=b} {c=2,pz=NULL} {c=1,pz=c}"),
+    Shape("OT4", Ordered, "SELECT s AS k, SUM(n) AS t, COUNT(*) AS c FROM ngs_hk WHERE n IS NOT NULL GROUP BY s ORDER BY c, t DESC", "OK 5 {c=1,k=a.b,t=4} {c=1,k=axb,t=3} {c=1,k=ba,t=0} {c=1,k=b,t=-3} {c=2,k=a,t=6}"),
+    Shape("OT4b", Ordered, "SELECT s AS k, SUM(n) AS t, COUNT(*) AS c, MIN(n) AS mn, MAX(n) AS mx, AVG(n) AS av FROM ngs_hk WHERE n IS NOT NULL GROUP BY s ORDER BY c, t DESC, mn, mx, av", "OK 5 {av=4,c=1,k=a.b,mn=4,mx=4,t=4} {av=3,c=1,k=axb,mn=3,mx=3,t=3} {av=0,c=1,k=ba,mn=0,mx=0,t=0} {av=-3,c=1,k=b,mn=-3,mx=-3,t=-3} {av=3,c=2,k=a,mn=1,mx=5,t=6}"),
+    // a group with no value (`c`, whose only document has no `n`) last under both directions, or first where the ORDER BY says so
+    Shape("OT5a", Ordered, "SELECT pz, MIN(n) AS m FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY m DESC LIMIT 1", "OK 1 {m=4,pz=b}"),
+    Shape("OT5b", Ordered, "SELECT pz, MAX(n) AS m FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY m ASC LIMIT 2", "OK 2 {m=2,pz=a} {m=8,pz=b}"),
+    Shape("OT5c", Ordered, "SELECT pz, AVG(n) AS a FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY a DESC", "OK 3 {a=6,pz=b} {a=1.5,pz=a} {a=NULL,pz=c}"),
+    Shape("O23", Ordered, "SELECT pz, AVG(n) AS a FROM ngs_w GROUP BY pz ORDER BY a DESC", "OK 4 {a=24,pz=NULL} {a=6,pz=b} {a=1.5,pz=a} {a=NULL,pz=c}"),
+    Shape("OT5d", Ordered, "SELECT pz, COUNT(*) AS c, MIN(n) AS m FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY m DESC LIMIT 1 OFFSET 1", "OK 1 {c=3,m=1,pz=a}"),
+    Shape("ON1", Ordered, "SELECT pz, MIN(n) AS m FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY m NULLS FIRST LIMIT 1", "OK 1 {m=NULL,pz=c}"),
+    Shape("ON2", Ordered, "SELECT pz, MIN(n) AS m FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY m DESC NULLS FIRST LIMIT 2", "OK 2 {m=NULL,pz=c} {m=4,pz=b}"),
+    Shape("ON3", Ordered, "SELECT pz, AVG(n) AS a FROM ngs_w GROUP BY pz ORDER BY a DESC NULLS FIRST LIMIT 2", "OK 2 {a=NULL,pz=c} {a=24,pz=NULL}"),
+    Shape("O10", Ordered, "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY pz NULLS FIRST LIMIT 2", "OK 2 {c=2,pz=NULL} {c=3,pz=a}"),
+    Shape("ON4", Ordered, "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY pz DESC NULLS LAST", "OK 4 {c=1,pz=c} {c=2,pz=b} {c=3,pz=a} {c=2,pz=NULL}"),
+    // the HAVING before the LIMIT
+    Shape("OH1", Ordered, "SELECT category, COUNT(*) AS c FROM group_by_completeness_nulls GROUP BY category HAVING COUNT(*) > 30 ORDER BY category LIMIT 3", "OK 3 {c=31,category=cat_31} {c=32,category=cat_32} {c=33,category=cat_33}"),
+    Shape("OH2", Ordered, "SELECT category, COUNT(*) AS c FROM group_by_completeness_nulls WHERE category IS NOT NULL GROUP BY category HAVING COUNT(*) < 4 ORDER BY c DESC LIMIT 2", "OK 2 {c=3,category=cat_03} {c=2,category=cat_02}"),
+    // ...which keeps the first groups of its own ORDER BY: the group it removes is after them
+    Shape("OH3", Ordered, "SELECT pz, COUNT(*) AS c FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz HAVING COUNT(*) > 2 ORDER BY c DESC LIMIT 2", "OK 1 {c=3,pz=a}"),
+    Shape("OH4", Ordered, "SELECT pz, AVG(n) AS a FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz HAVING AVG(n) > 1 ORDER BY a DESC LIMIT 2", "OK 2 {a=6,pz=b} {a=1.5,pz=a}"),
+    // several levels
+    Shape("OL2", Ordered, "SELECT g, pz, COUNT(*) AS c FROM ngs_w GROUP BY g, pz ORDER BY c DESC, g DESC, pz DESC LIMIT 3", "OK 3 {c=2,g=x,pz=a} {c=1,g=y,pz=b} {c=1,g=y,pz=a}"),
+    Shape("OL5", Ordered, "SELECT s AS k, id, MIN(n) AS m FROM ngs_hk GROUP BY s, id ORDER BY m DESC LIMIT 1", "OK 1 {id=h2,k=a,m=5}"),
+    Shape("OLH", Ordered, "SELECT g, pz, COUNT(*) AS c FROM ngs_w WHERE g IS NOT NULL AND pz IS NOT NULL GROUP BY g, pz HAVING SUM(n) > 3 ORDER BY g, pz LIMIT 1", "OK 1 {c=1,g=x,pz=b}"),
+    // the legs of a UNION ALL
+    Shape("OU5", Grouped, "SELECT pz, MIN(n) AS m FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY m DESC LIMIT 1 UNION ALL SELECT pz, MIN(n) AS m FROM ngs_s GROUP BY pz ORDER BY m DESC LIMIT 1", "OK 2 {m=4,pz=b} {m=8,pz=NULL}"),
+    Shape("OUH", Grouped, "SELECT s AS k, COUNT(*) AS c FROM ngs_hk GROUP BY s ORDER BY c DESC, s DESC LIMIT 2 UNION ALL SELECT category AS k, COUNT(*) AS c FROM group_by_completeness_nulls GROUP BY category HAVING COUNT(*) > 30 ORDER BY category LIMIT 1", "OK 3 {c=1,k=bb} {c=2,k=a} {c=31,k=cat_31}"),
+    // the elements of an UNNEST
+    Shape("ON", Ordered, "SELECT i.sku AS sku, COUNT(i.qty) AS c FROM ngs_n t JOIN UNNEST(t.items) AS i GROUP BY i.sku ORDER BY c DESC, sku DESC LIMIT 2", "OK 2 {c=2,sku=a} {c=2,sku=NULL}"),
+    Shape("ONH", Ordered, "SELECT i.sku AS sku, MIN(i.qty) AS m FROM ngs_n t JOIN UNNEST(t.items) AS i GROUP BY i.sku HAVING MIN(i.qty) > 2 ORDER BY sku LIMIT 1", "OK 1 {m=3,sku=b}"),
+    // a level of the document ordered by an aggregate of the elements
+    Shape("ONR", Ordered, "SELECT t.cat AS cat, MIN(i.qty) AS m FROM ngs_n t JOIN UNNEST(t.items) AS i GROUP BY t.cat ORDER BY m DESC LIMIT 2", "OK 2 {cat=NULL,m=4} {cat=b,m=3}"),
+    // rankings of the groups
+    Shape("R1", Ordered, "SELECT pz, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM ngs_w GROUP BY pz ORDER BY r, pz", "OK 4 {c=3,pz=a,r=1} {c=2,pz=b,r=2} {c=2,pz=NULL,r=2} {c=1,pz=c,r=4}"),
+    Shape("R2", Ordered, "SELECT pz, DENSE_RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM ngs_w GROUP BY pz ORDER BY r, pz", "OK 4 {pz=a,r=1} {pz=b,r=2} {pz=NULL,r=2} {pz=c,r=3}"),
+    Shape("R3", Ordered, "SELECT pz, ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC, pz) AS r FROM ngs_w GROUP BY pz ORDER BY r", "OK 4 {pz=a,r=1} {pz=b,r=2} {pz=NULL,r=3} {pz=c,r=4}"),
+    Shape("R4", Ordered, "SELECT pz, RANK() OVER (ORDER BY SUM(n) DESC) AS r FROM ngs_w WHERE n IS NOT NULL GROUP BY pz ORDER BY r LIMIT 2", "OK 2 {pz=NULL,r=1} {pz=b,r=2}"),
+    Shape("R5", Ordered, "SELECT g, pz, COUNT(*) AS c, RANK() OVER (PARTITION BY g ORDER BY COUNT(*) DESC, pz) AS r FROM ngs_w GROUP BY g, pz ORDER BY g, r", "OK 7 {c=2,g=x,pz=a,r=1} {c=1,g=x,pz=b,r=2} {c=1,g=x,pz=NULL,r=3} {c=1,g=y,pz=a,r=1} {c=1,g=y,pz=b,r=2} {c=1,g=NULL,pz=c,r=1} {c=1,g=NULL,pz=NULL,r=2}"),
+    Shape("R6", Ordered, "SELECT pz, MIN(n) AS m, RANK() OVER (ORDER BY MIN(n) DESC) AS r FROM ngs_w GROUP BY pz ORDER BY pz LIMIT 3", "OK 3 {m=1,pz=a,r=3} {m=4,pz=b,r=2} {m=NULL,pz=c,r=4}"),
+    // an ORDER BY no column of the groups answers orders nothing: the ranks are there all the same
+    Shape("R7", Grouped, "SELECT pz, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM ngs_w GROUP BY pz ORDER BY LENGTH(pz)", "OK 4 {c=3,pz=a,r=1} {c=2,pz=b,r=2} {c=2,pz=NULL,r=2} {c=1,pz=c,r=4}"),
+    // many groups, 433 of them with no value, which Elasticsearch orders first or last as it likes: an aggregate of a column, of a function of it, of two columns
+    Shape("OGa", Ordered, "SELECT k, MIN(n) AS m FROM ngs_og GROUP BY k ORDER BY m DESC LIMIT 3", "OK 3 {k=k_1300,m=1300} {k=k_1298,m=1298} {k=k_1297,m=1297}"),
+    Shape("OGb", Ordered, "SELECT k, MAX(n) AS m FROM ngs_og GROUP BY k ORDER BY m ASC LIMIT 3", "OK 3 {k=k_0001,m=1} {k=k_0002,m=2} {k=k_0004,m=4}"),
+    Shape("OGc", Ordered, "SELECT k, AVG(n) AS a FROM ngs_og GROUP BY k ORDER BY a DESC LIMIT 2 OFFSET 1", "OK 2 {a=1298,k=k_1298} {a=1297,k=k_1297}"),
+    Shape("OGd", Ordered, "SELECT k, MIN(ABS(n)) AS m FROM ngs_og GROUP BY k ORDER BY m DESC LIMIT 2", "OK 2 {k=k_1300,m=1300} {k=k_1298,m=1298}"),
+    Shape("OGe", Ordered, "SELECT k, MAX(n + q) AS m FROM ngs_og GROUP BY k ORDER BY m ASC LIMIT 2", "OK 2 {k=k_0001,m=11} {k=k_0002,m=12}"),
+    Shape("OGf", Ordered, "SELECT k, AVG(n + q) AS a FROM ngs_og GROUP BY k ORDER BY a DESC LIMIT 2", "OK 2 {a=1310,k=k_1300} {a=1308,k=k_1298}"),
+    Shape("OGg", Ordered, "SELECT k FROM ngs_og GROUP BY k ORDER BY MIN(d) DESC LIMIT 2", "OK 2 {k=k_1300} {k=k_1298}"),
+    Shape("OGh", Ordered, "SELECT g, k, MIN(n) AS m FROM ngs_og GROUP BY g, k ORDER BY m DESC LIMIT 3", "OK 3 {g=e,k=k_1300,m=1300} {g=e,k=k_1298,m=1298} {g=o,k=k_1297,m=1297}"),
+    Shape("OGi", Ordered, "SELECT k, COUNT(*) AS c, MIN(n) AS m FROM ngs_og GROUP BY k ORDER BY c DESC, m DESC LIMIT 4", "OK 4 {c=2,k=k_0800,m=800} {c=2,k=k_0400,m=400} {c=2,k=k_1200,m=NULL} {c=1,k=k_1300,m=1300}"),
+    // ...first by the statement
+    Shape("OGj", Ordered, "SELECT k, MIN(n) AS m FROM ngs_og GROUP BY k ORDER BY m NULLS FIRST, k LIMIT 2", "OK 2 {k=k_0003,m=NULL} {k=k_0006,m=NULL}"),
+    Shape("OGk", Ordered, "SELECT k, AVG(n) AS a FROM ngs_og GROUP BY k ORDER BY a DESC NULLS FIRST, k DESC LIMIT 2", "OK 2 {a=NULL,k=k_1299} {a=NULL,k=k_1296}"),
+    Shape("OGl", Ordered, "SELECT k, MAX(n + q) AS m FROM ngs_og GROUP BY k ORDER BY m DESC NULLS FIRST, k LIMIT 2 OFFSET 432", "OK 2 {k=k_1299,m=NULL} {k=k_1300,m=1310}"),
+    Shape("OGm", Ordered, "SELECT g, k, MIN(n) AS m FROM ngs_og GROUP BY g, k ORDER BY m NULLS FIRST, k LIMIT 2", "OK 2 {g=o,k=k_0003,m=NULL} {g=e,k=k_0006,m=NULL}"),
+    Shape("OGn", Ordered, "SELECT k, MIN(n) AS m FROM ngs_og GROUP BY k ORDER BY m NULLS FIRST, k LIMIT 1 UNION ALL SELECT k, MIN(n) AS m FROM ngs_og GROUP BY k ORDER BY m DESC LIMIT 1", "OK 2 {k=k_0003,m=NULL} {k=k_1300,m=1300}"),
+    // the groups a HAVING keeps far from the first ones: spread, one, last of all, beside groups with no value
+    Shape("OGo", Ordered, "SELECT k, COUNT(*) AS c FROM ngs_og GROUP BY k HAVING COUNT(*) > 1 ORDER BY k LIMIT 3", "OK 3 {c=2,k=k_0400} {c=2,k=k_0800} {c=2,k=k_1200}"),
+    Shape("OGp", Ordered, "SELECT k, MIN(n) AS m FROM ngs_og GROUP BY k HAVING MIN(n) = 1250 ORDER BY k LIMIT 1", "OK 1 {k=k_1250,m=1250}"),
+    Shape("OGq", Ordered, "SELECT k, COUNT(*) AS c, MIN(n) AS m FROM ngs_og GROUP BY k HAVING COUNT(*) > 1 ORDER BY m DESC LIMIT 3", "OK 3 {c=2,k=k_0800,m=800} {c=2,k=k_0400,m=400} {c=2,k=k_1200,m=NULL}"),
+    Shape("OGr", Ordered, "SELECT k, AVG(n) AS a FROM ngs_og GROUP BY k HAVING AVG(n) > 1296 ORDER BY a DESC LIMIT 5", "OK 3 {a=1300,k=k_1300} {a=1298,k=k_1298} {a=1297,k=k_1297}"),
+    Shape("OGs", Ordered, "SELECT g, k, COUNT(*) AS c FROM ngs_og GROUP BY g, k HAVING COUNT(*) > 1 ORDER BY g, k LIMIT 2", "OK 2 {c=2,g=e,k=k_0400} {c=2,g=e,k=k_0800}"),
+    // the first groups of a ranking, their ties at the cut, and one that counts every group
+    Shape("OGt", Ordered, "SELECT k, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM ngs_og GROUP BY k ORDER BY r, k LIMIT 5", "OK 5 {c=2,k=k_0400,r=1} {c=2,k=k_0800,r=1} {c=2,k=k_1200,r=1} {c=1,k=k_0001,r=4} {c=1,k=k_0002,r=4}"),
+    Shape("OGu", Ordered, "SELECT k, DENSE_RANK() OVER (ORDER BY MIN(n) DESC) AS r FROM ngs_og GROUP BY k ORDER BY r LIMIT 2", "OK 2 {k=k_1300,r=1} {k=k_1298,r=2}"),
+    Shape("OGv", Ordered, "SELECT k, RANK() OVER (ORDER BY MIN(n) DESC NULLS FIRST, k) AS r FROM ngs_og GROUP BY k ORDER BY r LIMIT 2", "OK 2 {k=k_0003,r=1} {k=k_0006,r=2}"),
+    Shape("OGw", Ordered, "SELECT k, MAX(n) AS m, ROW_NUMBER() OVER (ORDER BY MAX(n) DESC) AS r FROM ngs_og GROUP BY k ORDER BY m DESC LIMIT 2 OFFSET 1", "OK 2 {k=k_1298,m=1298,r=2} {k=k_1297,m=1297,r=3}"),
+    Shape("OGx", Ordered, "SELECT k, RANK() OVER (ORDER BY MIN(n)) AS r FROM ngs_og GROUP BY k HAVING COUNT(*) > 1 ORDER BY r LIMIT 3", "OK 3 {k=k_0400,r=1} {k=k_0800,r=2} {k=k_1200,r=3}"),
+    Shape("OGy", Ordered, "SELECT g, k, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC, k DESC) AS r FROM ngs_og GROUP BY g, k ORDER BY r LIMIT 4", "OK 4 {c=2,g=e,k=k_1200,r=1} {c=2,g=e,k=k_0800,r=2} {c=2,g=e,k=k_0400,r=3} {c=1,g=e,k=k_1300,r=4}"),
+    Shape("OGz", Ordered, "SELECT k, RANK() OVER (ORDER BY MIN(n) DESC) AS r FROM ngs_og GROUP BY k ORDER BY k LIMIT 3", "OK 3 {k=k_0001,r=867} {k=k_0002,r=866} {k=k_0003,r=868}"),
+    // the first groups of a ranking inside those of another level, once a HAVING removed some
+    Shape("OG1", Ordered, "SELECT g, k, COUNT(*) AS c, ROW_NUMBER() OVER (ORDER BY g) AS rn FROM ngs_og GROUP BY g, k HAVING COUNT(*) > 1 ORDER BY rn, k LIMIT 3", "OK 3 {c=2,g=e,k=k_0400,rn=1} {c=2,g=e,k=k_0800,rn=2} {c=2,g=e,k=k_1200,rn=3}"),
+    // over several shards, a group with no value on one of them has one on another
+    Shape("OG4", Ordered, "SELECT k, MIN(n) AS m FROM ngs_os GROUP BY k ORDER BY m NULLS FIRST, k LIMIT 4", "OK 4 {k=k_050,m=NULL} {k=k_100,m=NULL} {k=k_150,m=NULL} {k=k_001,m=1}"),
+    Shape("OG5", Ordered, "SELECT k, MIN(n) AS m FROM ngs_os GROUP BY k ORDER BY m DESC NULLS FIRST, k LIMIT 4", "OK 4 {k=k_050,m=NULL} {k=k_100,m=NULL} {k=k_150,m=NULL} {k=k_200,m=200}"),
+    // over an aggregate no level can be ordered by
+    Shape("OG3", Ordered, "SELECT k, MAX(n) - MIN(n) AS d, RANK() OVER (ORDER BY d) AS r FROM ngs_og GROUP BY k ORDER BY r, k LIMIT 2", "OK 2 {d=0,k=k_0001,r=1} {d=0,k=k_0002,r=1}")
   )
   // format: on
 
@@ -569,14 +681,6 @@ trait NullGroupSemanticsSpec extends GatewayIntegrationTestKit {
         "H10",
         "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz HAVING NOT (pz = 'a')",
         Seq("end of input expected")
-      ),
-      (
-        "O10",
-        "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY pz NULLS FIRST",
-        Seq(
-          "NULLS FIRST / NULLS LAST is not supported on ORDER BY when GROUP BY or aggregations " +
-          "are present"
-        )
       )
     )
   }
@@ -592,90 +696,93 @@ trait NullGroupSemanticsSpec extends GatewayIntegrationTestKit {
     }
   }
 
-  // ---- A-14: one level keeps Elasticsearch's order, its NULL row placed among its rows -------------
+  // ---- the order of the groups -------------------------------------------------------------------
 
-  /** The major of the cluster, or 0 when it cannot be read. */
-  private lazy val major: Int = api.version match {
-    case ElasticSuccess(v) => scala.util.Try(v.trim.takeWhile(_ != '.').toInt).getOrElse(0)
-    case _                 => 0
-  }
+  behavior of "The order of a GROUP BY's groups"
 
-  /** `sql`'s rows -- ONE level whose NULL group is kept -- on each route, checked to be the rows of
-    * `control` (the same statement whose WHERE drops the NULL group: 0.25.0's rows, in the order
-    * Elasticsearch gives the level's buckets) with ONE NULL row (`key` NULL) placed among them; and
-    * that row's index. Never pinned to Elasticsearch's order itself where it is not the ORDER BY's
-    * (a bridge defect, recorded for the train's end), only to its relation with the control.
-    */
-  private def placedAmong(
-    sql: String,
-    control: String,
-    key: String
-  ): Seq[(Seq[Map[String, Any]], Int)] =
-    routes(sql).zip(routes(control)).map { case (ours, theirs) =>
-      val answer = rows(ours)
-      val (nulls, others) = answer.partition(_.getOrElse(key, null) == null)
-      withClue(s"[$ours] ${answer.mkString(" ")}: ") {
-        nulls should have size 1
-        others shouldBe rows(theirs)
-      }
-      (answer, answer.indexWhere(_.getOrElse(key, null) == null))
-    }
-
-  /** The NULL row at `at` does not sort before the row above it, and sorts strictly before the row
-    * below it, by `column` descending (the ORDER BY's first key, its ties by a key the NULL row
-    * sorts last by).
-    */
-  private def betweenNeighbours(answer: Seq[Map[String, Any]], at: Int, column: String): Unit = {
-    def value(r: Map[String, Any]): Double = r(column).toString.toDouble
-    val mine = value(answer(at))
-    withClue(s"${answer.mkString(" ")}: ") {
-      if (at > 0) value(answer(at - 1)) should be >= mine
-      if (at < answer.size - 1) value(answer(at + 1)) should be < mine
+  it should "refuse a HAVING that reads a ranking of the groups, by name" in {
+    val sql =
+      "SELECT pz, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM ngs_w GROUP BY pz " +
+      "HAVING r <= 3"
+    run(sql) match {
+      case ElasticFailure(error) =>
+        error.message should include("RANK() beside a GROUP BY cannot be read by HAVING")
+        error.message should include("filter on it in the WHERE of an enclosing SELECT")
+      case other => fail(s"answered $other")
     }
   }
 
-  it should "keep ONE level's order and place its NULL row among its rows (A-14: O20-O23)" in {
-    // O20: the key first -- Elasticsearch orders the level by the aggregate: the NULL row last
-    placedAmong(
-      "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY pz, c DESC",
-      "SELECT pz, COUNT(*) AS c FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY pz, c DESC",
-      "pz"
-    ).foreach { case (answer, at) => withClue("[O20] ")(at shouldBe answer.size - 1) }
-    // O21: ties by the key DESC, which Elasticsearch breaks by the key ASC: after its ties
-    placedAmong(
-      "SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY c DESC, pz DESC",
-      "SELECT pz, COUNT(*) AS c FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY c DESC, pz DESC",
-      "pz"
-    ).foreach { case (answer, at) => withClue("[O21] ")(betweenNeighbours(answer, at, "c")) }
-    // O22: a date histogram, sent ordered by its key only: between a row it follows and one it
-    // precedes (January 3, February 1, March 2; the NULL group 2)
-    placedAmong(
-      "SELECT DATE_TRUNC(d, MONTH) AS m, COUNT(*) AS c FROM ngs_nv GROUP BY DATE_TRUNC(d, MONTH) " +
-      "ORDER BY c DESC",
-      "SELECT DATE_TRUNC(d, MONTH) AS m, COUNT(*) AS c FROM ngs_nv WHERE d IS NOT NULL " +
-      "GROUP BY DATE_TRUNC(d, MONTH) ORDER BY c DESC",
-      "m"
-    ).foreach { case (answer, at) =>
-      withClue("[O22] ") {
-        at should (be > 0 and be < answer.size - 1)
-        betweenNeighbours(answer, at, "c")
+  it should "answer no group for a LIMIT 0" in {
+    rows("SELECT pz, COUNT(*) AS c FROM ngs_w GROUP BY pz ORDER BY c DESC LIMIT 0") shouldBe empty
+  }
+
+  /** A date histogram has no size and orders by its key: the months, their text up to the month,
+    * and their counts, in the answer's order.
+    */
+  it should "order and cut a date histogram as DuckDB does" in {
+    def months(index: String, rest: String): Seq[(String, String)] = {
+      val month = "DATE_TRUNC(d, MONTH)"
+      val (where, order) =
+        if (rest.startsWith("WHERE")) rest.splitAt(rest.indexOf(" ORDER BY ") max 0) else ("", rest)
+      val sql =
+        s"SELECT $month AS m, COUNT(*) AS c FROM $index $where GROUP BY $month $order".trim
+      rows(sql).map { r =>
+        val m = r.getOrElse("m", null)
+        (if (m == null) "NULL" else String.valueOf(m).take(7), norm(r("c")))
       }
     }
-    // O23: an AVG, a group with no value (c) placed apart by Elasticsearch -- first on 8, last on
-    // 6.8 (NaN): that block left out, the NULL row (24) placed by value, right before b (6)
-    placedAmong(
-      "SELECT pz, AVG(n) AS a FROM ngs_w GROUP BY pz ORDER BY a DESC",
-      "SELECT pz, AVG(n) AS a FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY a DESC",
-      "pz"
-    ).foreach { case (answer, at) =>
-      withClue(s"[O23] major $major ${answer.mkString(" ")}: ") {
-        answer(at + 1)("pz") shouldBe "b"
-        val keys = answer.map(_.getOrElse("pz", null))
-        if (major == 8) keys shouldBe Seq("c", null, "b", "a")
-        // DuckDB's answer, where Elasticsearch sends the group with no value last
-        if (major == 6) keys shouldBe Seq(null, "b", "a", "c")
-      }
+    val (jan, feb, mar, may) = ("2024-01", "2024-02", "2024-03", "2024-05")
+    months("ngs_hk", "ORDER BY c DESC LIMIT 2") shouldBe Seq(mar -> "3", jan -> "2")
+    months("ngs_hk", "ORDER BY c DESC, m DESC") shouldBe
+    Seq(mar -> "3", jan -> "2", may -> "1", feb -> "1")
+    months("ngs_hk", "ORDER BY m DESC LIMIT 2 OFFSET 1") shouldBe Seq(mar -> "3", feb -> "1")
+    // no NULL group beside it: cut all the same
+    months("ngs_hk", "WHERE d IS NOT NULL ORDER BY c DESC LIMIT 2") shouldBe
+    Seq(mar -> "3", jan -> "2")
+    rows(
+      "SELECT DATE_TRUNC(d, MONTH) AS m, COUNT(*) AS c FROM ngs_hk WHERE d IS NOT NULL " +
+      "GROUP BY DATE_TRUNC(d, MONTH) LIMIT 3"
+    ) should have size 3
+    // its NULL group among them
+    months("ngs_nv", "ORDER BY c DESC, m") shouldBe
+    Seq(jan -> "3", mar -> "2", "NULL" -> "2", feb -> "1")
+  }
+
+  it should "rank by the month the first groups a HAVING keeps inside the months" in {
+    fixtures
+    val sql =
+      "SELECT DATE_TRUNC(d, MONTH) AS mo, k, RANK() OVER (ORDER BY mo DESC) AS r FROM ngs_og " +
+      "WHERE d IS NOT NULL GROUP BY DATE_TRUNC(d, MONTH), k " +
+      "HAVING MIN(n) > 1290 OR MIN(n) < 5 ORDER BY r, k LIMIT 2"
+    // the first groups of the last month are not among them
+    rows(sql).map(r => (String.valueOf(r("mo")).take(7), norm(r("k")), norm(r("r")))) shouldBe
+    Seq(("2023-07", "k_1291", "1"), ("2023-07", "k_1292", "1"))
+  }
+
+  it should "be the order an INSERT ... SELECT writes the first groups of" in {
+    fixtures
+    val table = "ngs_ins_order"
+    def written(select: String): Seq[Map[String, String]] = {
+      ddl(s"DROP TABLE IF EXISTS $table")
+      ddl(s"CREATE TABLE $table (k KEYWORD, v BIGINT)")
+      inserted(s"INSERT INTO $table (k, v) AS $select")
+      api.refresh(table)
+      rows(s"SELECT k, v FROM $table").map(r => Map("k" -> norm(r("k")), "v" -> norm(r("v"))))
     }
+    written(
+      "SELECT s AS k, COUNT(*) AS v FROM ngs_hk GROUP BY s ORDER BY v DESC, s DESC LIMIT 2"
+    ) should contain theSameElementsAs Seq(
+      Map("k" -> "a", "v"  -> "2"),
+      Map("k" -> "bb", "v" -> "1")
+    )
+    written(
+      "SELECT pz AS k, MIN(n) AS v FROM ngs_w WHERE pz IS NOT NULL GROUP BY pz ORDER BY v DESC " +
+      "LIMIT 1"
+    ) shouldBe Seq(Map("k" -> "b", "v" -> "4"))
+    written(
+      "SELECT category AS k, COUNT(*) AS v FROM group_by_completeness_nulls GROUP BY category " +
+      "HAVING COUNT(*) > 30 ORDER BY category LIMIT 1"
+    ) shouldBe Seq(Map("k" -> "cat_31", "v" -> "31"))
   }
 
   // ---- writes (AC8, A-3) ------------------------------------------------------------------------

@@ -368,7 +368,7 @@ class GroupedAggregateValueSpec extends AnyFlatSpec with Matchers {
     asTheLevelsAnswer.take(2)
   }
 
-  it should "be sorted by an ORDER BY the levels cannot give, NULL last ascending" in {
+  it should "be sorted by an ORDER BY the levels cannot give, NULL last under both directions" in {
     ordered(
       "SELECT g1, k, COUNT(*) AS c FROM t GROUP BY g1, k ORDER BY k DESC, g1 ASC",
       asTheLevelsAnswer
@@ -378,11 +378,11 @@ class GroupedAggregateValueSpec extends AnyFlatSpec with Matchers {
       "SELECT g1, k, COUNT(*) AS c FROM t GROUP BY g1, k ORDER BY c ASC, g1 ASC LIMIT 4",
       asTheLevelsAnswer
     ).map(r => (r._1, r._2)) shouldBe Seq(("w", "c"), ("x", "b"), ("y", "a"), ("z", "b"))
-    // descending, NULL first
+    // descending, NULL last too (DuckDB): 2, then the first by g1 of those of 1
     ordered(
       "SELECT g1, k, COUNT(*) AS c FROM t GROUP BY g1, k ORDER BY c DESC, g1 ASC LIMIT 2",
       asTheLevelsAnswer
-    ).map(r => (r._1, r._2)) shouldBe Seq(("y", "c"), ("x", "a"))
+    ).map(r => (r._1, r._2)) shouldBe Seq(("x", "a"), ("w", "c"))
   }
 
   it should "skip the OFFSET's groups, then be cut to the LIMIT" in {
@@ -470,8 +470,7 @@ class GroupedAggregateValueSpec extends AnyFlatSpec with Matchers {
     Seq(ListMap("g1" -> "x", "k" -> "a"), ListMap("g1" -> "x", "k" -> "b"))
   }
 
-  it should "place a NULL aggregate where the same ORDER BY over one level places it" in {
-    // Elasticsearch orders a MAX with no value below every value (its -Infinity), any other above
+  it should "place a NULL aggregate last under both directions" in {
     val maxes = Seq(("z", "a", null), ("y", "a", 900.0), ("x", "a", 5.0), ("w", "c", 7.0))
     def byMax(direction: String) =
       ordered(
@@ -479,13 +478,13 @@ class GroupedAggregateValueSpec extends AnyFlatSpec with Matchers {
         maxes
       ).map(_._1)
     byMax("DESC") shouldBe Seq("y", "w", "x", "z")
-    byMax("ASC") shouldBe Seq("z", "x", "w", "y")
+    byMax("ASC") shouldBe Seq("x", "w", "y", "z")
     def byMin(direction: String) =
       ordered(
         s"SELECT g1, k, MIN(n) AS c FROM t GROUP BY g1, k ORDER BY c $direction",
         maxes
       ).map(_._1)
-    byMin("DESC") shouldBe Seq("z", "y", "w", "x")
+    byMin("DESC") shouldBe Seq("y", "w", "x", "z")
     byMin("ASC") shouldBe Seq("x", "w", "y", "z")
   }
 
