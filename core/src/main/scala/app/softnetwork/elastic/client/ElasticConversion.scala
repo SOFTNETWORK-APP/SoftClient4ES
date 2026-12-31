@@ -380,8 +380,9 @@ trait ElasticConversion {
           .foreach(why => throw HiddenGroups(why))
         // groups with no value first: only one shard tells them
         if (response.path("_shards").path("total").asInt(1) > 1)
-          order.page.flatMap(_.oneShard).foreach { why =>
-            throw HiddenGroups(why.copy(ranked = order.ranks.nonEmpty), whole = true)
+          order.page.flatMap(_.oneShard).foreach { case (why, from) =>
+            if (cuts.exists(_.level >= from))
+              throw HiddenGroups(why.copy(ranked = order.ranks.nonEmpty), whole = Some(from))
           }
         // every row in the statement's order, then the page once it is known to hold its groups
         val all = orderGroupedRows(rows, order.copy(limit = None, offset = None))(identity)

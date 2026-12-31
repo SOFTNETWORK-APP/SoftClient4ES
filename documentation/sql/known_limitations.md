@@ -732,7 +732,9 @@ and an index whose setting is lower fails at the first fetch with Elasticsearch'
   multi-column `GROUP BY` (its `search.max_buckets`). The statement is answered as usual when the
   groups it does answer hold the first ones: `ORDER BY` the keys, or `COUNT`, `SUM`, `MIN`, `MAX`,
   `AVG` or a percentile, ascending or descending, `NULLS FIRST` or not, however many groups have no
-  value. It is refused with a `400` that says why when every group must be read: a ranking of the
+  value. It is refused with a `400` that says why when every group must be read: `NULLS FIRST` over an
+  index of several shards, with a `HAVING` or not (a group with no value on one shard may have one on
+  another), a ranking of the
   groups [whose first ones do not carry their ranks](dql_statements.md#row_number--rank--dense_rank-ranking-windows), and an `ORDER BY` over an
   aggregate of the elements of an `UNNEST`; and, over several keys, when `NULLS FIRST` or a ranking
   needs every value of the first key and it has more. With a `HAVING`, and none of those, it is not

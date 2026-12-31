@@ -49,14 +49,15 @@ import scala.util.control.NoStackTrace
   * @param groups
   *   the groups each level answered, all its parents together
   * @param whole
-  *   every group tells them, and nothing less (`GroupedRowOrder.Page.oneShard`)
+  *   the place of the outermost level whose every group tells them, with those of the levels below,
+  *   and nothing less (`GroupedRowOrder.Page.oneShard`)
   */
 private[client] final case class HiddenGroups(
   why: GroupedRowOrder.Hidden,
   page: Option[Seq[ListMap[String, Any]]] = None,
   short: Seq[HiddenGroups.Short] = Nil,
   groups: Seq[Long] = Nil,
-  whole: Boolean = false
+  whole: Option[Int] = None
 ) extends RuntimeException("The first groups of this GROUP BY are not told by its page")
     with NoStackTrace
 
@@ -165,9 +166,10 @@ private[client] object GroupsRequest {
     hidden: HiddenGroups
   ): Option[GroupsRequest] =
     if (asked.every) None
-    else if (hidden.whole) {
+    else if (hidden.whole.isDefined) {
       val root = JacksonConfig.objectMapper.readTree(asked.body)
-      if (raised(root))
+      val levels = asked.order.flatMap(_.page).toList.flatMap(_.levels)
+      if (raised(root, levels.take(hidden.whole.getOrElse(0)).toSet))
         Some(
           asked.copy(
             body = JacksonConfig.objectMapper.writeValueAsString(root),
@@ -495,12 +497,16 @@ private[client] object GroupsRequest {
     * Every group is `Bucket.DefaultSize`, the default `search.max_buckets`, less the buckets of the
     * NULL groups the body carries: with them, one level that holds more groups than that is
     * answered to its size, its NULL group beside it, never refused for one bucket too many.
+    *
+    * @param but
+    *   the levels left as they are
     */
-  private def raised(root: JsonNode): Boolean = {
+  private def raised(root: JsonNode, but: Set[String] = Set.empty): Boolean = {
     val size = Bucket.DefaultSize - nullBuckets(root)
-    val less = levelsOf(root).flatMap { case (_, level) => termsOf(level).toList }.filter {
-      _.path("size").asInt(0) < size
-    }
+    val less = levelsOf(root)
+      .filterNot { case (name, _) => but(name) }
+      .flatMap { case (_, level) => termsOf(level).toList }
+      .filter(_.path("size").asInt(0) < size)
     less.foreach(_.put("size", size))
     less.nonEmpty
   }

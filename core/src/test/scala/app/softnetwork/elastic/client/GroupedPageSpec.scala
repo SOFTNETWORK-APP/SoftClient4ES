@@ -1170,6 +1170,23 @@ class GroupedPageSpec extends AnyFlatSpec with Matchers {
     asked("ORDER BY c DESC, k LIMIT 2", placed = false)._2 shouldBe Seq(Seq(2))
   }
 
+  it should "ask of several shards the levels the aggregate orders, no other" in {
+    val rest = "ORDER BY g, m DESC NULLS FIRST LIMIT 2"
+    def asked(sql: String, groups: Seq[Group]): (Seq[Any], Seq[Seq[Int]]) = {
+      val (rows, requests) = answered(sql)(new TermsClient(groups, shards = 5))
+      (keys(rows, "k"), requests)
+    }
+    // the first level alone is cut, and its key orders it
+    val thin =
+      Seq(in("x", "a", 1, 3), in("x", "b", 1, null), in("y", "a", 1, 5), in("z", "a", 1, 1))
+    asked(twoLevels + rest, thin) shouldBe ((Seq("b", "a"), Seq(Seq(2, 2))))
+    // the second one is cut: it is asked whole, inside the first groups of the first
+    val wide = in("x", "c", 1, 7) +: thin
+    asked(twoLevels + rest, wide) shouldBe ((Seq("b", "c"), Seq(Seq(2, 2), Seq(2, every))))
+    // the aggregate comes after every key: it orders nothing
+    asked(min("ORDER BY k, m DESC NULLS FIRST LIMIT 2"), minDesc)._2 shouldBe Seq(Seq(2))
+  }
+
   "A ranking of the groups" should "count every group, then take the ORDER BY and the LIMIT" in {
     val groups = Seq(group("a", 3, 3), group("b", 2, 12), group("d", 1, null), group("c", 1, 7))
     def ranked(function: String, over: String, rest: String): (Seq[(Any, Any)], Seq[Seq[Int]]) = {

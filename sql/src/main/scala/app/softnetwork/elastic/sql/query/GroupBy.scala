@@ -1115,9 +1115,11 @@ object GroupedRowOrder {
     *   the levels `every` is about, by their places: all of them, or those [[placed]] still asks
     *   whole
     * @param oneShard
-    *   the sort column whose groups with no value the ORDER BY wants FIRST, an aggregate: one shard
+    *   the sort column whose groups with no value the ORDER BY wants FIRST, an aggregate, and the
+    *   outermost level it orders (those above are ordered by their keys, before it): one shard
     *   alone tells them. Of several, each answers first the groups that have no value THERE, and
-    *   those that have one elsewhere are read as NULL
+    *   those that have one elsewhere are read as NULL. Not even a HAVING is answered from such a
+    *   page
     */
   case class Page(
     groups: Int,
@@ -1128,7 +1130,7 @@ object GroupedRowOrder {
     unordered: Boolean = false,
     every: Option[Hidden] = None,
     whole: Set[Int] = Set.empty,
-    oneShard: Option[Hidden] = None
+    oneShard: Option[(Hidden, Int)] = None
   )
 
   /** The request whose page holds the first n + m groups of its statement, whatever their number
@@ -1570,16 +1572,26 @@ object GroupedRowOrder {
     }
 
   /** [[Page.oneShard]]: the first aggregate `request`, or one of its rankings, wants its groups
-    * with no value of first.
+    * with no value of first, with the first of `levels` no key before it orders; `None` when the
+    * keys before it order them all: it orders nothing.
     */
-  private def firstNull(request: SingleSearch, levels: Seq[Bucket]): Option[Hidden] = {
+  private def firstNull(request: SingleSearch, levels: Seq[Bucket]): Option[(Hidden, Int)] = {
+    def in(sorts: Seq[FieldSort]): Option[(Hidden, Int)] =
+      sorts.zipWithIndex
+        .collectFirst {
+          case (sort, i)
+              if asksNullsFirst(sort) && columnOf(request, levels, sort).exists(_.mayBeNull) =>
+            val before = sorts.take(i)
+            val from = levels.indexWhere(level => !before.exists(namesLevel(_, level)))
+            Hidden(columnOf(request, levels, sort).map(_.name)) -> from
+        }
+        .filter(_._2 >= 0)
     val ranked =
       if (request.ranksGroups) RankedGroups.of(request).getOrElse(Nil) else Nil
-    (sortsOf(request) ++ ranked.flatMap(_.window.orderBy.map(_.sorts).getOrElse(Nil)))
-      .filter(asksNullsFirst)
-      .flatMap(sort => columnOf(request, levels, sort).filter(_.mayBeNull).toList)
+    (sortsOf(request) +: ranked.map(_.window.orderBy.map(_.sorts).getOrElse(Nil)))
+      .flatMap(sorts => in(sorts).toList)
+      .sortBy(_._2)
       .headOption
-      .map(column => Hidden(Some(column.name)))
   }
 
   /** Are the rows of `buckets` ordered here: ONE level, or levels none of which is an UNNEST

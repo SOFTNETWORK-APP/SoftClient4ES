@@ -2074,8 +2074,9 @@ Beside a `GROUP BY` they rank the **groups**
 the `GROUP BY` keys and by aggregates, returned by the `SELECT` or not. A rank counts every group,
 whatever the `LIMIT`, and the statement's `ORDER BY` may name it. With a `LIMIT`, only the first groups
 are read when they carry their ranks: no `PARTITION BY`, and an `ORDER BY` that starts with the rank
-(ascending) or with the keys of the `OVER` (`ORDER BY r LIMIT 10`), or none. Any other ranking reads
-every group. A `HAVING` filters the groups before they are ranked, so it cannot read the rank: filter
+(ascending) or with the keys of the `OVER` (`ORDER BY r LIMIT 10`), or none; and, over several `GROUP BY`
+keys, when the `OVER` and the `ORDER BY` order the last one, by itself or by an aggregate. Any other
+ranking reads every group. A `HAVING` filters the groups before they are ranked, so it cannot read the rank: filter
 on it in the `WHERE` of an enclosing `SELECT`.
 
 ```sql
