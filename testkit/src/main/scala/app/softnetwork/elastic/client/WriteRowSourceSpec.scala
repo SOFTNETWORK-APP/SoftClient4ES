@@ -91,6 +91,10 @@ case class WriteRowSourceRank(id: String, g: String, rn: Long)
   *   - A LIMIT above `max_result_window` writes and streams its rows.
   *   - `scroll` / `scrollAsUnchecked` answer what `run` / `searchAsUnchecked` answer, with the
   *     schema `run` carries.
+  *   - A PRIMARY KEY holds one row per key, whatever its characters and whichever write stored it:
+  *     an upsert addresses the `_id` the table's pipeline writes, and a row 0.25.0 stored under
+  *     another `_id` is updated there. A CREATE TABLE AS inherits a key that keeps every row.
+  *   - An item a bulk request fails is reported as itself, not as another one of its `_id`.
   *
   * The oracle is the query's answer on the same client; the stored side is the target's raw
   * `_search` (`_id` and `_source`), never a SQL read-back.
@@ -438,7 +442,7 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
     val request = new Request(method, path)
     if (body.nonEmpty) request.setEntity(new NStringEntity(body, ContentType.APPLICATION_JSON))
     scala.io.Source
-      .fromInputStream(restClient.performRequest(request).getEntity.getContent)
+      .fromInputStream(restClient.performRequest(request).getEntity.getContent, "UTF-8")
       .mkString
   }
 
@@ -1281,5 +1285,496 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
     val sql =
       s"SELECT id, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM $src ORDER BY id LIMIT 3"
     scrollAs[WriteRowSourceRank](sql) shouldBe searchAs[WriteRowSourceRank](sql)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // One row per PRIMARY KEY
+  // ---------------------------------------------------------------------------------------------
+
+  behavior of "A PRIMARY KEY"
+
+  /** Each key and the `_id` the table's pipeline gives it, written out: MEASURED on 6.8.23,
+    * 7.17.29, 8.18.3 and 9.0.3. The key itself is the `_id` 0.25.0 gave it in an upsert.
+    */
+  private val pkIds: Seq[(String, String)] = Seq(
+    """DOM\bob"""      -> """DOM\\bob""",
+    """q"t"""          -> """q\"t""",
+    "tab\tx"           -> """tab\tx""",
+    s"soh${1.toChar}x" -> ("soh\\" + "u0001x"),
+    "/<&é😀"           -> "/<&é😀",
+    "plain"            -> "plain"
+  )
+  private val pkKeys: Seq[String] = pkIds.map(_._1)
+  private val pkTemplateIds: Seq[String] = pkIds.map(_._2)
+
+  /** A row per key, its value `from`, `from + 1`, ... */
+  private def pkRows(from: Int): Seq[(String, Int)] =
+    pkKeys.zipWithIndex.map { case (k, i) => k -> (from + i) }
+
+  private def sqlText(text: String): String =
+    "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
+
+  private def json(fields: (String, Any)*): String = {
+    val node = mapper.createObjectNode()
+    fields.foreach {
+      case (name, text: String) => node.put(name, text)
+      case (name, n: Int)       => node.put(name, n)
+      case (name, other)        => throw new IllegalArgumentException(s"$name: $other")
+    }
+    node.toString
+  }
+
+  /** `documents`, each under its `_id`, stored as an earlier version left them: no pipeline runs.
+    */
+  private def seed(index: String, documents: Seq[(String, String)]): Unit = {
+    val body = documents.map { case (id, source) =>
+      s"""{"index":${json("_id" -> id)}}\n$source\n"""
+    }.mkString
+    val typed = if (major < 7) s"/$index/_doc" else s"/$index"
+    val response = mapper.readTree(raw("POST", s"$typed/_bulk?pipeline=_none&refresh=true", body))
+    withClue(s"$response ") { response.path("errors").asBoolean(true) shouldBe false }
+    ()
+  }
+
+  /** What `index` holds: `_id`, key and value of each document, in the order of the values. */
+  private def pkStored(index: String): Seq[(String, String, Int)] = {
+    raw("POST", s"/$index/_refresh")
+    val hits = mapper
+      .readTree(raw("POST", s"/$index/_search", """{"size": 1000, "query": {"match_all": {}}}"""))
+      .path("hits")
+      .path("hits")
+      .elements()
+      .asScala
+      .toList
+    hits
+      .map { hit =>
+        val source = hit.path("_source")
+        (hit.path("_id").asText(), source.path("k").asText(), source.path("v").asInt())
+      }
+      .sortBy(_._3)
+  }
+
+  private def pkExpected(ids: Seq[String], from: Int): Seq[(String, String, Int)] =
+    ids.zip(pkRows(from)).map { case (id, (k, v)) => (id, k, v) }
+
+  private def pkTable(table: String): Unit = {
+    drop(table)
+    runOk(s"CREATE TABLE $table (k KEYWORD, v INT, PRIMARY KEY (k))")
+    ()
+  }
+
+  private def copyFrom(lines: Seq[String], target: String, upsert: Boolean): String = {
+    val file = java.io.File.createTempFile("wrs_pk", ".jsonl")
+    file.deleteOnExit()
+    java.nio.file.Files.write(file.toPath, lines.mkString("", "\n", "\n").getBytes("UTF-8"))
+    s"""COPY INTO $target FROM "${file.getAbsolutePath}"""" +
+    (if (upsert) " ON CONFLICT DO UPDATE" else "")
+  }
+
+  /** The statement that writes rows into `target (k, v)`, an upsert or not. */
+  private type PkWrite = (String, Seq[(String, Int)], Boolean) => String
+
+  private val pkValues: PkWrite = (target, rows, upsert) =>
+    rows
+      .map { case (k, v) => s"(${sqlText(k)}, $v)" }
+      .mkString(s"INSERT INTO $target (k, v) VALUES ", ", ", "") +
+    (if (upsert) " ON CONFLICT DO UPDATE" else "")
+
+  private val pkSelect: PkWrite = (target, rows, upsert) => {
+    val source = s"${target}_src"
+    drop(source)
+    create(source, """{"properties": {"k": {"type": "keyword"}, "v": {"type": "integer"}}}""")
+    seed(source, rows.zipWithIndex.map { case ((k, v), i) => s"s$i" -> json("k" -> k, "v" -> v) })
+    s"INSERT INTO $target (k, v) AS SELECT k, v FROM $source" +
+    (if (upsert) " ON CONFLICT DO UPDATE" else "")
+  }
+
+  private val pkCopy: PkWrite = (target, rows, upsert) =>
+    copyFrom(rows.map { case (k, v) => json("k" -> k, "v" -> v) }, target, upsert)
+
+  private val pkRoutes: Seq[(String, PkWrite)] =
+    Seq("VALUES" -> pkValues, "SELECT" -> pkSelect, "COPY INTO" -> pkCopy)
+
+  private def pkDrop(tables: String*): Unit =
+    tables.foreach { table =>
+      drop(table)
+      drop(s"${table}_src")
+    }
+
+  pkRoutes.zipWithIndex.foreach { case ((route, write), i) =>
+    it should s"hold one row per key, inserted then upserted: $route (pk W1)" in {
+      val target = s"wrs_pk1_$i"
+      pkTable(target)
+      try {
+        runOk(write(target, pkRows(0), false))
+        pkStored(target) shouldBe pkExpected(pkTemplateIds, 0)
+        runOk(write(target, pkRows(100), true))
+        pkStored(target) shouldBe pkExpected(pkTemplateIds, 100)
+      } finally pkDrop(target)
+      // upserted first: the row an INSERT then replaces
+      pkTable(target)
+      try {
+        runOk(write(target, pkRows(0), true))
+        runOk(write(target, pkRows(100), false))
+        pkStored(target) shouldBe pkExpected(pkTemplateIds, 100)
+      } finally pkDrop(target)
+    }
+
+    it should s"update the rows 0.25.0 upserted where they are: $route (pk W2)" in {
+      val target = s"wrs_pk2_$i"
+      drop(target)
+      runOk(
+        s"CREATE TABLE $target (k KEYWORD, v INT, w KEYWORD, u INT SCRIPT AS (v * 2), " +
+        "PRIMARY KEY (k))"
+      )
+      try {
+        seed(
+          target,
+          pkRows(0).map { case (k, v) => k -> json("k" -> k, "v" -> v, "w" -> s"w$v", "u" -> 0) }
+        )
+        // twice: the second upsert finds what the first one wrote
+        Seq(100, 200).foreach { from =>
+          runOk(write(target, pkRows(from), true))
+          pkStored(target) shouldBe pkExpected(pkKeys, from)
+        }
+        val rows = stored(target).map(_.source).sortBy(_.path("v").asInt())
+        rows.map(_.path("w").asText()) shouldBe pkKeys.indices.map(v => s"w$v")
+        rows.map(_.path("u").asInt()) shouldBe pkKeys.indices.map(v => 2 * (200 + v))
+      } finally pkDrop(target)
+    }
+  }
+
+  it should "not take a row for another whose key is its _id (pk W3)" in {
+    val target = "wrs_pk3"
+    val (key, escaped) = ("""q"t""", """q\"t""")
+    def upsert(k: String, v: Int): Unit = {
+      runOk(s"INSERT INTO $target (k, v) VALUES (${sqlText(k)}, $v) ON CONFLICT DO UPDATE")
+      ()
+    }
+    // the key `q"t` is stored under `q\"t`, the text of the other key
+    pkTable(target)
+    try {
+      runOk(s"INSERT INTO $target (k, v) VALUES (${sqlText(key)}, 1)")
+      upsert(escaped, 2)
+      pkStored(target).map { case (_, k, v) => k -> v } shouldBe Seq(key -> 1, escaped -> 2)
+    } finally pkDrop(target)
+    // the other key, stored there by 0.25.0
+    pkTable(target)
+    try {
+      seed(target, Seq(escaped -> json("k" -> escaped, "v" -> 1)))
+      Seq(2, 3).foreach { v =>
+        upsert(key, v)
+        pkStored(target).map { case (_, k, v) => k -> v } shouldBe Seq(escaped -> 1, key -> v)
+      }
+    } finally pkDrop(target)
+  }
+
+  it should "hold one row per key read in an object (pk W4)" in {
+    val target = "wrs_pk4"
+    drop(target)
+    runOk(s"CREATE TABLE $target (a.b KEYWORD, c KEYWORD, v INT, PRIMARY KEY (a.b, c))")
+    def docs(from: Int): Seq[String] =
+      Seq(1, 2).map(b => s"""{"a":{"b":"$b"},"c":"c","v":${from + b}}""")
+    try {
+      Seq(0, 10).foreach { from =>
+        runOk(copyFrom(docs(from), target, upsert = true))
+        pkStored(target).map { case (id, _, v) => id -> v } shouldBe
+        Seq("1||c" -> (from + 1), "2||c" -> (from + 2))
+      }
+    } finally pkDrop(target)
+  }
+
+  it should "hold one row per array key (pk W4)" in {
+    val target = "wrs_pk4a"
+    drop(target)
+    runOk(s"CREATE TABLE $target (g ARRAY<KEYWORD>, v INT, PRIMARY KEY (g))")
+    try {
+      runOk(copyFrom(Seq("""{"g":["x","y"],"v":1}"""), target, upsert = false))
+      runOk(copyFrom(Seq("""{"g":["x","y"],"v":2}"""), target, upsert = true))
+      pkStored(target).map { case (id, _, v) => id -> v } shouldBe Seq("{0=x, 1=y}" -> 2)
+    } finally pkDrop(target)
+  }
+
+  it should "refuse a NULL key, naming its column, and write nothing (pk W5)" in {
+    val target = "wrs_pk5"
+    drop(target)
+    runOk(s"CREATE TABLE $target (a KEYWORD, b KEYWORD, v INT, PRIMARY KEY (a, b))")
+    def refusal(sql: String): (Option[Int], String) =
+      Await.result(client.run(sql), 120.seconds) match {
+        case ElasticFailure(error) => (error.statusCode, error.message)
+        case ElasticSuccess(other) => fail(s"[$sql] expected a refusal, got $other")
+      }
+    try {
+      Seq("", " ON CONFLICT DO UPDATE").foreach { conflict =>
+        refusal(
+          s"INSERT INTO $target (a, b, v) VALUES ('0', '0', 0), ('1', NULL, 1)$conflict"
+        ) shouldBe (
+          (
+            Some(400),
+            s"INSERT INTO $target ... VALUES gives no value for its primary key column 'b': a " +
+            "document key cannot be NULL, so nothing was written. Give the column a value."
+          )
+        )
+        refusal(
+          copyFrom(Seq("""{"a":"1","b":null,"v":1}"""), target, upsert = conflict.nonEmpty)
+        ) shouldBe (
+          (
+            Some(400),
+            s"A row written to $target has no value for its primary key column 'b': a document key " +
+            "cannot be NULL."
+          )
+        )
+      }
+      count(target) shouldBe 0L
+      // the counterfactual: a NULL in a column that is no key
+      runOk(s"INSERT INTO $target (a, b, v) VALUES ('1', '1', NULL)")
+      count(target) shouldBe 1L
+    } finally pkDrop(target)
+  }
+
+  it should "hold one row per key and partition (pk W6)" in {
+    val target = "wrs_pk6"
+    val days = Seq("2024-01-15", "2024-01-16")
+    def partition(day: String): String = s"$target-$day"
+    def clean(): Unit = {
+      days.foreach(day => Try(raw("DELETE", s"/${partition(day)}")))
+      drop(target)
+    }
+    def write(day: String, from: Int, upsert: Boolean): Unit = {
+      val rows = pkRows(from).map { case (k, v) => s"(${sqlText(k)}, '$day', $v)" }
+      runOk(
+        rows.mkString(s"INSERT INTO $target (k, d, v) VALUES ", ", ", "") +
+        (if (upsert) " ON CONFLICT DO UPDATE" else "")
+      )
+      ()
+    }
+    def created(): Unit = {
+      clean()
+      runOk(
+        s"CREATE TABLE $target (k KEYWORD, d DATE, v INT, PRIMARY KEY (k)) PARTITION BY d (DAY)"
+      )
+      // a partitioned table is a template: its name answers once an alias names a partition
+      raw("PUT", s"/${partition(days.head)}", s"""{"aliases": {"$target": {}}}""")
+      ()
+    }
+    // inserted, then upserted; the second partition is created by the upsert
+    created()
+    try {
+      write(days.head, 0, upsert = false)
+      pkStored(partition(days.head)) shouldBe pkExpected(pkTemplateIds, 0)
+      write(days.head, 100, upsert = true)
+      write(days(1), 200, upsert = true)
+      pkStored(partition(days.head)) shouldBe pkExpected(pkTemplateIds, 100)
+      pkStored(partition(days(1))) shouldBe pkExpected(pkTemplateIds, 200)
+    } finally clean()
+    // the rows of one partition stored by 0.25.0's upserts
+    created()
+    try {
+      seed(
+        partition(days.head),
+        pkRows(0).map { case (k, v) => k -> json("k" -> k, "d" -> days.head, "v" -> v) }
+      )
+      write(days.head, 100, upsert = true)
+      write(days(1), 200, upsert = true)
+      pkStored(partition(days.head)) shouldBe pkExpected(pkKeys, 100)
+      pkStored(partition(days(1))) shouldBe pkExpected(pkTemplateIds, 200)
+    } finally clean()
+  }
+
+  it should "keep the client's _id where no pipeline is attached (pk W7)" in {
+    val target = "wrs_pk7"
+    pkTable(target)
+    try {
+      raw("PUT", s"/$target/_settings", """{"index": {"default_pipeline": "_none"}}""")
+      runOk(pkValues(target, pkRows(0), false))
+      pkStored(target) shouldBe pkExpected(pkKeys, 0)
+      runOk(pkValues(target, pkRows(100), true))
+      pkStored(target) shouldBe pkExpected(pkKeys, 100)
+    } finally pkDrop(target)
+  }
+
+  it should "hold one row per key once copied into a table of the same key (pk W8)" in {
+    val (twice, once) = ("wrs_pk8", "wrs_pk8_c")
+    pkTable(twice)
+    pkTable(once)
+    try {
+      // each row twice, where the two `_id`s differ, as 0.25.0 could leave them
+      runOk(pkValues(twice, pkRows(0), false))
+      seed(twice, pkRows(0).map { case (k, v) => k -> json("k" -> k, "v" -> v) })
+      count(twice) shouldBe 10L
+      runOk(s"INSERT INTO $once (k, v) SELECT k, v FROM $twice")
+      pkStored(once) shouldBe pkExpected(pkTemplateIds, 0)
+      runOk(pkValues(once, pkRows(100), true))
+      pkStored(once) shouldBe pkExpected(pkTemplateIds, 100)
+    } finally pkDrop(twice, once)
+  }
+
+  it should "take the rows of a JOIN, stored or not under their caller's _id (pk W9)" in {
+    val target = "wrs_pk9"
+    pkTable(target)
+    try {
+      val digests = pkKeys.indices.map(i => s"digest-$i")
+      // the first three stored by a JOIN of an earlier version, the last three by an INSERT
+      val rows = pkRows(0)
+      seed(
+        target,
+        digests.zip(rows).take(3).map { case (id, (k, v)) => id -> json("k" -> k, "v" -> v) }
+      )
+      runOk(pkValues(target, rows.drop(3), false))
+      implicit val bulkOptions: BulkOptions = BulkOptions(defaultIndex = target)
+      val schema = client.getIndex(target).get.get.schema
+      Seq(100, 200).foreach { from =>
+        val items = digests.zip(pkRows(from)).toList.map { case (id, (k, v)) =>
+          BulkItem(target, BulkAction.UPDATE, json("k" -> k, "v" -> v), Some(id), None)
+        }
+        val result =
+          Await.result(client.bulkUpsertWithResult(Source(items), schema, Seq("k")), 120.seconds)
+        (result.successCount, result.failedCount) shouldBe ((6, 0))
+        pkStored(target) shouldBe pkExpected(digests.take(3) ++ pkTemplateIds.drop(3), from)
+      }
+    } finally pkDrop(target)
+  }
+
+  it should "never store two keys as one row (pk W10)" in {
+    val target = "wrs_pk10"
+    // `a`, n backslashes, `b`: the table's `_id` of one is the text of the next
+    def key(n: Int): String = "a" + "\\" * n + "b"
+    def upsert(rows: (String, Int)*): Unit = {
+      runOk(pkValues(target, rows, true))
+      ()
+    }
+    // hex SHA-1 of `key(2)`, whose `_id` holds the row 0.25.0 upserted for `key(4)`
+    val ids = Seq(key(4), key(2), "d5457f3d5e76129c750d9be3e7d258c3ce5727a7")
+    val keys = Seq(4, 1, 2).map(key)
+    def expected(from: Int): Seq[(String, String, Int)] =
+      ids.zip(keys).zipWithIndex.map { case ((id, k), i) => (id, k, from + i) }
+    Seq[(String, () => Unit)](
+      "one statement" -> (() => upsert(key(1) -> 1, key(2) -> 2)),
+      "two statements" -> { () =>
+        upsert(key(1) -> 1)
+        upsert(key(2) -> 2)
+      }
+    ).foreach { case (which, write) =>
+      withClue(s"[$which] ") {
+        pkTable(target)
+        try {
+          seed(target, Seq(key(4) -> json("k" -> key(4), "v" -> 0)))
+          write()
+          pkStored(target) shouldBe expected(0)
+          // found again, where each is
+          upsert(keys.zipWithIndex.map { case (k, i) => k -> (10 + i) }: _*)
+          pkStored(target) shouldBe expected(10)
+        } finally pkDrop(target)
+      }
+    }
+  }
+
+  it should "hold a key whose _id would be over 512 bytes (pk W10)" in {
+    val target = "wrs_pk10l"
+    val long = "k" * 513
+    pkTable(target)
+    try {
+      Seq(1, 2).foreach { v =>
+        runOk(pkValues(target, Seq(long -> v), true))
+        pkStored(target) shouldBe Seq(("8459ccad325dfb9b8316edd4e9cfd345d378dd18", long, v))
+      }
+    } finally pkDrop(target)
+  }
+
+  it should "keep every row of a CREATE TABLE ... AS SELECT (pk W11)" in {
+    val (source, orders, dotted) = ("wrs_pk11", "wrs_pk11_o", "wrs_pk11_d")
+    // one `id` in both; a row without one; an explicit NULL in a composite key
+    val (one, two, nulls) = ("wrs_pk11_1", "wrs_pk11_2", "wrs_pk11_n")
+    val sources = Seq(source, orders, dotted, one, two, nulls)
+    sources.foreach(drop)
+    runOk(s"CREATE TABLE $source (a KEYWORD, b KEYWORD, v INT, PRIMARY KEY (a, b))")
+    runOk(
+      s"CREATE TABLE $orders (k KEYWORD, items ARRAY<STRUCT> FIELDS (sku KEYWORD), PRIMARY KEY (k))"
+    )
+    runOk(s"CREATE TABLE $dotted (a.b KEYWORD, c KEYWORD, v INT, PRIMARY KEY (a.b, c))")
+    runOk(s"CREATE TABLE $one (id KEYWORD, v INT, PRIMARY KEY (id))")
+    runOk(s"CREATE TABLE $two (id KEYWORD, v INT)")
+    runOk(s"CREATE TABLE $nulls (a KEYWORD, b KEYWORD, v INT, PRIMARY KEY (a, b))")
+    try {
+      runOk(s"INSERT INTO $one (id, v) VALUES ('1', 10)")
+      seed(two, Seq("x" -> """{"id":"1","v":20}""", "y" -> """{"v":30}"""))
+      seed(
+        nulls,
+        Seq(
+          "x||"  -> """{"a":"x","b":null,"v":1}""",
+          "x||1" -> """{"a":"x","b":"1","v":2}"""
+        )
+      )
+      runOk(
+        s"INSERT INTO $source (a, b, v) VALUES ('x', '1', 1), ('x', '2', 2), ('y', '1', 3), " +
+        "('y', '2', 4)"
+      )
+      runOk(
+        copyFrom(
+          Seq(
+            """{"k":"o1","items":[{"sku":"s1"},{"sku":"s2"}]}""",
+            """{"k":"o2","items":[{"sku":"s1"}]}"""
+          ),
+          orders,
+          upsert = false
+        )
+      )
+      runOk(
+        copyFrom(
+          Seq(1, 2).map(b => s"""{"a":{"b":"$b"},"c":"c","v":$b}"""),
+          dotted,
+          upsert = false
+        )
+      )
+      sources.foreach(client.refresh)
+      val keyed = Set("x||1", "x||2", "y||1", "y||2")
+      Seq[(String, Long, Option[Set[String]])](
+        // the whole key, each column itself
+        (s"SELECT a, b, v FROM $source", 4L, Some(keyed)),
+        // every document, whatever its key holds
+        (s"SELECT * FROM $source", 4L, None),
+        (s"SELECT * FROM $nulls", 2L, None),
+        // two indices, which may each hold a key
+        (s"SELECT * FROM $one, $two", 3L, None),
+        (s"SELECT id, v FROM $one, $two", 3L, None),
+        // part of it, or another column under its name
+        (s"SELECT a, v FROM $source", 4L, None),
+        (s"SELECT b AS a, v FROM $source", 4L, None),
+        (s"SELECT a.b, c, v FROM $dotted", 2L, None),
+        (s"SELECT c, v FROM $dotted", 2L, None),
+        (s"SELECT o.k, i.sku FROM $orders AS o JOIN UNNEST(o.items) AS i", 3L, None),
+        // the rows of a GROUP BY
+        (s"SELECT a, COUNT(*) AS n FROM $source GROUP BY a", 2L, Some(Set("x", "y"))),
+        (s"SELECT a, v, COUNT(*) AS n FROM $source GROUP BY a, v", 4L, None)
+      ).zipWithIndex.foreach { case ((select, rows, ids), i) =>
+        // a name each: nothing one statement leaves is read by the next
+        val target = s"wrs_pk11_c$i"
+        drop(target)
+        try withClue(s"[$select] ") {
+          runOk(s"CREATE TABLE $target AS $select")
+          count(target) shouldBe rows
+          answer(runOk(select))._1 should have size rows
+          ids.foreach(stored(target).map(_.id).toSet shouldBe _)
+        } finally pkDrop(target)
+      }
+    } finally pkDrop(sources: _*)
+  }
+
+  it should "report an item that failed, not another one of its _id (pk W12)" in {
+    val target = "wrs_pk12"
+    drop(target)
+    create(target, """{"properties": {"k": {"type": "keyword"}, "v": {"type": "integer"}}}""")
+    try {
+      implicit val bulkOptions: BulkOptions = BulkOptions(defaultIndex = target)
+      // one `_id` twice, Elasticsearch refusing the second item
+      val documents = Seq("""{"k":"a","v":1}""", """{"k":"a","v":"x"}""", """{"k":"b","v":3}""")
+      val items = documents.zip(Seq("a", "a", "b")).toList.map { case (document, id) =>
+        BulkItem(target, BulkAction.UPDATE, document, Some(id), None)
+      }
+      val result = Await.result(client.bulkStreamWithResult(Source(items)), 120.seconds)
+      result.failedDocuments.map(f => (f.id, f.document)) shouldBe Seq(("a", documents(1)))
+      result.successIds shouldBe Set("a", "b")
+      pkStored(target) shouldBe Seq(("a", "a", 1), ("b", "b", 3))
+    } finally drop(target)
   }
 }

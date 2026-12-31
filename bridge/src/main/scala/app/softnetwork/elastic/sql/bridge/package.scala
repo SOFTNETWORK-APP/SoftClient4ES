@@ -820,6 +820,23 @@ package object bridge {
   private[bridge] def negationOnAll(fields: Seq[String], query: Query): Query =
     not(query).filter(fields.map(existsQuery))
 
+  /** `column = value`: the ONE rendering of an equality with a literal, whichever its type. A
+    * `term` on the column's own field, but over a text Elasticsearch analyzes, whose terms are
+    * words: there the whole value is compared, as on a KEYWORD (`TextEquality`).
+    */
+  private[bridge] def equalTo(identifier: Identifier, value: Any): Query =
+    equalToOneOf(identifier, Seq(value))(termQuery(identifier.name, value))
+
+  /** [[equalTo]] for `column IN (values)`; `terms` is the query of a column that is not analyzed,
+    * which makes no text of `values`.
+    */
+  private[bridge] def equalToOneOf(identifier: Identifier, values: => Seq[Any])(
+    terms: => Query
+  ): Query =
+    TextEquality
+      .query(identifier, values.map(v => String.valueOf(v)))
+      .fold(terms)(json => rawQuery(json))
+
   implicit def expressionToQuery(expression: GenericExpression)(implicit
     timestamp: Long,
     contextType: PainlessContextType = PainlessContextType.Query,
@@ -927,26 +944,26 @@ package object bridge {
             maybeNot match {
               case Some(_) =>
                 applyNumericOp(n)(
-                  l => negationOf(identifier.name, termQuery(identifier.name, l)),
-                  d => negationOf(identifier.name, termQuery(identifier.name, d))
+                  l => negationOf(identifier.name, equalTo(identifier, l)),
+                  d => negationOf(identifier.name, equalTo(identifier, d))
                 )
               case _ =>
                 applyNumericOp(n)(
-                  l => termQuery(identifier.name, l),
-                  d => termQuery(identifier.name, d)
+                  l => equalTo(identifier, l),
+                  d => equalTo(identifier, d)
                 )
             }
           case NE | DIFF =>
             maybeNot match {
               case Some(_) =>
                 applyNumericOp(n)(
-                  l => termQuery(identifier.name, l),
-                  d => termQuery(identifier.name, d)
+                  l => equalTo(identifier, l),
+                  d => equalTo(identifier, d)
                 )
               case _ =>
                 applyNumericOp(n)(
-                  l => negationOf(identifier.name, termQuery(identifier.name, l)),
-                  d => negationOf(identifier.name, termQuery(identifier.name, d))
+                  l => negationOf(identifier.name, equalTo(identifier, l)),
+                  d => negationOf(identifier.name, equalTo(identifier, d))
                 )
             }
           case _ => matchAllQuery()
@@ -1003,16 +1020,16 @@ package object bridge {
           case EQ =>
             maybeNot match {
               case Some(_) =>
-                negationOf(identifier.name, termQuery(identifier.name, text))
+                negationOf(identifier.name, equalTo(identifier, text))
               case _ =>
-                termQuery(identifier.name, text)
+                equalTo(identifier, text)
             }
           case NE | DIFF =>
             maybeNot match {
               case Some(_) =>
-                termQuery(identifier.name, text)
+                equalTo(identifier, text)
               case _ =>
-                negationOf(identifier.name, termQuery(identifier.name, text))
+                negationOf(identifier.name, equalTo(identifier, text))
             }
           case _ => matchAllQuery()
         }
@@ -1021,16 +1038,16 @@ package object bridge {
           case EQ =>
             maybeNot match {
               case Some(_) =>
-                negationOf(identifier.name, termQuery(identifier.name, b.value))
+                negationOf(identifier.name, equalTo(identifier, b.value))
               case _ =>
-                termQuery(identifier.name, b.value)
+                equalTo(identifier, b.value)
             }
           case NE | DIFF =>
             maybeNot match {
               case Some(_) =>
-                termQuery(identifier.name, b.value)
+                equalTo(identifier, b.value)
               case _ =>
-                negationOf(identifier.name, termQuery(identifier.name, b.value))
+                negationOf(identifier.name, equalTo(identifier, b.value))
             }
           case _ => matchAllQuery()
         }
@@ -1132,7 +1149,7 @@ package object bridge {
     import in._
     // R-54 -- each quoted number beside a whole-declared column as the whole number it rounds to
     val _values: Seq[Any] = queryValues
-    val t =
+    val t = equalToOneOf(identifier, _values) {
       _values.headOption match {
         case Some(_: Double) =>
           termsQuery(identifier.name, _values.asInstanceOf[Seq[Double]])
@@ -1142,6 +1159,7 @@ package object bridge {
           termsQuery(identifier.name, _values.asInstanceOf[Seq[Long]])
         case _ => termsQuery(identifier.name, _values.map(_.toString))
       }
+    }
     maybeNot match {
       case Some(_) => negationOf(identifier.name, t)
       case _       => t

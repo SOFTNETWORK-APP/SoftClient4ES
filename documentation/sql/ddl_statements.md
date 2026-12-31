@@ -116,7 +116,7 @@ The SQL Gateway supports the following type system:
 | `DOUBLE`            | `double`                             |
 | `REAL`              | `float`                              |
 | `BOOLEAN`           | `boolean`                            |
-| `VARCHAR` \| `TEXT` | `text` + optional `keyword` subfield |
+| `VARCHAR` \| `TEXT` | `text` + optional `keyword` subfield (see [`=` over a `VARCHAR`](#fields-for-multi-fields)) |
 | `CHAR`              | `text`                               |
 | `DECIMAL` \| `NUMERIC` \| `DEC` | `double` (approximate — no exact decimal type) |
 | `SIGNED` \| `UNSIGNED`         | `long` (both are 64-bit **signed**; aliases of `BIGINT`) |
@@ -166,6 +166,16 @@ shows what was actually created.
 `FIELDS (...)` can be used to define **multi-fields** for text columns.  
 This allows indexing the same column in multiple ways (e.g., with different analyzers).
 
+`=`, `<>`, `IN` and `NOT IN` over a `VARCHAR` compare the whole value (*since `0.26.0`*). They use a
+`KEYWORD` sub-field, or one with the `keyword` analyzer; without one they read `_source`, at a cost
+per row that holds the words of the literal. That is every row that has a value when the literals
+hold more than 500 words together (500 characters for a column that declares an `analyzer`) or only
+words the analyzer drops, and over an index pattern whose indices do not all give the column the same
+`analyzer` when one of them declares a `search_analyzer`. For a column often compared, declare it
+`KEYWORD` or give it a `KEYWORD` sub-field. A `VARCHAR` inside a nested object, or whose value
+`_source` does not hold, is compared by its words: see
+[Known limitations](known_limitations.md#types-and-values).
+
 **Example:**
 ```sql
 CREATE TABLE docs (
@@ -177,7 +187,7 @@ CREATE TABLE docs (
 ```
 
 - `content` is indexed as text.
-- `content.keyword` is a keyword sub-field.
+- `content.keyword` holds the whole value (`keyword` analyzer).
 - `content.english` is a text sub-field with the English analyzer.
 
 A column may declare its sub-fields **and** a computed value together, sub-fields first, as
@@ -322,8 +332,32 @@ CREATE TABLE users (
 - Composite PK fields must be immutable.
 - Avoid long `_id` values.
 - Mapping rules:
-	- `PRIMARY KEY (id)` → `_id = id`
+	- `PRIMARY KEY (id)` → `_id` = the value as text, `"`, `\` and control characters as JSON
+	  escapes (`a\b` → `a\\b`)
 	- `PRIMARY KEY (id, birthdate)` → `_id = "{{id}}||{{birthdate}}"`
+- A `NULL` given to a key column is refused with a 400 naming the column, except where the document
+  id keeps a `NULL` key apart (`primary_key_null_aware = true` in `SHOW CREATE TABLE`), which stores
+  it. A column of a composite key that a row leaves out reads as an empty text; a row that leaves
+  out a key of one column is refused by Elasticsearch.
+- *Since `0.26.0`*, `ON CONFLICT DO UPDATE` writes the same `_id` as `INSERT`. Up to `0.25.0` it
+  wrote another one for a key holding `"`, `\` or a control character, for a key read in an object
+  (`a.b`) and for an array key. A row stored under that `_id` is still updated where it is, and two
+  keys never share an `_id`: where the table's one holds the row of another key, or would be over
+  512 bytes, `ON CONFLICT DO UPDATE` stores the row under a digest of its key and finds it there
+  again.
+- Two copies of a row may remain: a plain `INSERT` of a key whose row is under another `_id` than
+  the table's stores a second one, as before, and so does an `ON CONFLICT DO UPDATE` without a
+  `JOIN` over a row that an `INSERT ... SELECT ... JOIN ... ON CONFLICT DO UPDATE` of `0.25.0`
+  stored. To keep one row per key, create a table of the same columns and `PRIMARY KEY` and copy the
+  rows into it (of two copies, either may be the one kept):
+
+  ```sql
+  CREATE TABLE users2 (id KEYWORD, name VARCHAR, PRIMARY KEY (id));
+  INSERT INTO users2 SELECT id, name FROM users;
+  ```
+- A pipeline that writes another `_id`, or that writes a key column (`LOWERCASE` on `id`, a
+  `DEFAULT` or a `SCRIPT AS` declared on it), decides under which `_id` an `INSERT` stores its row:
+  `ON CONFLICT DO UPDATE` then writes the key's text as it was sent, as before.
 
 ---
 
@@ -341,6 +375,10 @@ Partitioning routes documents to time-based indices using `date_index_name`.
 | HOUR            | "h"                | users-2025-12-10-09       |
 | MINUTE          | "m"                | users-2025-12-10-09-46    |
 | SECOND          | "s"                | users-2025-12-10-09-46-30 |
+
+The routing is done by the table's pipeline, for a document written to one of these indices. The
+table's own name is the template's, not an index's: `INSERT INTO` and `COPY INTO` it answer a 404, see
+[known limitations](known_limitations.md#a-table-created-with-partition-by-is-not-reached-by-its-name).
 
 ---
 
@@ -438,9 +476,22 @@ The gateway:
 > (`CREATE OR REPLACE TABLE logs_1 AS SELECT … FROM logs_*`); `FROM logs_*,-logs_1`, and a new table
 > name the pattern matches, run.
 >
-> The table inherits the columns of the source's `PRIMARY KEY` that the query selects. A `GROUP BY`
-> answers one row for the rows whose key is `NULL` (*since `0.26.0`*), and a document id cannot be
-> `NULL`: a `GROUP BY` or aggregate query answering such a row for an inherited key column is
+> The table inherits the source's `PRIMARY KEY` when that key tells every row of the query from the
+> others: the query reads one index and selects all the key's columns, each as itself (`SELECT b AS a`
+> does not select the key column `a`). A `GROUP BY` query inherits the key columns it selects when it
+> groups by them alone, or the whole key. Any other query creates a table without a `PRIMARY KEY`, and
+> every row is stored: a part of the key, a list of indices or a pattern, a `JOIN UNNEST` (*since
+> `0.26.0`*: the table inherited whichever key columns the query selected, and rows of different keys
+> replaced one another), and `SELECT *`, as before. To copy a table with its key, create the copy
+> first, then fill it:
+>
+> ```sql
+> CREATE TABLE users2 (id INT, name VARCHAR, PRIMARY KEY (id));
+> INSERT INTO users2 SELECT id, name FROM users;
+> ```
+>
+> A `GROUP BY` answers one row for the rows whose key is `NULL` (*since `0.26.0`*), and a document id
+> cannot be `NULL`: a `GROUP BY` or aggregate query answering such a row for an inherited key column is
 > refused with a 400 naming the column, **before anything is created, and before `CREATE OR
 > REPLACE` deletes the existing index**. Filter that row out (`WHERE <key> IS NOT NULL`). A source
 > whose document id keeps a `NULL` key apart (`primary_key_null_aware = true` in its `SHOW CREATE

@@ -611,6 +611,10 @@ arithmetic stored epoch-millisecond arithmetic or rejected the document at inges
 **Description:**  
 Equality comparison.
 
+On a `VARCHAR` the whole value is compared, as on a `KEYWORD` (*since `0.26.0`*; before, its words were:
+`= 'Paris Nord'` matched nothing and `= 'nord'` matched `Paris Nord`). See
+[FIELDS for Multi-fields](ddl_statements.md#fields-for-multi-fields) for its cost.
+
 **Syntax:**
 ```sql
 expr1 = expr2
@@ -741,7 +745,8 @@ SELECT * FROM t WHERE b = n;                         -- b BOOLEAN read as 1 / 0
 ### Operator: `<>`, `!=`
 
 **Description:**  
-Inequality comparison (both synonyms supported).
+Inequality comparison (both synonyms supported). On a `VARCHAR` the whole value is
+compared (*since `0.26.0`*; before, its words were).
 
 **Syntax:**
 ```sql
@@ -880,7 +885,8 @@ WHERE event_time >= '2025-01-10 09:00:00'
 ### Operator: `IN`
 
 **Description:**  
-Membership in a set of literal or numeric values, or in the values a subquery returns.
+Membership in a set of literal or numeric values, or in the values a subquery returns. On a `VARCHAR`
+the whole value is compared (*since `0.26.0`*; before, its words were).
 
 **Syntax:**
 ```sql
@@ -974,7 +980,8 @@ list, and an empty list `IN ()`, are **parse errors** — write the condition wi
 ### Operator: `NOT IN`
 
 **Description:**  
-Negated membership.
+Negated membership. On a `VARCHAR` the whole value is compared (*since `0.26.0`*; before, its words
+were).
 
 **Syntax:**
 ```sql
@@ -1306,6 +1313,9 @@ GROUP BY category;
 Pattern match using `%` and `_`.
 - `%` matches zero or more characters (converted to `.*` in regex)
 - `_` matches exactly one character (converted to `.` in regex)
+
+`LIKE`, `RLIKE`, `<`, `<=`, `>`, `>=` and `BETWEEN` over a `VARCHAR` compare its words, not the whole
+value; use a `KEYWORD` column.
 
 **Syntax:**
 ```sql
