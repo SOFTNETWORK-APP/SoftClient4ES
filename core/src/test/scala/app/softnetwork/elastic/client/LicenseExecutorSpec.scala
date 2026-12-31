@@ -24,6 +24,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import scala.collection.immutable.ListMap
 import scala.concurrent.Await
 import scala.concurrent.duration._
@@ -67,6 +68,10 @@ class LicenseExecutorSpec extends AnyFlatSpec with Matchers {
   // SHOW LICENSE
   // -------------------------------------------------------------------------
 
+  /** A year from now: a date written here expires with the licence it stands for. */
+  private val expiry: Instant =
+    Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(365L * 86400)
+
   behavior of "LicenseExecutor - SHOW LICENSE"
 
   it should "return Community defaults with NopRefreshStrategy" in {
@@ -104,7 +109,7 @@ class LicenseExecutorSpec extends AnyFlatSpec with Matchers {
         id = "test-pro",
         licenseType = LicenseType.Pro,
         features = Feature.values.toSet,
-        expiresAt = Some(Instant.parse("2026-12-31T23:59:59Z"))
+        expiresAt = Some(expiry)
       )
     }
     val executor = new LicenseExecutor(strategy = mkStrategy(proManager))
@@ -116,7 +121,7 @@ class LicenseExecutorSpec extends AnyFlatSpec with Matchers {
     row("max_clusters") shouldBe "5"
     row("max_result_rows") shouldBe "1000000"
     row("platform") shouldBe "PRODUCTION"
-    row("expires_at") shouldBe "2026-12-31T23:59:59Z"
+    row("expires_at") shouldBe expiry.toString
     row("days_remaining").asInstanceOf[Long] should be > 0L
     row("status") shouldBe "Active"
   }
@@ -207,7 +212,7 @@ class LicenseExecutorSpec extends AnyFlatSpec with Matchers {
         id = "test-staging",
         licenseType = LicenseType.Pro,
         features = Feature.values.toSet,
-        expiresAt = Some(Instant.parse("2026-12-31T23:59:59Z")),
+        expiresAt = Some(expiry),
         platform = Some(Platform.Staging)
       )
     }
@@ -238,7 +243,7 @@ class LicenseExecutorSpec extends AnyFlatSpec with Matchers {
         id = "test-dev",
         licenseType = LicenseType.Pro,
         features = Feature.values.toSet,
-        expiresAt = Some(Instant.parse("2026-12-31T23:59:59Z")),
+        expiresAt = Some(expiry),
         platform = Some(Platform.Development)
       )
     }
@@ -287,7 +292,7 @@ class LicenseExecutorSpec extends AnyFlatSpec with Matchers {
       id = "refreshed-pro",
       licenseType = LicenseType.Pro,
       features = Feature.values.toSet,
-      expiresAt = Some(Instant.parse("2027-06-30T23:59:59Z"))
+      expiresAt = Some(expiry)
     )
     val executor = new LicenseExecutor(
       strategy = mkStrategy(proManager, refreshResult = Right(newKey))
@@ -297,7 +302,7 @@ class LicenseExecutorSpec extends AnyFlatSpec with Matchers {
     row("previous_tier") shouldBe "Pro"
     row("new_tier") shouldBe "Pro"
     row("trial") shouldBe false
-    row("expires_at") shouldBe "2027-06-30T23:59:59Z"
+    row("expires_at") shouldBe expiry.toString
     row("status") shouldBe "Refreshed"
     row("message") shouldBe ""
   }
@@ -333,7 +338,7 @@ class LicenseExecutorSpec extends AnyFlatSpec with Matchers {
         id = "test-pro",
         licenseType = LicenseType.Pro,
         features = Feature.values.toSet,
-        expiresAt = Some(Instant.parse("2026-12-31T23:59:59Z"))
+        expiresAt = Some(expiry)
       )
     }
     val executor = new LicenseExecutor(
@@ -349,7 +354,7 @@ class LicenseExecutorSpec extends AnyFlatSpec with Matchers {
     row("previous_tier") shouldBe "Pro"
     row("new_tier") shouldBe "Pro"
     row("trial") shouldBe false
-    row("expires_at") shouldBe "2026-12-31T23:59:59Z"
+    row("expires_at") shouldBe expiry.toString
   }
 
   it should "include trial flag on successful refresh to trial key" in {
@@ -364,7 +369,7 @@ class LicenseExecutorSpec extends AnyFlatSpec with Matchers {
       id = "trial-pro",
       licenseType = LicenseType.Pro,
       features = Feature.values.toSet,
-      expiresAt = Some(Instant.parse("2026-07-08T23:59:59Z")),
+      expiresAt = Some(expiry),
       trial = true
     )
     val executor = new LicenseExecutor(
