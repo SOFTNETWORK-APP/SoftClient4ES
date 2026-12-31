@@ -18,7 +18,8 @@ The DML engine is:
 
 - **schema-aware** (PK, defaults, scripts, STRUCT, ARRAY<STRUCT>)
 - **pipeline-aware** (default pipeline + user pipelines)
-- **partition-aware** (date-based routing)
+- **partition-aware** (with a [limit](known_limitations.md#a-table-created-with-partition-by-is-not-reached-by-its-name)
+  on tables created with `PARTITION BY`)
 - **primary-key-aware** (upsert semantics)
 - **version-aware** (ES6 → ES9)
 
@@ -102,6 +103,7 @@ INSERT INTO dql_users (id, name, birthdate, profile) VALUES
 ### Notes:
 
 - Fields not provided in the `VALUES` clause are simply omitted from the document (Elasticsearch does not store `NULL`).
+- A `NULL` given to a PRIMARY KEY column is refused with a 400 naming the column, before any row is written (*since `0.26.0`*; a 500 before).
 - Unknown fields are rejected if the index mapping is strict.
 - All values are validated against the Elasticsearch mapping (type, format, date patterns, etc.).
 - Nested structures (`STRUCT`, `ARRAY<STRUCT>`) must match the expected JSON shape.
@@ -159,6 +161,11 @@ If the INSERT column list is omitted, the Gateway derives it from the SELECT out
 - If the index has a primary key:
 	- conflict target must match the PK exactly
 	- INSERT must include all PK columns
+	- a key holding `"`, `\` or a control character, a key read in an object (`a.b`), an array key and
+	  a key over 512 bytes cost one read of the table's pipeline per statement and one search per bulk
+	  request (1,000 rows; more where `index.max_result_window` is below 3,000): a row `0.25.0` or
+	  earlier stored under another `_id` is updated where it is (*since `0.26.0`*). Any other key
+	  costs no request
 - If the index has no primary key:
 	- ON CONFLICT requires an explicit conflict target
 	- all conflict target columns must be included in INSERT
@@ -178,8 +185,10 @@ Otherwise, a 400 error is returned.
 
 ### **4. Derive Bulk Options**
 Determines:
-- `_id` generation (PK or composite PK)
-- partitioning suffix
+- `_id` generation (PK or composite PK): the `_id` the table's pipeline writes
+- partitioning suffix: the name of a table created with `PARTITION BY` is not an index's, and
+  `INSERT INTO` it answers a 404, see
+  [known limitations](known_limitations.md#a-table-created-with-partition-by-is-not-reached-by-its-name)
 - upsert behavior (`update = DO UPDATE`)
 
 ### **5. Build Document Source**
@@ -335,9 +344,10 @@ COPY INTO performs:
 	- partitioning
 3. **Primary key extraction**
 	- PK → `_id`
-	- composite PK → concatenated `_id`
+	- composite PK → the values joined by `||`
 4. **Partitioning extraction**
-	- suffix index name based on date
+	- suffix index name based on date; `COPY INTO` a table created with `PARTITION BY` answers a 404,
+	  see [known limitations](known_limitations.md#a-table-created-with-partition-by-is-not-reached-by-its-name)
 5. **Bulk ingestion via `bulkFromFile`**
 6. **Pipeline execution**
 7. **Return of `DmlResult`**
@@ -380,10 +390,9 @@ ON CONFLICT (uuid) DO UPDATE;
 
 **Behavior**
 
-- PK = `uuid` → `_id = uuid`
+- PK = `uuid` → `_id` = the uuid
 - ON CONFLICT DO UPDATE → Bulk upsert
 - Table pipeline is applied
-- Partitioning is applied if defined
 - Returns `DmlResult(inserted = N, rejected = 0)`
 
 ---

@@ -35,7 +35,7 @@ import app.softnetwork.elastic.sql.query.{
   SingleSearch,
   Update
 }
-import app.softnetwork.elastic.sql.schema.{Schema, TableAlias}
+import app.softnetwork.elastic.sql.schema.{CompositeKey, Schema, TableAlias}
 import app.softnetwork.elastic.sql.transform.{
   TransformConfig,
   TransformCreationStatus,
@@ -1760,7 +1760,7 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
     delete: Option[Boolean],
     parentIdKey: Option[String],
     callbacks: BulkCallbacks,
-    nullAwareKey: Boolean
+    keyForm: CompositeKey.Form
   )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] =
     delegate.bulkWithResultOf(
       items,
@@ -1773,7 +1773,7 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
       delete,
       parentIdKey,
       callbacks,
-      nullAwareKey
+      keyForm
     )
 
   /** Source: Akka Streams, which provides real-time results.

@@ -45,7 +45,7 @@ import app.softnetwork.elastic.sql.query.{
   SelectStatement,
   Update
 }
-import app.softnetwork.elastic.sql.schema.{Schema, TableAlias}
+import app.softnetwork.elastic.sql.schema.{CompositeKey, Schema, TableAlias}
 import app.softnetwork.elastic.sql.transform.{
   TransformConfig,
   TransformCreationStatus,
@@ -1293,7 +1293,7 @@ class MetricsElasticClient(
   }
 
   /** TF-2c (Amendment 2) -- measured as [[bulkWithResult]], which a core body running on this
-    * wrapper (`bulkFromFile`, `insertCheckedByQuery`) called before it took a NULL-aware key.
+    * wrapper (`bulkFromFile`, `insertCheckedByQuery`) called before it took a table's key.
     */
   override private[client] def bulkWithResultOf[D](
     items: Source[D, NotUsed],
@@ -1306,7 +1306,7 @@ class MetricsElasticClient(
     delete: Option[Boolean],
     parentIdKey: Option[String],
     callbacks: BulkCallbacks,
-    nullAwareKey: Boolean
+    keyForm: CompositeKey.Form
   )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] = {
     implicit val ec: ExecutionContext = system.dispatcher
     measureAsync("bulkWithResult", Some(bulkOptions.defaultIndex)) {
@@ -1321,7 +1321,7 @@ class MetricsElasticClient(
         delete,
         parentIdKey,
         callbacks,
-        nullAwareKey
+        keyForm
       )
     }
   }

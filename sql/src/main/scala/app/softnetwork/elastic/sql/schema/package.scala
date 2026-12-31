@@ -31,10 +31,12 @@ import app.softnetwork.elastic.sql.parser.Parser
 import app.softnetwork.elastic.sql.query._
 import app.softnetwork.elastic.sql.serialization._
 import app.softnetwork.elastic.sql.time.TimeUnit
+import com.fasterxml.jackson.core.io.JsonStringEncoder
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.slf4j.{Logger, LoggerFactory}
 
+import scala.annotation.tailrec
 import scala.collection.immutable.ListMap
 import scala.jdk.CollectionConverters._
 import scala.language.implicitConversions
@@ -992,7 +994,10 @@ package object schema {
     *     one counts as Elasticsearch's 100), written only when some member sets it -- the merged
     *     table's `settings` stay empty ([[mergedInnerResultWindow]]);
     *   - [[MergedMappingsKey]]: each field path whose members map it with different Elasticsearch
-    *     types (`Column.mappingType`), with those types ([[mixedMappings]]).
+    *     types (`Column.mappingType`), with those types ([[mixedMappings]]);
+    *   - [[MergedTextsKey]]: each field path some member maps as an analyzed text, with what a
+    *     comparison of its whole value must know and the merged column does not say
+    *     ([[AnalyzedText]]), or `false` where the whole value cannot be compared.
     *
     * Private to the process: [[Table.indexMappings]] and [[Table.sql]] drop it, so a `CREATE TABLE
     * … AS SELECT … FROM <pattern>` never writes it into its target, nor does `SHOW CREATE TABLE`
@@ -1007,6 +1012,11 @@ package object schema {
     * string of those types, sorted and joined by [[MergedTypesSeparator]] (`date,keyword`).
     */
   private val MergedMappingsKey: String = "mappings"
+
+  /** [[MergedKey]] 's entry: the [[AnalyzedText]] of each field path whose merged column does not
+    * say it.
+    */
+  private val MergedTextsKey: String = "texts"
 
   /** The separator of the types of one path in [[MergedMappingsKey]]: no Elasticsearch type name
     * holds it. One `StringValue` per path, never a `StringValues`: each `StringValues` built
@@ -1090,6 +1100,18 @@ package object schema {
       case _ => Map.empty
     }
 
+  /** The [[AnalyzedText]] of every path [[mergedSchema]] recorded one for, parsed from the table's
+    * `mappings` (`Table.mergedTexts`).
+    */
+  private def mergedTextsOf(
+    mappings: ListMap[String, Value[_]]
+  ): Map[String, Option[AnalyzedText]] =
+    mergedEntryOf(mappings).flatMap(_.get(MergedTextsKey)) match {
+      case Some(ObjectValue(paths)) =>
+        paths.iterator.map { case (path, text) => path -> AnalyzedText.read(text) }.toMap
+      case _ => Map.empty
+    }
+
   /** `mappings` without the [[MergedKey]] entry of their `_meta`: what a table WRITES (its index
     * mapping, its DDL). The same `mappings` when they carry none.
     */
@@ -1101,15 +1123,16 @@ package object schema {
       case _ => mappings
     }
 
-  /** `table` (a merged one, [[mergedSchema]]) carrying its members' [[MergedKey]] entry: `window`
-    * and `mixed`, each only when it holds something; `table` itself when neither does.
+  /** `table` (a merged one, [[mergedSchema]]) carrying its members' [[MergedKey]] entry: `window`,
+    * `mixed` and `texts`, each only when it holds something; `table` itself when none does.
     */
   private def withMergedEntry(
     table: Table,
     window: Option[Int],
-    mixed: Seq[(String, Set[String])]
+    mixed: Seq[(String, Set[String])],
+    texts: Seq[(String, Option[AnalyzedText])]
   ): Table =
-    if (window.isEmpty && mixed.isEmpty) table
+    if (window.isEmpty && mixed.isEmpty && texts.isEmpty) table
     else {
       // each path's types as one string (`MergedTypesSeparator`), the paths in one pass
       val paths: ListMap[String, Value[_]] =
@@ -1119,7 +1142,16 @@ package object schema {
       val entry: Seq[(String, Value[_])] =
         window.toList.map(w => MergedWindowKey -> (IntValue(w): Value[_])) ++
         (if (paths.isEmpty) Nil
-         else List(MergedMappingsKey -> (ObjectValue(paths): Value[_])))
+         else List(MergedMappingsKey -> (ObjectValue(paths): Value[_]))) ++
+        (if (texts.isEmpty) Nil
+         else
+           List(
+             MergedTextsKey -> (ObjectValue(
+               listMapOf[String, Value[_]](texts.iterator.map { case (path, text) =>
+                 path -> AnalyzedText.written(text)
+               })
+             ): Value[_])
+           ))
       val meta: ListMap[String, Value[_]] = table.mappings.get("_meta") match {
         case Some(ObjectValue(value)) => value
         case _                        => ListMap.empty
@@ -1177,6 +1209,14 @@ package object schema {
     // TF-2d (D6) -- each path the members map with different Elasticsearch types, with those types:
     // written by the disagreement branch only, so a field the members agree on pays nothing
     val mixed = scala.collection.mutable.LinkedHashMap.empty[String, Set[String]]
+    // each path some member maps as an analyzed text whose merged column does not say how to
+    // compare its whole value (`query.TextEquality`): it is the `keyword` of another member, names
+    // an analyzer an index does not have, or a sub-field another index normalizes. The column
+    // itself stays: a table created from the pattern is mapped as it, a sort reads its type.
+    // `None` where another member maps the path as a number, a date...: Elasticsearch finds `5.0`
+    // for '5' there, and the text of `_source` is not the literal's, so the comparison keeps the
+    // `term` query in every index
+    val texts = scala.collection.mutable.LinkedHashMap.empty[String, Option[AnalyzedText]]
     // the column the indices that disagree on a field give it, as the deciding index maps it; `None`
     // for a field left with no type
     def latticeColumn(columns: Seq[Column]): Option[Column] =
@@ -1231,8 +1271,9 @@ package object schema {
           val mapped = byName.flatMap(_.get(column))
           val first = mapped.head
           val multiFields = merge(mapped.map(_.multiFields), s"$path.")
-          if (mapped.tail.forall(sameMapping(first, _))) first.copy(multiFields = multiFields)
-          else {
+          val merged = if (mapped.tail.forall(sameMapping(first, _))) {
+            first.copy(multiFields = multiFields)
+          } else {
             // one pass over the members' columns, no copy of them: a type already seen adds nothing
             val mappingTypes = mapped.foldLeft(Set.empty[String])(_ + _.mappingType)
             if (mappingTypes.size > 1) mixed.put(path, mappingTypes)
@@ -1247,6 +1288,14 @@ package object schema {
                 )
             }
           }
+          if (mapped.exists(_.analyzed)) {
+            val text =
+              if (mapped.forall(_.holdsText))
+                Some(AnalyzedText.of(mapped, everywhere = mapped.size == members.size))
+              else None
+            if (merged.analyzedText != text) texts.put(path, text)
+          }
+          merged
         }
         .toList
     }
@@ -1262,7 +1311,12 @@ package object schema {
         Some(windows.map(_.getOrElse(NestedElements.DefaultInnerHitsSize)).min)
       else None
     (
-      withMergedEntry(Table(name, columns = columns.sortBy(_.name)).update(), window, mixed.toSeq),
+      withMergedEntry(
+        Table(name, columns = columns.sortBy(_.name)).update(),
+        window,
+        mixed.toSeq,
+        texts.toSeq
+      ),
       disagreements
     )
   }
@@ -1802,23 +1856,247 @@ package object schema {
     /** The `_id` of a document whose key columns hold `values`, in the declared order. */
     def id(values: Seq[String]): String = values.mkString(separator)
 
-    /** TF-2c (A-15, Amendment 2) -- the `_id` the table's pipeline writes for `document`, built on
-      * the client (`BulkApi`) so that an upsert addresses the document the pipeline stored: each of
-      * `columns`' top-level value, in order, joined by [[id]]. The template key (`nullAware =
-      * false`) keeps main's rule, `getOrElse(c, "").toString` -- an absent column is "", as the
-      * mustache template renders it; a NULL-aware key ([[PrimaryKeyProcessor.nullAware]]) writes
-      * [[NullComponent]] for a column NULL or absent, else its `toString`, as [[nullAwareScript]]
-      * does (#292).
+    /** Who writes a row's `_id`, hence the text of its key values: [[Table.keyForm]]. */
+    sealed trait Form
+
+    object Form {
+
+      /** The table's pipeline renders [[template]]: Elasticsearch writes each value as the inside
+        * of a JSON string (`a\b` as `a\\b`).
+        *
+        * A table NAMES its pipeline, and an `ALTER PIPELINE` or a user's own may hold anything: an
+        * upsert reads it before it looks for a row ([[rendersTemplate]]).
+        *
+        * @param pipeline
+        *   the table's default pipeline
+        * @param finalPipeline
+        *   the one run after it, if any ([[leavesKey]])
+        */
+      final case class Template(pipeline: String, finalPipeline: Option[String] = None) extends Form
+
+      /** The table's pipeline runs [[nullAwareScript]]: a value's text, unescaped. */
+      case object NullAware extends Form
+
+      /** No pipeline writes the `_id`: the client's is stored, each value's text as it is. */
+      case object ClientOnly extends Form
+    }
+
+    /** The `_id` of `document`, whose key is `columns` in their declared order: the one its table
+      * stores it under, so that an upsert addresses the row its pipeline stored. The ONE rule for
+      * every write built on the client.
+      *
+      * `Template` reads a column as Elasticsearch's mustache does: the top-level field of that
+      * name, else, for a dotted one, the value along its path; an absent one is "". An explicit
+      * NULL is refused ([[NullKeyColumn]]), except by `NullAware`, which writes [[NullComponent]]
+      * for it.
       */
-    def idOf(document: Map[String, Any], columns: Seq[String], nullAware: Boolean): String =
-      if (nullAware)
-        id(columns.map { c =>
-          document.get(c) match {
-            case Some(value) if value != null => value.toString
-            case _                            => NullComponent
-          }
-        })
-      else id(columns.map(c => document.getOrElse(c, "").toString))
+    def idOf(document: Map[String, Any], columns: Seq[String], form: Form): String =
+      form match {
+        case _: Form.Template =>
+          id(columns.map { c =>
+            valueOf(document, c) match {
+              case Some(null)  => throw NullKeyColumn(c)
+              case Some(value) => escaped(rendered(value))
+              case None        => ""
+            }
+          })
+        case Form.NullAware =>
+          id(columns.map { c =>
+            along(document, c.split('.').toList) match {
+              case Some(value) if value != null => value.toString
+              case _                            => NullComponent
+            }
+          })
+        case Form.ClientOnly =>
+          columns.find(c => document.get(c).exists(_ == null)).foreach(c => throw NullKeyColumn(c))
+          textOf(document, columns)
+      }
+
+    /** The `_id` a plain INSERT sends: the key's text, which a pipeline that writes the `_id`
+      * replaces, and under which any other table stores the row. A NULL is refused as [[idOf]]
+      * refuses it.
+      */
+    def insertIdOf(document: Map[String, Any], columns: Seq[String], form: Form): String =
+      form match {
+        case _: Form.Template =>
+          columns
+            .find(c => valueOf(document, c).exists(_ == null))
+            .foreach(c => throw NullKeyColumn(c))
+          textOf(document, columns)
+        case _ => idOf(document, columns, form)
+      }
+
+    /** The `_id` 0.25.0 gave `document`, whoever writes it: no escape, a top-level field only. */
+    private def textOf(document: Map[String, Any], columns: Seq[String]): String =
+      id(columns.map(c => String.valueOf(document.getOrElse(c, ""))))
+
+    /** The `_id` 0.25.0 gave `document` in an upsert into a table whose `_id` is [[template]] 's,
+      * where it may be another one than `id`, the one [[idOf]] gives it, or hold another row. A row
+      * a table holds only through upserts is stored there. `None` when both are the one `_id` of
+      * this key, and when it is empty: Elasticsearch stored nothing under it.
+      */
+    def earlierIdOf(
+      document: Map[String, Any],
+      columns: Seq[String],
+      id: String
+    ): Option[String] = {
+      val earlier = textOf(document, columns)
+      // 0.25.0 read no path: every value of a dotted column gave the text of an empty one
+      def shared = columns.exists(c => c.indexOf('.') > 0 && !document.contains(c))
+      if (earlier.isEmpty || (earlier == id && !shared)) None else Some(earlier)
+    }
+
+    /** The `_id` a row of a JOIN is given by the engine that runs it (`ArrowBulkAdapter.deriveId`,
+      * softclient4es-arrow), the hex SHA-1 of its key's text, joined by the separator AS
+      * CONFIGURED: the same text here, so that both address one row. `document` takes it where its
+      * table's `_id` is not free: no other key has it.
+      */
+    def digestOf(document: Map[String, Any], columns: Seq[String]): String = {
+      val text = columns
+        .map(c => String.valueOf(valueOf(document, c).getOrElse("")))
+        .mkString(sqlConfig.compositeKeySeparator)
+      java.security.MessageDigest
+        .getInstance("SHA-1")
+        .digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        .iterator
+        .map(b => f"$b%02x")
+        .mkString
+    }
+
+    /** Elasticsearch refuses a longer `_id` (in UTF-8 bytes), and an empty one. */
+    private val MaxIdBytes = 512
+
+    def writable(id: String): Boolean =
+      id.nonEmpty &&
+      (id.length * 3 <= MaxIdBytes ||
+      id.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= MaxIdBytes)
+
+    /** Whether `pipeline`, its JSON as Elasticsearch holds it, gives each row the `_id`
+      * [[template]] renders from the key the client sent: it holds the table's own processor, and
+      * no other may write the `_id` or a column of the key. One that comes after counts too: the
+      * row would hold another key than the one it is addressed by.
+      */
+    def rendersTemplate(pipeline: String, columns: Seq[String]): Boolean = {
+      val (own, others) = processorsOf(pipeline).partition(isTemplate(_, columns))
+      own.nonEmpty && !others.exists(mayWriteKey(_, columns))
+    }
+
+    /** Whether no processor of `pipeline` may write the `_id` or a column of the key. */
+    def leavesKey(pipeline: String, columns: Seq[String]): Boolean =
+      !processorsOf(pipeline).exists(mayWriteKey(_, columns))
+
+    private def processorsOf(pipeline: String): List[JsonNode] =
+      mapper.readTree(pipeline).path("processors").elements().asScala.toList
+
+    private def isTemplate(processor: JsonNode, columns: Seq[String]): Boolean = {
+      val options = processor.path(IngestProcessorType.Set.name)
+      options.path("field").asText() == "_id" &&
+      options.path("value").asText() == template(columns) &&
+      !Seq("if", "override", "copy_from", "media_type", "on_failure").exists(o => options.has(o))
+    }
+
+    /** Whether `processor` may write the `_id` or a column of the key: `true` for any whose writes
+      * are not read here.
+      */
+    private def mayWriteKey(processor: JsonNode, columns: Seq[String]): Boolean = {
+      val kind = processor.fieldNames().next()
+      val options = processor.get(kind)
+      def names(option: String): Seq[String] = {
+        val value = options.path(option)
+        val texts = if (value.isArray) value.elements().asScala.toList else List(value)
+        texts.filter(_.isTextual).map(_.asText().stripPrefix("_source."))
+      }
+      val written: Option[Seq[String]] = kind match {
+        case _ if options.has("on_failure")         => None
+        case IngestProcessorType.DateIndexName.name => Some(Nil) // the `_index`
+        case IngestProcessorType.Script.name        => scriptWrites(options.path("source").asText())
+        case IngestProcessorType.Set.name | IngestProcessorType.Remove.name =>
+          Some(names("field")).filter(_.nonEmpty)
+        case IngestProcessorType.Rename.name => Some(names("field") ++ names("target_field"))
+        case IngestProcessorType.Enrich.name => Some(names("target_field")).filter(_.nonEmpty)
+        case "lowercase" | "uppercase" | "trim" | "convert" =>
+          Seq(names("target_field"), names("field")).find(_.nonEmpty)
+        case _ => None
+      }
+      written.forall(_.exists { name =>
+        name.contains("{{") || ("_id" +: columns).exists { column =>
+          column == name || column.startsWith(s"$name.") || name.startsWith(s"$column.")
+        }
+      })
+    }
+
+    /** The paths a Painless ingest script assigns; `None` when it uses `ctx` otherwise than through
+      * a path (`ctx['a']`, `def d = ctx`), changes what a path holds by a method, or has no source
+      * here (a stored script).
+      */
+    private def scriptWrites(source: String): Option[Seq[String]] = {
+      val code = PainlessOperandForm.withoutLiterals(source)
+      if (code.trim.isEmpty || UnreadWrite.findFirstIn(code).isDefined) None
+      else Some(Assigned.findAllMatchIn(code).map(_.group(1).replace("?", "").drop(1)).toList)
+    }
+
+    private val UnreadWrite =
+      """\bctx\b(?!\??\.\w)|\bctx(?:\??\.\w+)*\??\.(?:put|remove|clear|add)\w*\s*\(""".r
+
+    private val Assigned =
+      """\bctx((?:\??\.\w+)+)\s*(?:(?:[-+*/%&|^]|<<|>>>?)?=(?![=~])|\+\+|--)""".r
+
+    /** The value of a key column as the template reads it, `Some(null)` for an explicit NULL. */
+    private def valueOf(document: Map[String, Any], column: String): Option[Any] =
+      document.get(column) match {
+        case None if column.indexOf('.') > 0 => along(document, column.split('.').toList)
+        case found                           => found
+      }
+
+    /** The value at `path`, `None` where a step is missing or is not an object. */
+    @tailrec
+    private def along(value: Any, path: List[String]): Option[Any] =
+      value match {
+        case fields: scala.collection.Map[_, _] =>
+          val found = fields.asInstanceOf[scala.collection.Map[String, Any]].get(path.head)
+          if (path.tail.isEmpty || found.isEmpty) found else along(found.get, path.tail)
+        case _ => None
+      }
+
+    /** A value's text as mustache writes it: a list is a map of its positions (`{0=x, 1=y}`), what
+      * it holds, and an object, the text of the Java collection Elasticsearch reads them into.
+      */
+    private def rendered(value: Any): String =
+      value match {
+        case text: String => text
+        case items: scala.collection.Seq[_] =>
+          items.iterator.zipWithIndex
+            .map { case (item, i) => s"$i=${javaOf(item)}" }
+            .mkString("{", ", ", "}")
+        case other => String.valueOf(javaOf(other))
+      }
+
+    private def javaOf(value: Any): Any =
+      value match {
+        case items: scala.collection.Seq[_] =>
+          val list = new java.util.ArrayList[Any](items.size)
+          items.foreach(item => list.add(javaOf(item)))
+          list
+        case fields: scala.collection.Map[_, _] =>
+          // a HashMap, as Elasticsearch parses a document: its order is the text's
+          val map = new java.util.HashMap[Any, Any]()
+          fields.foreach { case (name, field) => map.put(name, javaOf(field)) }
+          map
+        case other => other
+      }
+
+    /** `text` as Elasticsearch's mustache encodes it, with the encoder it uses: MEASURED equal on
+      * 6.8.23, 7.17.29, 8.18.3 and 9.0.3. The very same String when nothing is escaped.
+      */
+    private[schema] def escaped(text: String): String = {
+      var i = 0
+      while (i < text.length && !isEscaped(text.charAt(i))) i += 1
+      if (i == text.length) text
+      else new String(JsonStringEncoder.getInstance().quoteAsString(text))
+    }
+
+    /** The characters `JsonStringEncoder.quoteAsString` escapes. */
+    private[schema] def isEscaped(c: Char): Boolean = c < ' ' || c == '"' || c == '\\'
 
     /** TF-2c (D10, A-1) -- the `_id` component of a NULL key value in a NULL-aware key (a view's,
       * whose GROUP BY answers the NULL group): a NUL, which the template cannot write (a NULL
@@ -1828,11 +2106,11 @@ package object schema {
     val NullComponent: String = "\u0000"
 
     /** TF-2c (D10, A-1) -- the Painless source of a NULL-aware `_id`: each key column's value as
-      * the template renders it, `toString()` -- [[id]] 's rule, MEASURED equal to the template on
-      * every key type a view groups by (Elasticsearch 8.18.3) -- or [[NullComponent]] where the
-      * column is NULL or absent, joined by `separator`'s literal text in the declared order. A
-      * dotted column is read along its path, as the template reads it. ONE rendering:
-      * [[PrimaryKeyProcessor]] writes it, [[nullAwareColumns]] reads it back.
+      * the template reads it, `toString()`, which the template also escapes ([[Form]]) -- MEASURED
+      * equal to the template on every key type a view groups by (Elasticsearch 8.18.3) -- or
+      * [[NullComponent]] where the column is NULL or absent, joined by `separator`'s literal text
+      * in the declared order. A dotted column is read along its path, as the template reads it. ONE
+      * rendering: [[PrimaryKeyProcessor]] writes it, [[nullAwareColumns]] reads it back.
       */
     def nullAwareScript(columns: Seq[String], separator: String = separator): String = {
       val components = columns.zipWithIndex.map { case (column, i) =>
@@ -2477,6 +2755,116 @@ package object schema {
   // SCHEMA COMPONENTS
   // ========================================================================
 
+  /** The Elasticsearch types of a field whose text is analyzed ([[Column.analyzed]]). */
+  private val AnalyzedTypes: Set[String] =
+    Set("text", "match_only_text", "search_as_you_type", "annotated_text")
+
+  /** The Elasticsearch types of a field that holds properties, and no value of its own. */
+  private val ObjectTypes: Set[String] = Set("object", "nested", "passthrough")
+
+  /** The Elasticsearch types of a field whose value is the text `_source` holds. */
+  private val TextTypes: Set[String] =
+    AnalyzedTypes ++ Set("keyword", "constant_keyword", "wildcard")
+
+  /** What a comparison of the whole value (`query.TextEquality`) must know of a text Elasticsearch
+    * analyzes, in ONE index or in every index of a pattern.
+    *
+    * @param analyzer
+    *   an `analyzer` the mapping declares; when `searched`, the one every index has for the field,
+    *   `None` when they do not share one
+    * @param searched
+    *   whether an index searches the field with another analyzer than it indexes it with
+    *   (`search_analyzer`): a `match` must then name `analyzer`
+    * @param wholeFields
+    *   the sub-fields whose terms are the values, in every index that maps them, each with the
+    *   longest value it holds
+    */
+  private[sql] final case class AnalyzedText(
+    analyzer: Option[String],
+    searched: Boolean,
+    wholeFields: Seq[(String, Int)]
+  ) {
+
+    /** The first sub-field that holds every value of `longest` characters or fewer. */
+    def exactField(longest: Int): Option[String] = wholeFields.find(_._2 >= longest).map(_._1)
+
+    /** As the entry of a table's `mappings` or of a column's options; [[AnalyzedText.read]] reads
+      * it back.
+      */
+    private[schema] def value: Value[_] = {
+      val fields: Value[_] = ObjectValue(
+        listMapOf[String, Value[_]](wholeFields.iterator.map { case (name, longest) =>
+          name -> IntValue(longest)
+        })
+      )
+      val entry: Seq[(String, Value[_])] =
+        analyzer.toList.map(a => "analyzer" -> (StringValue(a): Value[_])) ++
+        List("searched" -> (BooleanValue(searched): Value[_]), "fields" -> fields)
+      ObjectValue(ListMap(entry: _*))
+    }
+  }
+
+  private[sql] object AnalyzedText {
+
+    /** `None`, the whole value cannot be compared, as `false`; [[read]] reads both back. */
+    private[schema] def written(text: Option[AnalyzedText]): Value[_] =
+      text.fold[Value[_]](BooleanValue(false))(_.value)
+
+    private[schema] def read(value: Value[_]): Option[AnalyzedText] = value match {
+      case ObjectValue(entry) =>
+        Some(
+          AnalyzedText(
+            analyzer = entry.get("analyzer").collect { case StringValue(a) => a },
+            searched = entry.get("searched").exists {
+              case BooleanValue(b) => b
+              case _               => false
+            },
+            wholeFields = entry.get("fields") match {
+              case Some(ObjectValue(fields)) =>
+                fields.toList.collect { case (name, IntValue(longest)) => name -> longest }
+              case _ => Nil
+            }
+          )
+        )
+      case _ => None
+    }
+
+    /** Of the ONE field `columns` map, an index each, one of them at least as an analyzed text;
+      * `everywhere`: whether every index of the pattern maps it. An index that lacks the field may
+      * lack its analyzer too, and Elasticsearch fails a `match` that names an analyzer the index
+      * does not define, mapped or not.
+      */
+    private[schema] def of(columns: Seq[Column], everywhere: Boolean): AnalyzedText = {
+      val analyzers = columns.map(_.optionText("analyzer")).distinct
+      val searched = columns.exists(_.options.contains("search_analyzer"))
+      AnalyzedText(
+        analyzer =
+          if (!searched) analyzers.flatten.headOption
+          else if (everywhere && analyzers.size == 1) analyzers.head
+          else None,
+        searched = searched,
+        wholeFields = wholeFields(columns)
+      )
+    }
+
+    /** The sub-fields that hold the whole value in EVERY index that maps them, each with the
+      * shortest of their limits: a `keyword` first, as a `terms` query over a `wildcard` is one
+      * clause per value.
+      */
+    private def wholeFields(columns: Seq[Column]): Seq[(String, Int)] = {
+      val fields = columns.flatMap(_.multiFields)
+      val whole = fields.map(_.name).distinct.flatMap { name =>
+        val named = fields.filter(_.name == name)
+        val limits = named.flatMap(_.wholeValueLength.toList)
+        if (limits.size == named.size)
+          List((name, limits.min, named.exists(_.mappingType == "wildcard")))
+        else Nil
+      }
+      val (wildcards, others) = whole.partition(_._3)
+      (others ++ wildcards).map { case (name, longest, _) => name -> longest }
+    }
+  }
+
   /** Definition of a column within a table
     *
     * @param name
@@ -2771,6 +3159,64 @@ package object schema {
       * it its own way.
       */
     lazy val foreignMapping: Boolean = mappingType != SQLTypeUtils.elasticType(dataType)
+
+    /** The option `name` as text. */
+    private[schema] def optionText(name: String): Option[String] =
+      options.get(name).map(v => String.valueOf(v.value))
+
+    /** Whether Elasticsearch analyzes this column: its terms are the WORDS of a value, never the
+      * value. A text whose `analyzer` is `keyword` holds the value itself.
+      */
+    private[sql] def analyzed: Boolean =
+      AnalyzedTypes.contains(mappingType) && !optionText("analyzer").contains("keyword")
+
+    /** What a comparison of the whole value must know of this column when Elasticsearch analyzes
+      * it, `None` when a `term` query compares its value. THE answer (#292) for the comparisons
+      * (`query.TextEquality`): read from the [[MergedKey]] option of a column `Table.asCompared`
+      * answered, else from this column's own mapping.
+      */
+    private[sql] def analyzedText: Option[AnalyzedText] =
+      options.get(MergedKey) match {
+        case Some(text)       => AnalyzedText.read(text)
+        case None if analyzed => Some(AnalyzedText.of(Seq(this), everywhere = true))
+        case None             => None
+      }
+
+    /** The longest value the terms of this field hold as it is, `Int.MaxValue` when there is no
+      * limit; `None` for a field whose terms are not the values: analyzed, normalized, holding a
+      * `null_value` for a missing one, not indexed, or of no string type.
+      */
+    private[schema] def wholeValueLength: Option[Int] =
+      if (optionText("index").contains("false")) None
+      else
+        mappingType match {
+          case "keyword" | "wildcard" =>
+            if (options.contains("normalizer") || defaultValue.isDefined) None
+            else
+              Some(
+                optionText("ignore_above")
+                  .flatMap(n => scala.util.Try(n.trim.toInt).toOption)
+                  .getOrElse(Int.MaxValue)
+              )
+          case text if AnalyzedTypes.contains(text) && !analyzed => Some(Int.MaxValue)
+          case _                                                 => None
+        }
+
+    /** Whether the value of this column is the text `_source` holds for it. */
+    private[schema] def holdsText: Boolean = TextTypes.contains(mappingType)
+
+    /** Whether this column is a multi-field: Elasticsearch fills it with the value of its parent,
+      * and `_source` holds that value at the parent's path only. The other columns that have a
+      * parent are the properties of an object.
+      */
+    private[sql] def multiField: Boolean =
+      struct.exists(p => !ObjectTypes.contains(p.mappingType))
+
+    /** Whether some ancestor of this column is mapped `nested`: Elasticsearch keeps the elements of
+      * such a field as documents of their own, with no `_source`.
+      */
+    private[sql] def underNested: Boolean =
+      struct.exists(parent => parent.mappingType == "nested" || parent.underNested)
 
     def node: ObjectNode = node(Nil)
 
@@ -3089,6 +3535,10 @@ package object schema {
 
   case class ColumnAlreadyExists(column: String, table: String)
       extends Exception(s"Column $column already exists in table $table")
+
+  /** A row whose primary key column `column` is NULL, where no `_id` holds one. */
+  case class NullKeyColumn(column: String)
+      extends Exception(s"Primary key column $column is NULL: a document key cannot be NULL")
 
   case class TableAlias(
     table: String,
@@ -3600,6 +4050,31 @@ package object schema {
     private[elastic] lazy val mergedMappingTypes: Map[String, Set[String]] =
       mergedMappingTypesOf(mappings)
 
+    /** The [[AnalyzedText]] a pattern's merged columns do not say, by path, parsed once. */
+    private lazy val mergedTexts: Map[String, Option[AnalyzedText]] = mergedTextsOf(mappings)
+
+    /** `column`, at `path` of this table, as a RESOLVED identifier carries it: with the
+      * [[AnalyzedText]] its mapping does not say, as its [[MergedKey]] option.
+      *   - the indices of a pattern do not agree on it ([[mergedSchema]]);
+      *   - `_field_caps` names no `normalizer`, `ignore_above` nor `null_value`: no sub-field of a
+      *     text it types is known to hold the whole value.
+      *
+      * 🔴 For an identifier only: a table's own column, which is written, described and sorted by,
+      * never holds that option.
+      */
+    private[sql] def asCompared(path: String, column: Column): Column = {
+      val merged = mergedTexts.get(path)
+      val fieldCaps = tableType == TableType.FieldCapabilities
+      if (merged.isEmpty && !fieldCaps) column
+      else
+        merged.getOrElse(column.analyzedText) match {
+          case text if text.isDefined || merged.isDefined =>
+            val known = if (fieldCaps) text.map(_.copy(wholeFields = Nil)) else text
+            column.copy(options = column.options + (MergedKey -> AnalyzedText.written(known)))
+          case _ => column
+        }
+    }
+
     def sql: String = {
       // TF-2d (D6) -- a merged table's members' entry never leaves the process
       val mappings = withoutMergedKey(this.mappings)
@@ -3661,6 +4136,35 @@ package object schema {
         processors.collectFirst {
           case p: PrimaryKeyProcessor if p.nullAware && p.value == primaryKey => p
         }
+
+    /** Who writes the `_id` of a row keyed by [[primaryKey]]: the pipeline this table names, or,
+      * where it names none (`default_pipeline` removed, or `_none`), the client.
+      */
+    lazy val keyForm: CompositeKey.Form =
+      if (nullAwareKey.isDefined) CompositeKey.Form.NullAware
+      else
+        defaultPipelineName match {
+          case Some(pipeline) => CompositeKey.Form.Template(pipeline, finalPipelineName)
+          case None           => CompositeKey.Form.ClientOnly
+        }
+
+    /** Whether this table's PRIMARY KEY is made of `columns`, in any order. */
+    def isKeyedBy(columns: Seq[String]): Boolean =
+      primaryKey.nonEmpty && columns.toSet == primaryKey.toSet
+
+    /** The `_id` a write addressing its rows by `columns` (`ON CONFLICT (columns) DO UPDATE`) gives
+      * `row`. `None` when this table has no PRIMARY KEY of these columns, or Elasticsearch cannot
+      * hold that `_id` (`row` has no value for the only key column, or a text over 512 bytes): the
+      * caller's own `_id` stands. An explicit NULL is refused ([[NullKeyColumn]]).
+      *
+      * @param row
+      *   the document written, as its JSON holds it: an `_id` is the text of the JSON values, not
+      *   of the typed ones they were written from
+      */
+    def documentId(row: Map[String, Any], columns: Seq[String]): Option[String] =
+      if (isKeyedBy(columns))
+        Some(CompositeKey.idOf(row, primaryKey, keyForm)).filter(CompositeKey.writable)
+      else None
 
     /** TF-2c (D10) -- the `_id` processor of [[primaryKey]]: [[nullAwareKey]], kept as it is, else
       * the template one every table has.
@@ -4039,7 +4543,8 @@ package object schema {
       }
 
     def mergeWithSearch(search: SingleSearch): Table = {
-      val fields = search.update(Some(this)).select.fields
+      val resolved = search.update(Some(this))
+      val fields = resolved.select.fields
       val cols =
         fields.foldLeft(List.empty[Column]) { (cols, field) =>
           val colName = field.fieldAlias.map(_.alias).getOrElse(field.sourceField)
@@ -4071,8 +4576,7 @@ package object schema {
       // operand that is about to be taken away.
       val projected = this.copy(columns = cols)
       val retained = cols.map(withSatisfiableScripts(projected, _))
-      val primaryKey =
-        this.primaryKey.filter(pk => cols.exists(_.name == pk))
+      val primaryKey = inheritedKey(resolved, this.primaryKey)
       val partitionBy =
         this.partitionBy match {
           case Some(partition) =>
@@ -4087,7 +4591,13 @@ package object schema {
           columns = retained,
           primaryKey = primaryKey,
           partitionBy = partitionBy,
-          processors = retainedProcessors(projected),
+          // the `_id` of a key the target does not have would still be written. A pipeline may write
+          // one from columns no key declares: it follows the same rule
+          processors = retainedProcessors(projected).filter {
+            case key: PrimaryKeyProcessor =>
+              key.value.nonEmpty && inheritedKey(resolved, key.value.toList) == key.value.toList
+            case _ => true
+          },
           // 🔴 A CTAS target is a PLAIN INDEX, whatever it was projected FROM. Inheriting the
           // source's type made `CREATE TABLE t AS SELECT … FROM <a materialized view>` produce a
           // table typed `materialized_view`, which then:
@@ -4106,6 +4616,42 @@ package object schema {
           materializedViews = Nil
         )
         .update()
+    }
+
+    /** What the target of `CREATE TABLE ... AS search` inherits of `key`, the PRIMARY KEY of this
+      * table or the columns its pipeline writes the `_id` from, `search` resolved over this table:
+      * only what tells every row of the SELECT from the others. Two rows of one key are one
+      * document, so any other key loses rows, silently; without one each row has a generated `_id`.
+      *
+      *   - A key column is inherited when the SELECT outputs it as ITSELF: `b AS a` is not the key
+      *     column `a`. An object carries the columns in it. `*` names no column and inherits none:
+      *     it copies every document, whatever its key holds.
+      *   - The rows of this table are told apart by its WHOLE key, read from it alone: another
+      *     index may hold the same key, and an UNNEST or a JOIN repeats a row.
+      *   - The rows of a GROUP BY are told apart by its columns too.
+      */
+    private def inheritedKey(search: SingleSearch, key: List[String]): List[String] = {
+      def itself(path: String): Boolean = {
+        val items = search.select.fields.filter { f =>
+          path == f.outputName || path.startsWith(s"${f.outputName}.")
+        }
+        items.nonEmpty &&
+        items.forall(f => f.functions.isEmpty && f.identifier.path == f.outputName)
+      }
+      val kept = key.filter(itself)
+      lazy val wholeKey = kept == key && search.sources.size == 1 &&
+        !search.sources.exists(app.softnetwork.elastic.sql.query.Table.isPattern)
+      search.groupBy match {
+        case None => if (wholeKey && search.from.joins.isEmpty) kept else Nil
+        case Some(groupBy) =>
+          val groupedByKey = groupBy.buckets.forall { bucket =>
+            bucket.identifier.functions.isEmpty && kept.contains(bucket.identifier.path)
+          }
+          lazy val repeated = groupBy.nestedElements.nonEmpty ||
+            search.from.joins.exists(_.isInstanceOf[StandardJoin]) ||
+            UnnestScope.rowExplosion(search).nonEmpty
+          if (groupedByKey || (wholeKey && !repeated)) kept else Nil
+      }
     }
 
     /** SCHEMA-17 (A-167) -- `c` as a CTAS target carries it: a list of objects declared over an

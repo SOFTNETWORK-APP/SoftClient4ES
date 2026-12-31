@@ -25,7 +25,7 @@ import app.softnetwork.elastic.client.result._
 import app.softnetwork.elastic.client.scroll._
 import app.softnetwork.elastic.sql.parser.Parser
 import app.softnetwork.elastic.sql.query.{CreateTable, SearchStatement}
-import app.softnetwork.elastic.sql.schema.{Table, TableAlias}
+import app.softnetwork.elastic.sql.schema.{CompositeKey, Table, TableAlias}
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.mockito.Mockito
@@ -344,7 +344,7 @@ class CreateOrReplaceTableSpec extends AnyFlatSpec with Matchers with BeforeAndA
       delete: Option[Boolean],
       parentIdKey: Option[String],
       callbacks: BulkCallbacks,
-      nullAwareKey: Boolean
+      keyForm: CompositeKey.Form
     )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] = {
       implicit val ec: ExecutionContext = system.dispatcher
       val index = bulkOptions.defaultIndex

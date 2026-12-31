@@ -1280,7 +1280,7 @@ trait JavaClientBulkApi extends BulkApi with JavaClientHelpers {
     * @param result
     *   raw result from the bulk
     * @return
-    *   sequence of Right(id) for success or Left(failed) for failure
+    *   sequence of Right(id) for success or Left(failed) for failure, in the order of the batch
     */
   override private[client] def extractBulkResults(
     result: BulkResponse,
@@ -1309,20 +1309,21 @@ trait JavaClientBulkApi extends BulkApi with JavaClientHelpers {
       }
     }
 
-    // process failed items
-    val failedItems =
-      result
-        .items()
-        .asScala
-        .filter(item => Option(item.error()).isDefined)
-        .map { item =>
+    val results: Seq[Either[FailedDocument, SuccessfulDocument]] =
+      result.items().asScala.toSeq.zipWithIndex.map { case (item, position) =>
+        if (Option(item.error()).isEmpty)
+          Right(
+            SuccessfulDocument(
+              id = item.id(),
+              index = item.index()
+            )
+          )
+        else {
           val errorStatus = item.status()
           val errorType = item.error().`type`
           val errorReason = item.error().reason()
 
-          val originalItemOpt = originalBatch.find { originalItem =>
-            originalItem.index == item.index() && originalItem.id.contains(item.id())
-          }
+          val originalItemOpt = itemAt(originalBatch, position, item.index(), item.id())
 
           // Determine if the error is retryable
           val isRetryable =
@@ -1344,24 +1345,7 @@ trait JavaClientBulkApi extends BulkApi with JavaClientHelpers {
             )
           )
         }
-        .toSeq
-
-    // process successful items
-    val successfulItems = result
-      .items()
-      .asScala
-      .filter(item => Option(item.error()).isEmpty)
-      .map { item =>
-        Right(
-          SuccessfulDocument(
-            id = item.id(),
-            index = item.index()
-          )
-        )
       }
-      .toSeq
-
-    val results = failedItems ++ successfulItems
 
     // if no individual results but overall failure, mark all as failed
     if (results.isEmpty && originalBatch.nonEmpty) {

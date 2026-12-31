@@ -2695,6 +2695,8 @@ trait GatewayApiIntegrationSpec extends GatewayIntegrationTestKit with ElasticCo
       System.nanoTime(),
       res,
       Seq(
+        // Bob by the second branch: `city` is analyzed, and its value is compared, not its terms
+        Map("id" -> 2, "name" -> "Bob", "age"   -> 40),
         Map("id" -> 1, "name" -> "Alice", "age" -> 30),
         Map("id" -> 3, "name" -> "Chloe", "age" -> 25)
       )

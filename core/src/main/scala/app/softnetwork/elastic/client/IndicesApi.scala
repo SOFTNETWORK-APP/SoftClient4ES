@@ -36,6 +36,7 @@ import app.softnetwork.elastic.sql.query.{
 }
 import app.softnetwork.elastic.sql.schema.{
   mergedSchema,
+  CompositeKey,
   GenericProcessor,
   IngestPipeline,
   Schema,
@@ -2115,7 +2116,30 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
                 case Some(jsonNode) =>
                   val arrayNode = jsonNode.asInstanceOf[ArrayNode]
                   val docs: Seq[JsonNode] = arrayNode.elements().asScala.toSeq
-                  Right(Source.fromIterator(() => docs.map(_.toString).toIterator))
+                  // a NULL key is refused before any row is written, as DuckDB refuses the
+                  // statement; a key column that is not listed may be the pipeline's to fill
+                  // (DEFAULT, SCRIPT), and a NULL-aware key stores its NULL
+                  val keys =
+                    if (idx.keyForm == CompositeKey.Form.NullAware) Array.empty[String]
+                    else idx.primaryKey.filter(parsed.cols.contains).toArray
+                  docs.collectFirst(
+                    Function.unlift((doc: JsonNode) => IndicesApi.nullKeyOf(doc, keys))
+                  ) match {
+                    case Some(column) =>
+                      Left(
+                        ElasticError(
+                          message =
+                            s"INSERT INTO $index ... VALUES gives no value for its primary key " +
+                            s"column '$column': a document key cannot be NULL, so nothing was " +
+                            "written. Give the column a value.",
+                          operation = Some("insertByQuery"),
+                          index = Some(index),
+                          statusCode = Some(400)
+                        )
+                      )
+                    case None =>
+                      Right(Source.fromIterator(() => docs.map(_.toString).toIterator))
+                  }
                 case None =>
                   Left(
                     ElasticError(
@@ -2155,8 +2179,8 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
           }).toTry)
       }
 
-      // 6. Bulk insert -- TF-2c (Amendment 2): the `_id` of a NULL-aware key as its script
-      // writes it, so an upsert addresses the document its pipeline stored
+      // 6. Bulk insert -- each row's `_id` as the table's pipeline writes it, so an upsert
+      // addresses the document it stored
       bulkResult <- bulkWithResultOf[String](
         items = source,
         toDocument = identity,
@@ -2168,7 +2192,7 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
         delete = None,
         parentIdKey = None,
         callbacks = BulkCallbacks.default,
-        nullAwareKey = idx.nullAwareKey.isDefined
+        keyForm = idx.keyForm
       )(BulkOptions(defaultIndex = index, disableRefresh = !refresh), system)
 
     } yield bulkResult
@@ -2229,7 +2253,8 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       suffixKey = idx.partitionBy.map(_.column)
       suffixPattern = idx.partitionBy.flatMap(_.dateFormats.headOption)
 
-      // 4. Bulk file copy -- TF-2c (Amendment 2): a NULL-aware key's `_id` (see `runInsertByQuery`)
+      // 4. Bulk file copy -- each row's `_id` as the table's pipeline writes it (see
+      // `runInsertByQuery`)
       bulkResult <- bulkFromFileOf(
         filePath = source,
         indexKey = Some(target),
@@ -2245,7 +2270,7 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
         skipInvalid = true,
         format = fileFormat.getOrElse(Unknown),
         hadoopConf = Some(hadoopConf.getOrElse(file.HadoopConfigurationFactory.forPath(source))),
-        nullAwareKey = idx.nullAwareKey.isDefined
+        keyForm = idx.keyForm
       )(BulkOptions(defaultIndex = target), system)
 
     } yield bulkResult
@@ -2836,15 +2861,25 @@ object IndicesApi {
     target.primaryKey.nonEmpty && !single.returnsRows && target.nullAwareKey.isEmpty
 
   /** TF-2c (A-3) -- the first primary key column `document` holds no value for (NULL, or no such
-    * top-level field), read as `BulkApi` reads the key it builds the `_id` from (the document's
-    * top-level column, `CompositeKey`), or `None`. One field lookup per key column, on the document
-    * the row is written as: never a lookup in the row itself, which is linear in its columns.
+    * field), read as the `_id` is (`CompositeKey.idOf`): the top-level field of that name, else,
+    * for a dotted one, the value along its path. `None` when it holds them all. One field lookup
+    * per key column, on the document the row is written as: never a lookup in the row itself, which
+    * is linear in its columns.
     */
   private[client] def nullKeyOf(document: JsonNode, keys: Array[String]): Option[String] = {
     var missing: Option[String] = None
     var i = 0
     while (missing.isEmpty && i < keys.length) {
-      val value = document.get(keys(i))
+      var value = document.get(keys(i))
+      if (value == null && keys(i).indexOf('.') > 0) {
+        val path = keys(i).split('.')
+        value = document
+        var j = 0
+        while (value != null && j < path.length) {
+          value = value.get(path(j))
+          j += 1
+        }
+      }
       if (value == null || value.isNull) missing = Some(keys(i))
       i += 1
     }
@@ -2867,7 +2902,7 @@ object IndicesApi {
 
   /** A FROM expression that names several indices: a `*` wildcard or a comma list. */
   private[client] def isPattern(source: String): Boolean =
-    source.contains("*") || source.contains(",")
+    app.softnetwork.elastic.sql.query.Table.isPattern(source)
 
   /** SCHEMA-17 (A-163 b) -- a FROM expression every comma part of which holds a `*`: one that
     * matches no index is searched as Elasticsearch's `allow_no_indices` answers it, 0 rows, never a

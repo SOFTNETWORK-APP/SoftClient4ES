@@ -726,8 +726,15 @@ class NullGroupReadingSpec extends AnyFlatSpec with Matchers with ElasticConvers
     // 0, false and "" are values
     key("""{"a":0,"b":""}""") shouldBe None
     key("""{"a":false,"b":0}""") shouldBe None
-    // a dotted column is a top-level field of the document, as BulkApi reads it
-    IndicesApi.nullKeyOf(json.readTree("""{"a.b":1}"""), Array("a.b")) shouldBe None
+    // a dotted column is a top-level field of the document, else the value along its path, as the
+    // `_id` reads it
+    def dotted(document: String): Option[String] =
+      IndicesApi.nullKeyOf(json.readTree(document), Array("a.b"))
+    dotted("""{"a.b":1}""") shouldBe None
+    dotted("""{"a":{"b":1}}""") shouldBe None
+    dotted("""{"a":{"b":null}}""") shouldBe Some("a.b")
+    dotted("""{"a":null}""") shouldBe Some("a.b")
+    dotted("""{"a":[{"b":1}]}""") shouldBe Some("a.b")
   }
 
   it should "read the document the row is written as: a NULL cell is a NULL field" in {
