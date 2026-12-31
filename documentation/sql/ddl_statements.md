@@ -116,7 +116,7 @@ The SQL Gateway supports the following type system:
 | `DOUBLE`            | `double`                             |
 | `REAL`              | `float`                              |
 | `BOOLEAN`           | `boolean`                            |
-| `VARCHAR` \| `TEXT` | `text` + optional `keyword` subfield |
+| `VARCHAR` \| `TEXT` | `text` + optional `keyword` subfield (see [`=` over a `VARCHAR`](#fields-for-multi-fields)) |
 | `CHAR`              | `text`                               |
 | `DECIMAL` \| `NUMERIC` \| `DEC` | `double` (approximate — no exact decimal type) |
 | `SIGNED` \| `UNSIGNED`         | `long` (both are 64-bit **signed**; aliases of `BIGINT`) |
@@ -166,6 +166,16 @@ shows what was actually created.
 `FIELDS (...)` can be used to define **multi-fields** for text columns.  
 This allows indexing the same column in multiple ways (e.g., with different analyzers).
 
+`=`, `<>`, `IN` and `NOT IN` over a `VARCHAR` compare the whole value (*since `0.26.0`*). They use a
+`KEYWORD` sub-field, or one with the `keyword` analyzer; without one they read `_source`, at a cost
+per row that holds the words of the literal. That is every row that has a value when the literals
+hold more than 500 words together (500 characters for a column that declares an `analyzer`) or only
+words the analyzer drops, and over an index pattern whose indices do not all give the column the same
+`analyzer` when one of them declares a `search_analyzer`. For a column often compared, declare it
+`KEYWORD` or give it a `KEYWORD` sub-field. A `VARCHAR` inside a nested object, or whose value
+`_source` does not hold, is compared by its words: see
+[Known limitations](known_limitations.md#types-and-values).
+
 **Example:**
 ```sql
 CREATE TABLE docs (
@@ -177,7 +187,7 @@ CREATE TABLE docs (
 ```
 
 - `content` is indexed as text.
-- `content.keyword` is a keyword sub-field.
+- `content.keyword` holds the whole value (`keyword` analyzer).
 - `content.english` is a text sub-field with the English analyzer.
 
 A column may declare its sub-fields **and** a computed value together, sub-fields first, as

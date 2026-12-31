@@ -750,6 +750,21 @@ and an index whose setting is lower fails at the first fetch with Elasticsearch'
 
 ## Types and values
 
+- **`LIKE`, `RLIKE`, `<`, `<=`, `>`, `>=` and `BETWEEN` over a `VARCHAR`, and an enrich policy's or a
+  watcher's `WHERE` over one, compare its words**, not the whole value; use a `KEYWORD`. `=`, `<>`, `IN`
+  and `NOT IN` compare the whole value (*since `0.26.0`*), but in the three cases below.
+- **A `VARCHAR` of a nested object (`ARRAY<STRUCT>`) without a `KEYWORD` sub-field is compared word by
+  word** by `=`, `<>`, `IN` and `NOT IN`: `items.product = 'Paris Nord'` finds nothing, and
+  `items.product <> 'Paris Nord'` finds that row too. Give it a sub-field (`product VARCHAR FIELDS (raw
+  KEYWORD)`) and reload the rows: a row loaded before the sub-field was added is still compared by its
+  words.
+- **A `VARCHAR` whose value `_source` does not hold is compared word by word** in the same way: a
+  field filled by `copy_to`, an index whose `_source` is disabled or leaves the column out, an `alias`
+  field. Use a `KEYWORD`. So is a column that an index pattern maps `VARCHAR` in one index and as a
+  number or a date in another.
+- **A `VARCHAR` list that holds a value with no letter nor digit beside one with words** (`['', 'x']`,
+  `['--', 'alpha']`) is not found by `= ''` or `= '--'`, and is by `<>`. Use a `KEYWORD`, or give the
+  column a `KEYWORD` sub-field.
 - **A `CASE` / `COALESCE` whose arguments have no common type is refused**, with DuckDB's reason. See
   [The type of a conditional](functions_conditional.md#the-type-of-a-conditional).
 - **A `date_nanos` column is a TIMESTAMP read to the nanosecond** (*since `0.25.0`*: it had no SQL

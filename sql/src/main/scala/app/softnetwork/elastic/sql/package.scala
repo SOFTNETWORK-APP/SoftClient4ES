@@ -3031,6 +3031,10 @@ package object sql {
         * None. `this.table` is then the ONLY surviving evidence of which leg the column came from.
         */
       val columnSchema: Option[Schema] = request.columnSchema(table.orElse(this.table))
+
+      /** The column `path` of that schema, as a comparison reads it (`query.TextEquality`). */
+      def columnAt(path: String): Option[Column] =
+        columnSchema.flatMap(schema => schema.find(path).map(schema.asCompared(path, _)))
       if (table.nonEmpty) { // maybe from a JOIN or a subquery, not the main table
         request.unnestAliases.find(_._1 == tableAlias) match {
           case Some(tuple) if !nested =>
@@ -3054,7 +3058,7 @@ package object sql {
                 bucket = request.bucketFor(this).orElse(bucket),
                 nestedElement = nestedElement,
                 bucketPath = bucketPath,
-                col = columnSchema.flatMap(schema => schema.find(colName)),
+                col = columnAt(colName),
                 table = table
               )
               .withFunctions(this.updateFunctions(request))
@@ -3068,7 +3072,7 @@ package object sql {
                 fieldAlias = request.fieldAliases.get(identifierName).orElse(fieldAlias),
                 bucket = request.bucketFor(this).orElse(bucket),
                 bucketPath = bucketPath,
-                col = columnSchema.flatMap(schema => schema.find(colName)),
+                col = columnAt(colName),
                 table = table
               )
               .withFunctions(this.updateFunctions(request))
@@ -3079,7 +3083,7 @@ package object sql {
                 fieldAlias = request.fieldAliases.get(identifierName).orElse(fieldAlias),
                 bucket = request.bucketFor(this).orElse(bucket),
                 bucketPath = bucketPath,
-                col = columnSchema.flatMap(schema => schema.find(name)),
+                col = columnAt(name),
                 table = table
               )
               .withFunctions(this.updateFunctions(request))
@@ -3092,7 +3096,7 @@ package object sql {
                 fieldAlias = request.fieldAliases.get(identifierName).orElse(fieldAlias),
                 bucket = request.bucketFor(this).orElse(bucket),
                 bucketPath = bucketPath,
-                col = columnSchema.flatMap(schema => schema.find(colName)),
+                col = columnAt(colName),
                 table = table
               )
               // Story IDENT-4 -- the chain resolves with the column, as in every other branch.
@@ -3112,7 +3116,7 @@ package object sql {
             fieldAlias = request.fieldAliases.get(identifierName).orElse(fieldAlias),
             bucket = request.bucketFor(this).orElse(bucket),
             bucketPath = bucketPath,
-            col = columnSchema.flatMap(schema => schema.find(name))
+            col = columnAt(name)
           )
           .withFunctions(this.updateFunctions(request))
       }
