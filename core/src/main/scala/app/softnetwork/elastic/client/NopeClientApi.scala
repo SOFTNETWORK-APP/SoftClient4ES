@@ -293,6 +293,12 @@ trait NopeClientApi extends ElasticClientApi {
   override private[client] def executeListPipelines(): ElasticResult[Map[String, String]] =
     ElasticResult.success(Map.empty)
 
+  override private[client] def executeGetJson(
+    operation: String,
+    endpoint: String
+  ): ElasticResult[JsonNode] =
+    ElasticResult.success(mapper.createObjectNode())
+
   override private[client] def executeCreateComposableTemplate(
     templateName: String,
     templateDefinition: String

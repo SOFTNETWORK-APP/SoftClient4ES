@@ -341,6 +341,9 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
   override private[client] def loadQuerySchema(source: String): ElasticResult[Schema] =
     delegate.loadQuerySchema(source)
 
+  /** The delegate's, which loaded the schema. */
+  override private[client] def aliasedIndex(name: String): String = delegate.aliasedIndex(name)
+
   /** The delegate's, like `loadSchema`: the schema cache and the remembered 404 misses this write
     * refreshes are the ones every statement through this wrapper reads (`search` and `run` go to
     * the delegate), never the wrapper's own, which nothing reads.
@@ -2000,6 +2003,12 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
 
   override private[client] def executeListPipelines(): ElasticResult[Map[String, String]] =
     delegate.executeListPipelines()
+
+  override private[client] def executeGetJson(
+    operation: String,
+    endpoint: String
+  ): ElasticResult[JsonNode] =
+    delegate.executeGetJson(operation, endpoint)
 
   // ==================== TemplateApi (delegate) ====================
 

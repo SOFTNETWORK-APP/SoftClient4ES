@@ -62,6 +62,25 @@ object MappingsRules {
   private val storedPainlessKey =
     """_meta\.columns\.[^.]+(\.multi_fields\.[^.]+)*\.script\.painless""".r
 
+  /** The parameters of a mapping itself, beside its `properties`. */
+  private val rootParameters = Set(
+    "_meta",
+    "_routing",
+    "_size",
+    "_source",
+    "date_detection",
+    "dynamic",
+    "dynamic_date_formats",
+    "dynamic_templates",
+    "numeric_detection",
+    "runtime",
+    "subobjects"
+  )
+
+  /** Is `name`, or the object a dotted `name` is in, a parameter of the mapping itself? */
+  private[elastic] def isRootParameter(name: String): Boolean =
+    rootParameters.contains(name.takeWhile(_ != '.'))
+
   def isSafe(key: String): Boolean = {
 
     if (safeOptions.contains(key)) return true

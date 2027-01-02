@@ -2086,6 +2086,14 @@ trait JavaClientPipelineApi extends PipelineApi with JavaClientHelpers with Java
         }
         .toMap
     }
+
+  override private[client] def executeGetJson(
+    operation: String,
+    endpoint: String
+  ): ElasticResult[JsonNode] =
+    executeJavaLowLevelAction[JsonNode](operation)(
+      new org.elasticsearch.client.Request("GET", endpoint)
+    )(identity)
 }
 
 trait JavaClientTemplateApi extends TemplateApi with JavaClientHelpers with JavaClientVersionApi {

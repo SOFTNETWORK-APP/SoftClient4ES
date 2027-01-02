@@ -16,7 +16,7 @@
 
 package app.softnetwork.elastic.client.jest
 
-import app.softnetwork.elastic.client.jest.actions.Pipeline
+import app.softnetwork.elastic.client.jest.actions.{GetJson, Pipeline}
 import app.softnetwork.elastic.client.{result, PipelineApi}
 import app.softnetwork.elastic.sql.serialization._
 import com.fasterxml.jackson.databind.JsonNode
@@ -111,5 +111,16 @@ trait JestPipelineApi extends PipelineApi with JestClientHelpers {
       } else {
         Map.empty[String, String]
       }
+    }
+
+  override private[client] def executeGetJson(
+    operation: String,
+    endpoint: String
+  ): result.ElasticResult[JsonNode] =
+    executeJestAction[JestResult, JsonNode](operation = operation, retryable = true) {
+      new GetJson(endpoint)
+    } { jestResult =>
+      val node: JsonNode = jestResult.getJsonString
+      node
     }
 }

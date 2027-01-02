@@ -253,6 +253,29 @@ private[client] object IndexMigration {
   /** Does an index with these settings run a final pipeline? */
   def runsFinalPipeline(settings: String): Boolean = runs(settings, "final_pipeline")
 
+  /** The indices, or the index templates, whose settings name `pipeline` as one of `keys`, in what
+    * Elasticsearch answers of them ([[PipelineApi.indexPipelines]],
+    * [[PipelineApi.templatePipelines]]): an object by name or, for composable templates, a list.
+    */
+  def running(
+    answer: JsonNode,
+    pipeline: String,
+    keys: Seq[String] = pipelineSettings
+  ): List[String] = {
+    // nested, or under a prefix
+    val names = keys ++ keys.map(key => s"index.$key")
+    val composable = answer.path("index_templates")
+    val settings: Iterator[(String, JsonNode)] =
+      if (composable.isArray)
+        composable.elements().asScala.map(template => template.path("name").asText() -> template)
+      else answer.fields().asScala.map(entry => entry.getKey -> entry.getValue)
+    settings.collect {
+      case (name, node)
+          if names.exists(key => node.findValues(key).asScala.exists(_.asText("") == pipeline)) =>
+        name
+    }.toList
+  }
+
   private def runs(settings: String, key: String): Boolean = {
     val root = mapper.readTree(settings)
     val pipeline = Option(root.get("index")).getOrElse(root).path(key).asText("")

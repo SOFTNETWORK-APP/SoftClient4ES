@@ -46,6 +46,12 @@ object SettingsRules {
     "mapping.nested_fields.limit"
   )
 
+  /** Is `key` one of the settings above, or one that names a pipeline? Any other may be one, too.
+    */
+  private[elastic] def isKnown(key: String): Boolean =
+    (dynamicPrefixes ++ staticPrefixes ++ Seq("default_pipeline", "final_pipeline"))
+      .exists(key.startsWith)
+
   def isDynamic(key: String): Boolean = {
     // If the setting is explicitly static → false
     if (staticPrefixes.exists(key.contains)) return false

@@ -19,7 +19,7 @@ package app.softnetwork.elastic.client
 import akka.actor.ActorSystem
 import app.softnetwork.elastic.client.result._
 import app.softnetwork.elastic.sql.parser.Parser
-import app.softnetwork.elastic.sql.query.CreateTable
+import app.softnetwork.elastic.sql.query.{CreatePipeline, CreateTable}
 import app.softnetwork.elastic.sql.schema.{mapper, Table, TableAlias}
 import com.fasterxml.jackson.databind.node.{ArrayNode, ObjectNode}
 import org.scalatest.BeforeAndAfterAll
@@ -193,9 +193,10 @@ class AlterTablePipelineRewriteSpec
   behavior of "ALTER TABLE on the reindex path"
 
   it should "write the declared change to the pipeline the index is left on when the statement renames it" in {
+    // the same pipeline under another name: one that holds anything else is refused
     val cluster = new Cluster(
       "8.18.3",
-      Map(livePipeline -> stored(), "other" -> stored(status))
+      Map(livePipeline -> stored(), "other" -> stored())
     )
     val res = cluster
       .run(
@@ -337,6 +338,35 @@ class AlterTablePipelineRewriteSpec
           .isSuccess shouldBe
         true
         description should include("y INT SCRIPT AS (a * 3)")
+      }
+    }
+  }
+
+  it should "leave in that description the table it names, on every major" in {
+    val named = table.setDefaultPipelineName("events_enriched")
+    Seq("6.8.23", "7.17.29", "8.18.3").foreach { esVersion =>
+      withClue(s"[$esVersion] ") {
+        val cluster = new Cluster(esVersion, Map.empty, index = indexJsonOf(named))
+        cluster.createPipelineOf("t", named.defaultPipeline).isSuccess shouldBe true
+        val written = cluster.live("events_enriched")
+        written should include(" -- written for table t")
+        // but for that, the bytes of a CREATE PIPELINE
+        val control = new Cluster(esVersion, Map.empty)
+        control.pipeline(
+          CreatePipeline(
+            "events_enriched",
+            named.defaultPipeline.pipelineType,
+            processors = named.defaultPipeline.processors
+          )
+        )
+        written.replace(" -- written for table t", "") shouldBe control.live("events_enriched")
+        cluster
+          .run("ALTER TABLE t ADD COLUMN x INT SCRIPT AS (a * 2)")
+          .futureValue
+          .isSuccess shouldBe true
+        val description = field(cluster.live("events_enriched"), "description").getOrElse("")
+        description should (include("x INT SCRIPT AS (a * 2)") or include("ctx.x = "))
+        description should endWith(""" -- written for table t"""")
       }
     }
   }

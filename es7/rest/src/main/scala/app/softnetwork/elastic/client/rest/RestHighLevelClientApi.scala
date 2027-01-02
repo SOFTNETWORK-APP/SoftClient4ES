@@ -2389,6 +2389,14 @@ trait RestHighLevelClientPipelineApi extends PipelineApi with RestHighLevelClien
       }
     )
   }
+
+  override private[client] def executeGetJson(
+    operation: String,
+    endpoint: String
+  ): ElasticResult[JsonNode] =
+    executeRestLowLevelAction[JsonNode](operation)(
+      request = new Request("GET", endpoint)
+    )(resp => mapper.readTree(resp.getEntity.getContent))
 }
 
 trait RestHighLevelClientTemplateApi extends TemplateApi with RestHighLevelClientHelpers {

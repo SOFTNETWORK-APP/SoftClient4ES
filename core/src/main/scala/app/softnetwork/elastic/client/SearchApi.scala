@@ -882,11 +882,11 @@ trait SearchApi extends ElasticConversion with ElasticClientHelpers with SchemaC
   /** Forget every remembered miss `index` answers now: its own, and every PATTERN or LIST key that
     * matches it ([[IndicesApi.patternKeysReading]] -- the rule the schema cache drops its pattern
     * entries by, #292). `IndicesApi` calls it wherever an elasticsql DDL statement refreshes or
-    * drops `index`'s schema-cache entry -- `createIndex`, `updateSchema` (ALTER TABLE),
-    * `invalidateSchema` (DROP TABLE, `deleteIndex`, the REPL `refresh`) -- and the gateway after a
-    * partitioned CREATE TABLE's template, which answers the table's lookup: a miss that outlived
-    * the statement would skip the lookup that now finds the mapping, and every statement over the
-    * new table would run with no schema until the miss expired.
+    * drops `index`'s schema-cache entry: `createIndex`, `updateSchema` (ALTER TABLE),
+    * `invalidateSchema` (CREATE TABLE, whose template answers the lookup of a partitioned one; DROP
+    * TABLE, `deleteIndex`, the REPL `refresh`). A miss that outlived the statement would skip the
+    * lookup that now finds the mapping, and every statement over the new table would run with no
+    * schema until the miss expired.
     */
   private[client] def forgetSchemaMissesOf(index: String): Unit = {
     forgetSchemaMiss(index)
