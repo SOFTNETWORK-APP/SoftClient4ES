@@ -166,7 +166,7 @@ unchanged — there is no second implementation to drift:
 
 ```bat
 install.cmd -ListVersions -EsVersion 8
-install.cmd -Target "C:\tools\softclient4es" -EsVersion 8 -Version 0.25.0
+install.cmd -Target "C:\tools\softclient4es" -EsVersion 8 -Version 0.26.0
 install.cmd -EsVersion 9 -NoExtensions
 install.cmd -Help
 ```
@@ -220,8 +220,9 @@ install.cmd -ListVersions -EsVersion 8
     • 0.23.0
     • 0.24.0
     • 0.25.0
+    • 0.26.0
 
-  Total: 5 version(s)
+  Total: 6 version(s)
 
   To install a specific version:
     ./install.sh --es-version 8 --version <version>
@@ -248,7 +249,7 @@ install.cmd -ListVersions -EsVersion 8
 ./install.sh --list-versions --es-version 8
 
 # Install specific version
-./install.sh --es-version 8 --version 0.25.0
+./install.sh --es-version 8 --version 0.26.0
 
 # Install for Elasticsearch 9 (requires Java 17+)
 ./install.sh --es-version 9
@@ -257,7 +258,7 @@ install.cmd -ListVersions -EsVersion 8
 ./install.sh --target /opt/softclient4es
 
 # Full custom installation
-./install.sh --target ~/tools/softclient4es --es-version 7 --version 0.25.0
+./install.sh --target ~/tools/softclient4es --es-version 7 --version 0.26.0
 ```
 
 #### Windows
@@ -270,7 +271,7 @@ install.cmd -ListVersions -EsVersion 8
 .\install.ps1 -ListVersions -EsVersion 8
 
 # Install specific version
-.\install.ps1 -EsVersion 8 -Version 0.25.0
+.\install.ps1 -EsVersion 8 -Version 0.26.0
 
 # Install for Elasticsearch 9 (requires Java 17+)
 .\install.ps1 -EsVersion 9
@@ -279,7 +280,7 @@ install.cmd -ListVersions -EsVersion 8
 .\install.ps1 -Target "C:\tools\softclient4es"
 
 # Full custom installation
-.\install.ps1 -Target "C:\tools\softclient4es" -EsVersion 7 -Version 0.25.0
+.\install.ps1 -Target "C:\tools\softclient4es" -EsVersion 7 -Version 0.26.0
 ```
 
 ---
