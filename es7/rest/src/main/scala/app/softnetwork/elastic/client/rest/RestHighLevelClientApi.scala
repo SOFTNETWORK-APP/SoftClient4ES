@@ -79,7 +79,7 @@ import org.elasticsearch.action.admin.indices.refresh.{RefreshRequest, RefreshRe
 import org.elasticsearch.action.admin.indices.settings.get.{GetSettingsRequest, GetSettingsResponse}
 import org.elasticsearch.action.admin.indices.settings.put.UpdateSettingsRequest
 import org.elasticsearch.action.admin.indices.template.delete.DeleteIndexTemplateRequest
-import org.elasticsearch.action.bulk.{BulkRequest, BulkResponse}
+import org.elasticsearch.action.bulk.{BulkItemResponse, BulkRequest, BulkResponse}
 import org.elasticsearch.action.delete.{DeleteRequest, DeleteResponse}
 import org.elasticsearch.action.get.{GetRequest, GetResponse}
 import org.elasticsearch.action.index.{IndexRequest, IndexResponse}
@@ -1401,8 +1401,13 @@ trait RestHighLevelClientBulkApi extends BulkApi with RestHighLevelClientHelpers
           RequestOptions.DEFAULT,
           new ActionListener[BulkResponse] {
             override def onResponse(response: BulkResponse): Unit = {
-              if (response.hasFailures) {
-                logger.error(s"Bulk operation failed: ${response.buildFailureMessage()}")
+              // not `buildFailureMessage`, which holds a line for each row left
+              val failed = response.getItems.iterator.filter(hasFailed).take(10).toList
+              if (failed.nonEmpty) {
+                val errorMessages = failed
+                  .map(i => s"(${i.getIndex}, ${i.getId}) -> ${i.getFailureMessage}")
+                  .mkString(", ")
+                logger.error(s"Bulk operation failed for items: $errorMessages")
               } else {
                 logger.info(s"Bulk operation succeeded with ${response.getItems.length} items.")
               }
@@ -1418,6 +1423,10 @@ trait RestHighLevelClientBulkApi extends BulkApi with RestHighLevelClientHelpers
         promise.future
       }
   }
+
+  private def hasFailed(item: BulkItemResponse): Boolean =
+    item.isFailed && !BulkErrorAnalyzer
+      .isRowLeft(item.getOpType == DocWriteRequest.OpType.CREATE, item.status().getStatus)
 
   /** Convert a BulkResultType into individual results. This method must extract the successes and
     * failures from the ES response.
@@ -1457,7 +1466,13 @@ trait RestHighLevelClientBulkApi extends BulkApi with RestHighLevelClientHelpers
     val results: Seq[Either[FailedDocument, SuccessfulDocument]] =
       result.getItems.toSeq.zipWithIndex.map { case (item, position) =>
         if (!item.isFailed)
-          Right(SuccessfulDocument(id = item.getId, index = item.getIndex))
+          accepted(
+            originalBatch,
+            position,
+            item.getIndex,
+            item.getId,
+            noop = item.getResponse[DocWriteResponse].getResult == DocWriteResponse.Result.NOOP
+          )
         else {
           val failure = item.getFailure
           val statusCode = item.status().getStatus
@@ -1482,7 +1497,7 @@ trait RestHighLevelClientBulkApi extends BulkApi with RestHighLevelClientHelpers
               parent = None,
               action = item.getOpType match {
                 case DocWriteRequest.OpType.INDEX  => BulkAction.INDEX
-                case DocWriteRequest.OpType.CREATE => BulkAction.INDEX
+                case DocWriteRequest.OpType.CREATE => BulkAction.CREATE
                 case DocWriteRequest.OpType.UPDATE => BulkAction.UPDATE
                 case DocWriteRequest.OpType.DELETE => BulkAction.DELETE
               }
@@ -1539,6 +1554,15 @@ trait RestHighLevelClientBulkApi extends BulkApi with RestHighLevelClientHelpers
         new UpdateRequest(bulkItem.index, id.orNull)
           .doc(document, XContentType.JSON)
           .docAsUpsert(true)
+      case BulkAction.CREATE =>
+        new IndexRequest(bulkItem.index)
+          .source(document, XContentType.JSON)
+          .id(id.orNull)
+          .create(true)
+      case BulkAction.CREATE_AT =>
+        new UpdateRequest(bulkItem.index, id.orNull)
+          .doc("{}", XContentType.JSON)
+          .upsert(document, XContentType.JSON)
       case BulkAction.DELETE =>
         new DeleteRequest(bulkItem.index).id(id.getOrElse("_all"))
       case _ =>
@@ -1556,15 +1580,19 @@ trait RestHighLevelClientBulkApi extends BulkApi with RestHighLevelClientHelpers
           id = Option(req.id()),
           document = req.source().utf8ToString(),
           parent = None,
-          action = BulkAction.INDEX
+          action =
+            if (req.opType() == DocWriteRequest.OpType.CREATE) BulkAction.CREATE
+            else BulkAction.INDEX
         )
       case req: UpdateRequest =>
+        // only a CREATE_AT holds its row there
+        val created = Option(req.upsertRequest())
         BulkItem(
           index = req.index(),
           id = Option(req.id()),
-          document = req.doc().source().utf8ToString(),
+          document = created.getOrElse(req.doc()).source().utf8ToString(),
           parent = None,
-          action = BulkAction.UPDATE
+          action = if (created.isDefined) BulkAction.CREATE_AT else BulkAction.UPDATE
         )
       case req: DeleteRequest =>
         BulkItem(

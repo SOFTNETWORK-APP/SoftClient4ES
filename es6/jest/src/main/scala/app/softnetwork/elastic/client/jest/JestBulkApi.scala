@@ -24,6 +24,7 @@ import app.softnetwork.elastic.client.bulk.{
   BulkAction,
   BulkElasticAction,
   BulkError,
+  BulkErrorAnalyzer,
   BulkItem,
   BulkOptions,
   FailedDocument,
@@ -31,6 +32,7 @@ import app.softnetwork.elastic.client.bulk.{
 }
 import io.searchbox.action.BulkableAction
 import io.searchbox.core.{Bulk, Delete, Index, Update}
+import io.searchbox.params.Parameters
 import org.json4s.DefaultFormats
 import org.json4s.jackson.JsonMethods
 
@@ -98,7 +100,7 @@ trait JestBulkApi extends BulkApi {
 
           Try(apply().execute(bulk)) match {
             case Success(result) =>
-              if (!result.isSucceeded) {
+              if (hasFailed(result)) {
                 logger.warn(
                   s"Bulk operation completed with errors: ${result.getErrorMessage}"
                 )
@@ -114,6 +116,15 @@ trait JestBulkApi extends BulkApi {
         }
       }
   }
+
+  /** Whether a request failed, as a whole or for items other than the rows a `create` left. */
+  private def hasFailed(result: BulkResultType): Boolean =
+    !result.isSucceeded && {
+      val failed = result.getFailedItems.asScala
+      failed.isEmpty || failed.exists { item =>
+        !BulkErrorAnalyzer.isRowLeft(item.operation == CreateMethod, item.status)
+      }
+    }
 
   // ========================================================================
   // EXTRACT BULK RESULTS
@@ -150,7 +161,13 @@ trait JestBulkApi extends BulkApi {
     val results: Seq[Either[FailedDocument, SuccessfulDocument]] =
       result.getItems.asScala.toSeq.zipWithIndex.map { case (item, position) =>
         if (item.error == null || item.error.trim.isEmpty)
-          Right(SuccessfulDocument(id = item.id, index = item.index))
+          accepted(
+            originalBatch,
+            position,
+            item.index,
+            item.id,
+            noop = isNoop(result, position, item.operation)
+          )
         else {
           val itemIndex = Option(item.index).getOrElse("unknown_index")
           val itemId = Option(item.id).getOrElse("unknown_id")
@@ -240,6 +257,17 @@ trait JestBulkApi extends BulkApi {
 
         indexBuilder.build()
 
+      case BulkAction.CREATE =>
+        // Jest leaves a blank `_id` out of the request
+        val createBuilder = new Index.Builder(bulkItem.document)
+          .index(bulkItem.index)
+          .id(idToCreate(bulkItem.id, _.exists(c => !c.isWhitespace)))
+          .setParameter(Parameters.OP_TYPE, CreateMethod)
+
+        bulkItem.parent.foreach(parent => createBuilder.setParameter("parent", parent))
+
+        createBuilder.build()
+
       case BulkAction.UPDATE =>
         // Use docAsUpsert helper
         val upsertDoc = docAsUpsert(bulkItem.document)
@@ -251,6 +279,15 @@ trait JestBulkApi extends BulkApi {
         bulkItem.parent.foreach(parent => updateBuilder.setParameter("parent", parent))
 
         updateBuilder.build()
+
+      case BulkAction.CREATE_AT =>
+        val createBuilder = new Update.Builder(s"$CreateAtPrefix${bulkItem.document}}")
+          .index(bulkItem.index)
+          .id(bulkItem.id.getOrElse(""))
+
+        bulkItem.parent.foreach(parent => createBuilder.setParameter("parent", parent))
+
+        createBuilder.build()
 
       case BulkAction.DELETE =>
         val deleteBuilder = new Delete.Builder(bulkItem.id.getOrElse(""))
@@ -271,23 +308,27 @@ trait JestBulkApi extends BulkApi {
       case idx: Index =>
         BulkItem(
           index = idx.getIndex,
-          action = BulkAction.INDEX,
+          action =
+            if (idx.getBulkMethodName == CreateMethod) BulkAction.CREATE else BulkAction.INDEX,
           document = Option(idx.getData(null)).getOrElse("{}"),
           id = Option(idx.getId),
-          parent = Option(idx.getParameter("parent")).map(_.toString)
+          parent = parentOf(idx)
         )
 
       case upd: Update =>
         // Extract original document from update payload
         val updatePayload = Option(upd.getData(null)).getOrElse("{}")
-        val document = extractDocFromUpdate(updatePayload)
+        val created = updatePayload.startsWith(CreateAtPrefix)
+        val document =
+          if (created) updatePayload.substring(CreateAtPrefix.length, updatePayload.length - 1)
+          else extractDocFromUpdate(updatePayload)
 
         BulkItem(
           index = upd.getIndex,
-          action = BulkAction.UPDATE,
+          action = if (created) BulkAction.CREATE_AT else BulkAction.UPDATE,
           document = document,
           id = Option(upd.getId),
-          parent = Option(upd.getParameter("parent")).map(_.toString)
+          parent = parentOf(upd)
         )
 
       case del: Delete =>
@@ -296,7 +337,7 @@ trait JestBulkApi extends BulkApi {
           action = BulkAction.DELETE,
           document = "{}",
           id = Option(del.getId),
-          parent = Option(del.getParameter("parent")).map(_.toString)
+          parent = parentOf(del)
         )
 
       case _ =>
@@ -313,6 +354,27 @@ trait JestBulkApi extends BulkApi {
   // ========================================================================
   // HELPER METHODS
   // ========================================================================
+
+  /** The bulk method of an `Index` whose `op_type` is `create`, and the name of its answer. */
+  private final val CreateMethod = "create"
+
+  /** The payload of a [[BulkAction.CREATE_AT]], up to its row: no other one starts with it. */
+  private final val CreateAtPrefix = """{"doc":{},"upsert":"""
+
+  /** Whether the item at `position` changed nothing: Jest's own items do not hold the `result`. */
+  private def isNoop(result: BulkResultType, position: Int, operation: String): Boolean =
+    Option(
+      result.getJsonObject
+        .getAsJsonArray("items")
+        .get(position)
+        .getAsJsonObject
+        .getAsJsonObject(operation)
+        .get("result")
+    ).exists(_.getAsString == "noop")
+
+  /** Jest answers an empty collection for a parameter an action does not have. */
+  private def parentOf(action: BulkActionType): Option[String] =
+    action.getParameter(Parameters.PARENT).asScala.headOption.map(_.toString)
 
   /** Parse error from Jest bulk item error string
     */

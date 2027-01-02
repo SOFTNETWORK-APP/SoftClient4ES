@@ -18,7 +18,7 @@ package app.softnetwork.elastic.client
 
 import akka.actor.ActorSystem
 import akka.stream.scaladsl.{Sink, Source}
-import app.softnetwork.elastic.client.bulk.{BulkCallbacks, BulkOptions, BulkResult}
+import app.softnetwork.elastic.client.bulk.{BulkAction, BulkCallbacks, BulkOptions, BulkResult}
 import app.softnetwork.elastic.client.result._
 import app.softnetwork.elastic.schema.Index
 import app.softnetwork.elastic.sql.PainlessContextType
@@ -28,6 +28,7 @@ import app.softnetwork.elastic.sql.query.{
   FileFormat,
   From,
   Insert,
+  OnConflict,
   SingleSearch,
   Table,
   Unknown,
@@ -1909,16 +1910,17 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
   )(implicit system: ActorSystem): Future[BulkResult] = {
     implicit val ec: ExecutionContext = system.dispatcher
     for {
-      // 3. Load index metadata
-      idx <- loaded match {
-        case Some(schema) => Future.successful(schema)
+      // 3. Load index metadata, and where its rows are sent
+      read <- loaded match {
+        case Some(schema) => Future.successful((schema, (_: BulkAction.BulkAction) => index))
         case None =>
           Future.fromTry(getIndex(index).toEither.flatMap {
-            case Some(i) => Right(i.schema)
+            case Some(i) => Right((i.schema, sentTo(index, i, _: BulkAction.BulkAction)))
             case None =>
               Left(ElasticError.notFound(index, "insertByQuery"))
           }.toTry)
       }
+      (idx, destinationOf) = read
 
       // 3.b Compute effective insert columns (handles INSERT ... AS SELECT without column list)
       val effectiveInsertCols: Seq[String] = parsed.values match {
@@ -1933,74 +1935,43 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
           parsed.cols
       }
 
-      // 3.c Validate ON CONFLICT rules
-      _ <- Future.fromTry {
-        val pk = idx.primaryKey
-        val doUpdate = parsed.doUpdate
-        val conflictTarget = parsed.conflictTarget
-
-        val validation: Either[ElasticError, Unit] =
-          if (!doUpdate) {
-            Right(())
-          } else if (pk.nonEmpty) {
-            // --- Case 1: PK defined in index
-            val conflictKey = conflictTarget.getOrElse(pk)
-
-            // conflictTarget must match PK exactly
-            if (conflictKey.toSet != pk.toSet)
-              Left(
-                ElasticError(
-                  message = s"Conflict target columns [${conflictKey
-                    .mkString(",")}] must match primary key [${pk.mkString(",")}]",
-                  operation = Some("insertByQuery"),
-                  index = Some(index),
-                  statusCode = Some(400)
-                )
-              )
-            // INSERT must include all PK columns
-            else if (!pk.forall(effectiveInsertCols.contains))
+      // 3.c How the rows are sent, the ON CONFLICT clause checked against the table's key, every
+      // column of which an upsert gives. A DO NOTHING that names the key may leave to the table a
+      // column the table fills.
+      action <- Future.fromTry {
+        lazy val unfilled =
+          if (effectiveInsertCols.contains("*") || !parsed.onConflict.exists(_.target.nonEmpty)) Nil
+          else
+            idx.primaryKey.filterNot { key =>
+              effectiveInsertCols.contains(key) ||
+              idx.find(key).exists(c => c.defaultValue.nonEmpty || c.script.nonEmpty)
+            }
+        val checked: Either[ElasticError, BulkAction.BulkAction] =
+          IndicesApi.actionOf(parsed.onConflict, idx) match {
+            case Right(BulkAction.UPDATE) if !idx.primaryKey.forall(effectiveInsertCols.contains) =>
               Left(
                 ElasticError(
                   message =
-                    s"INSERT must include all primary key columns [${pk.mkString(",")}] when using ON CONFLICT DO UPDATE",
+                    s"INSERT must include all primary key columns [${idx.primaryKey.mkString(",")}] when using ON CONFLICT DO UPDATE",
                   operation = Some("insertByQuery"),
                   index = Some(index),
                   statusCode = Some(400)
                 )
               )
-            else
-              Right(())
-          } else {
-            // --- Case 2: No PK defined in index
-            conflictTarget match {
-              case None =>
-                Left(
-                  ElasticError(
-                    message =
-                      "ON CONFLICT DO UPDATE requires a conflict target when no primary key is defined in the index",
-                    operation = Some("insertByQuery"),
-                    index = Some(index),
-                    statusCode = Some(400)
-                  )
+            case Right(BulkAction.CREATE) if unfilled.nonEmpty =>
+              Left(
+                ElasticError(
+                  message =
+                    s"ON CONFLICT names the primary key column(s) [${unfilled.mkString(",")}], which " +
+                    "the INSERT does not give and the table does not fill: add them to the INSERT.",
+                  operation = Some("insertByQuery"),
+                  index = Some(index),
+                  statusCode = Some(400)
                 )
-
-              case Some(conflictKey) =>
-                if (!conflictKey.forall(effectiveInsertCols.contains))
-                  Left(
-                    ElasticError(
-                      message =
-                        s"INSERT must include all conflict target columns [${conflictKey.mkString(",")}] when using ON CONFLICT DO UPDATE",
-                      operation = Some("insertByQuery"),
-                      index = Some(index),
-                      statusCode = Some(400)
-                    )
-                  )
-                else
-                  Right(())
-            }
+              )
+            case other => other
           }
-
-        validation.toTry
+        checked.toTry
       }
 
       // 3.d Validate SELECT columns for INSERT ... AS SELECT
@@ -2181,21 +2152,63 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
 
       // 6. Bulk insert -- each row's `_id` as the table's pipeline writes it, so an upsert
       // addresses the document it stored
+      destination = destinationOf(action)
       bulkResult <- bulkWithResultOf[String](
         items = source,
         toDocument = identity,
-        indexKey = Some(index),
+        indexKey = Some(destination),
         idKey = idKey,
         suffixDateKey = suffixKey,
         suffixDatePattern = suffixPattern,
-        update = Some(parsed.doUpdate),
-        delete = None,
+        action = action,
         parentIdKey = None,
         callbacks = BulkCallbacks.default,
         keyForm = idx.keyForm
-      )(BulkOptions(defaultIndex = index, disableRefresh = !refresh), system)
+      )(BulkOptions(defaultIndex = destination, disableRefresh = !refresh), system)
 
     } yield bulkResult
+  }
+
+  /** Where the rows written into `index`, loaded as `read`, are sent.
+    *
+    * Elasticsearch 6 loses the pipeline of the table for an update sent through an alias, MEASURED
+    * on 6.8.23: refused beside a row that is no update (`pipeline with id [null] does not exist`),
+    * and written without it else. A row sent so names the index behind the alias, but where
+    *   - the alias routes its writes, or takes none (`is_write_index`);
+    *   - the table is partitioned: its rows go to `<name>-<date>`, and the index behind the alias
+    *     is one of its partitions;
+    *   - nothing is lost: an upsert (every row an update) of a table whose pipeline writes no more
+    *     than the `_id`, which the update carries. A user may have rights on the alias alone.
+    */
+  private def sentTo(index: String, read: Index, action: BulkAction.BulkAction): String = {
+    def writesMoreThanTheKey(pipeline: String): Boolean =
+      executeGetPipeline(pipeline) match {
+        case ElasticSuccess(Some(json)) =>
+          scala.util
+            .Try(IngestPipeline(pipeline, json).processors.exists(_.column != "_id"))
+            .getOrElse(true)
+        case ElasticSuccess(None) => false
+        // it may not be read: what the table declares
+        case _ => read.schema.columns.exists(c => c.defaultValue.isDefined || c.script.isDefined)
+      }
+    def losesThePipeline: Boolean =
+      action != BulkAction.UPDATE ||
+      read.schema.defaultPipelineName.exists(writesMoreThanTheKey)
+    def takesItsRows(behind: String): Boolean =
+      executeGetIndex(index) match {
+        case ElasticSuccess(Some(json)) =>
+          val alias = mapper.readTree(json).path(behind).path("aliases").path(index)
+          !alias.has("index_routing") && alias.path("is_write_index").asBoolean(true)
+        case _ => false
+      }
+    read.resolvedFrom match {
+      case Some(behind)
+          if action != BulkAction.INDEX && read.schema.partitionBy.isEmpty &&
+            dateDialectVersion.exists(ElasticsearchVersion.isEs6) && losesThePipeline &&
+            takesItsRows(behind) =>
+        behind
+      case _ => index
+    }
   }
 
   /** Copy documents from files into an index.
@@ -2205,7 +2218,7 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     * @param target
     *   - the target index name
     * @param doUpdate
-    *   - true to update existing documents, false to insert only
+    *   - true to update existing documents, false to replace them
     * @param fileFormat
     *   - optional file format (if not provided, will be inferred from file extension)
     * @return
@@ -2217,6 +2230,26 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     doUpdate: Boolean,
     fileFormat: Option[FileFormat] = None,
     hadoopConf: Option[Configuration] = None
+  )(implicit
+    system: ActorSystem
+  ): Future[ElasticResult[DmlResult]] =
+    copyIntoOf(
+      source,
+      target,
+      if (doUpdate) Some(OnConflict(None, doUpdate = true)) else None,
+      fileFormat,
+      hadoopConf
+    )
+
+  /** [[copyInto]] with the ON CONFLICT clause of the `COPY INTO` statement, which a Boolean cannot
+    * hold: no clause replaces a stored row, `DO NOTHING` leaves it ([[IndicesApi.actionOf]]).
+    */
+  private[client] def copyIntoOf(
+    source: String,
+    target: String,
+    onConflict: Option[OnConflict],
+    fileFormat: Option[FileFormat],
+    hadoopConf: Option[Configuration]
   )(implicit
     system: ActorSystem
   ): Future[ElasticResult[DmlResult]] = {
@@ -2239,11 +2272,15 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       )
 
       // 2 Load target metadata
-      idx <- Future.fromTry(getIndex(target).toEither.flatMap {
-        case Some(i) => Right(i.schema)
+      read <- Future.fromTry(getIndex(target).toEither.flatMap {
+        case Some(i) => Right(i)
         case None =>
           Left(ElasticError.notFound(target, "copyInto"))
       }.toTry)
+      idx = read.schema
+
+      // 2.b How the rows are sent, the ON CONFLICT clause checked before the file is opened
+      action <- Future.fromTry(IndicesApi.actionOf(onConflict, idx).toTry)
 
       // 3. Derive bulk options -- the key in its declared order (see `runInsertByQuery`)
       idKey = idx.primaryKey match {
@@ -2255,14 +2292,14 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
 
       // 4. Bulk file copy -- each row's `_id` as the table's pipeline writes it (see
       // `runInsertByQuery`)
+      destination = sentTo(target, read, action)
       bulkResult <- bulkFromFileOf(
         filePath = source,
-        indexKey = Some(target),
+        indexKey = Some(destination),
         idKey = idKey,
         suffixDateKey = suffixKey,
         suffixDatePattern = suffixPattern,
-        update = Some(doUpdate),
-        delete = None,
+        action = action,
         parentIdKey = None,
         callbacks = BulkCallbacks.default,
         bufferSize = 500,
@@ -2271,7 +2308,7 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
         format = fileFormat.getOrElse(Unknown),
         hadoopConf = Some(hadoopConf.getOrElse(file.HadoopConfigurationFactory.forPath(source))),
         keyForm = idx.keyForm
-      )(BulkOptions(defaultIndex = target), system)
+      )(BulkOptions(defaultIndex = destination), system)
 
     } yield bulkResult
 
@@ -2846,6 +2883,39 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
 }
 
 object IndicesApi {
+
+  /** How a write into `target` sends its rows, given its ON CONFLICT clause: `DO UPDATE` updates
+    * the row stored under the same PRIMARY KEY, `DO NOTHING` leaves it as it is, no clause replaces
+    * it. `Left` where the clause names other columns than that key, in any order: a table compares
+    * its rows by nothing else, and would answer as if the clause had not named them.
+    *
+    * A table without a PRIMARY KEY has no row a new one conflicts with: `DO NOTHING` takes every
+    * row there, and a clause that needs a key is refused.
+    */
+  private[client] def actionOf(
+    onConflict: Option[OnConflict],
+    target: Schema
+  ): Either[ElasticError, BulkAction.BulkAction] = {
+    val key = target.primaryKey
+    def refused(message: String): Either[ElasticError, BulkAction.BulkAction] =
+      Left(ElasticError(message = message, statusCode = Some(400)))
+    onConflict match {
+      case None => Right(BulkAction.INDEX)
+      case Some(clause) if key.isEmpty =>
+        if (clause.doUpdate || clause.target.isDefined)
+          refused(
+            s"ON CONFLICT needs the PRIMARY KEY of ${target.name}, which has none: leave the " +
+            "clause out to insert every row, or create the table with a PRIMARY KEY."
+          )
+        else Right(BulkAction.INDEX)
+      case Some(clause) if !clause.target.forall(target.isKeyedBy) =>
+        refused(
+          s"Conflict target columns [${clause.target.toSeq.flatten.mkString(",")}] must match " +
+          s"primary key [${key.mkString(",")}]: name these columns, or leave the columns out."
+        )
+      case Some(clause) => Right(if (clause.doUpdate) BulkAction.UPDATE else BulkAction.CREATE)
+    }
+  }
 
   /** TF-2c (A-3, A-13) -- THE condition under which the rows `single` writes into `target` are read
     * and their key checked before any is written ([[IndicesApi#keyedAggregationDocuments]]): an

@@ -1302,8 +1302,7 @@ class MetricsElasticClient(
     idKey: Option[Set[String]],
     suffixDateKey: Option[String],
     suffixDatePattern: Option[String],
-    update: Option[Boolean],
-    delete: Option[Boolean],
+    action: BulkAction.BulkAction,
     parentIdKey: Option[String],
     callbacks: BulkCallbacks,
     keyForm: CompositeKey.Form
@@ -1317,8 +1316,7 @@ class MetricsElasticClient(
         idKey,
         suffixDateKey,
         suffixDatePattern,
-        update,
-        delete,
+        action,
         parentIdKey,
         callbacks,
         keyForm

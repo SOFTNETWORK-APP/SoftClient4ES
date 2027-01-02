@@ -252,11 +252,12 @@ class DmlExecutor(api: IndicesApi, logger: Logger) extends Executor[DmlStatement
         }
       case copy: CopyInto =>
         api
-          .copyInto(
+          .copyIntoOf(
             copy.source,
             copy.targetTable,
-            doUpdate = copy.onConflict.exists(_.doUpdate),
-            fileFormat = copy.fileFormat
+            copy.onConflict,
+            copy.fileFormat,
+            hadoopConf = None
           )
           .map {
             case success @ ElasticSuccess(res) =>
@@ -1268,7 +1269,7 @@ class TableExecutor(
                       s"✅ Index $indexName populated successfully (${result.successCount} documents indexed)."
                     )
                     ElasticResult.success(
-                      DmlResult(inserted = result.successCount, rejected = result.failedCount)
+                      DmlResult(inserted = result.successCount)
                     )
                   case ElasticFailure(error) =>
                     ElasticFailure(
@@ -1715,27 +1716,23 @@ class TableExecutor(
   private def unauthorized(error: ElasticError, aside: Aside): Boolean =
     unauthorized(error) && error.message.contains(aside.index)
 
-  /** The refusal of a build Elasticsearch did not take every row of. A document that is already
-    * there (409) is no refusal: the population runs `ON CONFLICT DO NOTHING`. A row refused by a
-    * cluster that is busy or failing keeps that status: the same statement may run later.
+  /** The refusal of a build Elasticsearch did not take every row of. A row refused by a cluster
+    * that is busy or failing keeps that status: the same statement may run later.
     */
   private def refusedRows(
     indexName: String,
     result: BulkResult
-  ): Option[ElasticError] = {
-    val refused = result.failedDocuments.filterNot(_.error.status == 409)
-    refused.headOption.map { first =>
+  ): Option[ElasticError] =
+    result.failedDocuments.headOption.map { first =>
       ElasticError(
-        message =
-          s"CREATE OR REPLACE TABLE $indexName AS SELECT: Elasticsearch refused ${refused.size} of " +
-          s"${result.totalCount} rows (first: ${first.error.message})",
-        statusCode = refused
+        message = s"CREATE OR REPLACE TABLE $indexName AS SELECT: Elasticsearch refused " +
+          s"${result.failedCount} of ${result.totalCount} rows (first: ${first.error.message})",
+        statusCode = result.failedDocuments
           .map(_.error.status)
           .find(s => s == 429 || s >= 500)
           .orElse(Some(if (first.error.status == 403) 403 else 400))
       )
     }
-  }
 
   /** The error of a replacement that failed before the existing table was touched: the temporary
     * index and its pipelines are removed, and the error says the table is unchanged. It names the
@@ -2081,14 +2078,14 @@ class TableExecutor(
   }
 
   /** TF-2d-F6 -- the population statement of `CREATE TABLE <target> AS <select>`, JUDGED before
-    * either route touches the target, then RUN as judged: `INSERT INTO <target> AS <select> ON
-    * CONFLICT DO NOTHING`, parsed once ([[IndicesApi.parseInsertQuery]], the run's own parse -- a
-    * rendering the parser rejects is refused here) and its SELECT resolved by the run's own resolve
-    * body ([[SearchApi.resolveWithSchema]]) in `describe`'s mode, which executes nothing: the
-    * merged schema of a list of indices or a pattern, the temporal literals, a WHERE subquery's
-    * shape (a body that is no query, a correlation -- not the body itself: below), an explicit
-    * path's reload, and the refusals of each. A refusal answers `operation = "schema"`, its status
-    * and message unchanged. The routes hand the returned statement to the AST `insertByQuery`: the
+    * either route touches the target, then RUN as judged: `INSERT INTO <target> AS <select>`,
+    * parsed once ([[IndicesApi.parseInsertQuery]], the run's own parse -- a rendering the parser
+    * rejects is refused here) and its SELECT resolved by the run's own resolve body
+    * ([[SearchApi.resolveWithSchema]]) in `describe`'s mode, which executes nothing: the merged
+    * schema of a list of indices or a pattern, the temporal literals, a WHERE subquery's shape (a
+    * body that is no query, a correlation -- not the body itself: below), an explicit path's
+    * reload, and the refusals of each. A refusal answers `operation = "schema"`, its status and
+    * message unchanged. The routes hand the returned statement to the AST `insertByQuery`: the
     * statement judged is the statement run (#292).
     *
     * Before, a second derivation stood here -- the SELECT validated against its FIRST source's
@@ -2119,9 +2116,10 @@ class TableExecutor(
       logger.error(s"❌ ${refusal.message}")
       Left(refusal)
     }
+    // the table is new: an ON CONFLICT clause the SELECT carries has nothing to say, and is dropped
     api.parseInsertQuery(
       indexName,
-      s"INSERT INTO $indexName AS ${single.sql} ON CONFLICT DO NOTHING"
+      s"INSERT INTO $indexName AS ${single.copy(onConflict = None).sql}"
     ) match {
       case ElasticFailure(error) => refused(error)
       case ElasticSuccess(insert) =>

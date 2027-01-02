@@ -20,6 +20,7 @@ import akka.NotUsed
 import akka.actor.ActorSystem
 import akka.stream.scaladsl.{Flow, Source}
 import app.softnetwork.elastic.client.bulk._
+import app.softnetwork.elastic.sql.schema.CompositeKey
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -49,9 +50,19 @@ class BulkRetrySpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
     *   the items of the first request; each other holds one
     * @param successes
     *   whether the first answer holds the items stored, or the refused ones only
+    * @param conflicts
+    *   whether an item sent again finds its `_id` taken
+    * @param held
+    *   the `_id`s taken before
     */
-  private class BusyClient(size: Int = 1, successes: Boolean = true)(busy: (Int, Int) => Boolean)
-      extends NopeClientApi {
+  private class BusyClient(
+    size: Int = 1,
+    successes: Boolean = true,
+    conflicts: Boolean = false,
+    held: Set[String] = Set.empty
+  )(
+    busy: (Int, Int) => Boolean
+  ) extends NopeClientApi {
 
     override protected def logger: Logger = LoggerFactory.getLogger(getClass.getName)
 
@@ -97,15 +108,14 @@ class BulkRetrySpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
       val request = sent.size - 1
       val outcomes = originalBatch.zipWithIndex.map { case (item, position) =>
         val id = item.id.getOrElse("")
+        def refused(error: BulkError, retryable: Boolean) =
+          Left(FailedDocument(id, item.index, item.document, error, retryable))
         if (busy(request, position))
-          Left(
-            FailedDocument(
-              id,
-              item.index,
-              item.document,
-              BulkError("no room", "es_rejected_execution_exception", 429),
-              retryable = true
-            )
+          refused(BulkError("no room", "es_rejected_execution_exception", 429), retryable = true)
+        else if (held(id) || (conflicts && request > 0))
+          refused(
+            BulkError("document already exists", "version_conflict_engine_exception", 409),
+            retryable = false
           )
         else {
           stored = stored + (id -> item.document)
@@ -122,7 +132,7 @@ class BulkRetrySpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
   }
 
   "A bulk item" should "be sent again with its own action, _id, index and parent" in {
-    Seq(BulkAction.UPDATE, BulkAction.INDEX, BulkAction.DELETE).foreach { action =>
+    BulkAction.values.foreach { action =>
       val item = BulkItem("t-2024", action, """{"k":"a","v":1}""", Some("a"), Some("p"))
       val client = new BusyClient()((request, _) => request == 0)
       val result = write(client, item)
@@ -139,6 +149,54 @@ class BulkRetrySpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
     val result = write(client, item)
     client.sent shouldBe Seq.fill(4)(Seq(item))
     result.failedDocuments.map(_.id) shouldBe Seq("a")
+  }
+
+  /** Writes a row per key, as a statement does. */
+  private def writeKeys(
+    client: BusyClient,
+    action: BulkAction.BulkAction,
+    keys: String*
+  ): BulkResult = {
+    implicit val options: BulkOptions = BulkOptions(defaultIndex = "t", retryDelay = 1.milli)
+    Await.result(
+      client.bulkWithResultOf[String](
+        items = Source(keys.toList.map(key => s"""{"k":"$key"}""")),
+        toDocument = identity,
+        indexKey = None,
+        idKey = Some(Set("k")),
+        suffixDateKey = None,
+        suffixDatePattern = None,
+        action = action,
+        parentIdKey = None,
+        callbacks = BulkCallbacks.default,
+        keyForm = CompositeKey.Form.ClientOnly
+      ),
+      30.seconds
+    )
+  }
+
+  it should "not be sent once more where a CREATE finds its row stored: its first try may have" in {
+    def sentTimes(action: BulkAction.BulkAction): (Int, (Int, Int)) = {
+      val client = new BusyClient(conflicts = true)((request, _) => request == 0)
+      val result = writeKeys(client, action, "a")
+      (client.sent.size, (result.successCount, result.failedCount))
+    }
+    // the row is there, neither created nor failed
+    sentTimes(BulkAction.CREATE) shouldBe ((2, (0, 0)))
+    sentTimes(BulkAction.CREATE_AT) shouldBe ((2, (0, 0)))
+    // another writer updates the row at the same time: a failure, as before
+    sentTimes(BulkAction.UPDATE) shouldBe ((4, (0, 1)))
+  }
+
+  it should "be created, left or sent again on its own, whatever the others of its request" in {
+    // 201, 409 and 429
+    val client = new BusyClient(size = 3, held = Set("b"))((request, position) =>
+      request == 0 && position == 2
+    )
+    val result = writeKeys(client, BulkAction.CREATE, "a", "b", "c")
+    client.sent.map(_.flatMap(_.id)) shouldBe Seq(Seq("a", "b", "c"), Seq("c"))
+    (result.successIds, result.failedCount) shouldBe ((Set("a", "c"), 0))
+    result.metrics.totalDocuments shouldBe 3
   }
 
   private val older = BulkItem("t", BulkAction.UPDATE, """{"k":"a","v":1}""", Some("a"), None)

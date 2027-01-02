@@ -94,6 +94,10 @@ case class WriteRowSourceRank(id: String, g: String, rn: Long)
   *   - A PRIMARY KEY holds one row per key, whatever its characters and whichever write stored it:
   *     an upsert addresses the `_id` the table's pipeline writes, and a row 0.25.0 stored under
   *     another `_id` is updated there. A CREATE TABLE AS inherits a key that keeps every row.
+  *   - `ON CONFLICT DO NOTHING` keeps the row stored under a key, whichever write stored it, and
+  *     the first of the statement's own rows of one key that Elasticsearch takes; it counts the
+  *     rows it creates. A table without a PRIMARY KEY takes every row. The columns the clause
+  *     names, if any, are that key.
   *   - An item a bulk request fails is reported as itself, not as another one of its `_id`.
   *
   * The oracle is the query's answer on the same client; the stored side is the target's raw
@@ -1758,6 +1762,331 @@ trait WriteRowSourceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with 
         } finally pkDrop(target)
       }
     } finally pkDrop(sources: _*)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // ON CONFLICT DO NOTHING. The rows expected are SQL's (DuckDB 1.5.5)
+  // ---------------------------------------------------------------------------------------------
+
+  private val doNothing = " ON CONFLICT DO NOTHING"
+
+  /** Runs a write: the rows it says it inserted, and the ones it says were rejected. */
+  private def written(sql: String): (Long, Long) =
+    runOk(sql) match {
+      case DmlResult(inserted, _, _, rejected) => (inserted, rejected)
+      case other                               => fail(s"[$sql] expected a DmlResult, got $other")
+    }
+
+  pkRoutes.zipWithIndex.foreach { case ((route, write), i) =>
+    it should s"keep the rows it holds and take the new ones under DO NOTHING: $route (pk N1)" in {
+      val target = s"wrs_pkn1_$i"
+      pkTable(target)
+      try {
+        written(write(target, pkRows(0).take(3), false)) shouldBe ((3L, 0L))
+        // 0.26.0 replaced the three stored rows, and answered (6, 0)
+        written(write(target, pkRows(100), false) + doNothing) shouldBe ((3L, 0L))
+        val rows = pkExpected(pkTemplateIds, 0).take(3) ++ pkExpected(pkTemplateIds, 100).drop(3)
+        pkStored(target) shouldBe rows
+        // the same load again; 0.26.0 answered (6, 0)
+        written(write(target, pkRows(200), false) + doNothing) shouldBe ((0L, 0L))
+        pkStored(target) shouldBe rows
+        // one new key twice in the statement: its first row; 0.26.0 kept the last one
+        val twice = Seq("new" -> 300, "plain" -> 301, "new" -> 302)
+        written(write(target, twice, false) + doNothing) shouldBe ((1L, 0L))
+        pkStored(target) shouldBe (rows :+ (("new", "new", 300)))
+        // without the clause the row is replaced, as before
+        written(write(target, Seq("new" -> 400), false)) shouldBe ((1L, 0L))
+        pkStored(target) shouldBe (rows :+ (("new", "new", 400)))
+      } finally pkDrop(target)
+    }
+
+    it should s"keep the rows 0.25.0 upserted under DO NOTHING: $route (pk N2)" in {
+      val target = s"wrs_pkn2_$i"
+      pkTable(target)
+      try {
+        seed(target, pkRows(0).map { case (k, v) => k -> json("k" -> k, "v" -> v) })
+        // 0.26.0 stored a second row of four of the six keys
+        written(write(target, pkRows(100) :+ ("new" -> 200), false) + doNothing) shouldBe ((1L, 0L))
+        pkStored(target) shouldBe (pkExpected(pkKeys, 0) :+ (("new", "new", 200)))
+      } finally pkDrop(target)
+    }
+  }
+
+  it should "tell two keys of one _id apart under DO NOTHING (pk N3)" in {
+    val target = "wrs_pkn3"
+    val (key, escaped) = ("""q"t""", """q\"t""")
+    pkTable(target)
+    try {
+      // 0.25.0 stored the key `q\"t` under the `_id` the table gives the key `q"t`
+      seed(target, Seq(escaped -> json("k" -> escaped, "v" -> 1)))
+      written(pkValues(target, Seq(key -> 2, key -> 3), false) + doNothing) shouldBe ((1L, 0L))
+      written(pkValues(target, Seq(key -> 4, escaped -> 5), false) + doNothing) shouldBe ((0L, 0L))
+      pkStored(target).map { case (_, k, v) => k -> v } shouldBe Seq(escaped -> 1, key -> 2)
+    } finally pkDrop(target)
+    // a key whose `_id` would be over 512 bytes: 0.26.0 stored neither row
+    val long = "k" * 513
+    pkTable(target)
+    try {
+      written(pkValues(target, Seq(long -> 1, long -> 2), false) + doNothing) shouldBe ((1L, 0L))
+      written(pkValues(target, Seq(long -> 3), false) + doNothing) shouldBe ((0L, 0L))
+      pkStored(target).map { case (_, k, v) => k -> v } shouldBe Seq(long -> 1)
+    } finally pkDrop(target)
+  }
+
+  it should "compare the whole composite key under DO NOTHING (pk N4)" in {
+    val target = "wrs_pkn4"
+    val source = s"${target}_src"
+    type Row = (String, String, Int)
+    val columns = "a, b, v"
+    def documents(rows: Seq[Row]): Seq[String] =
+      rows.map { case (a, b, v) => json("a" -> a, "b" -> b, "v" -> v) }
+    def values(rows: Seq[Row]): String =
+      rows
+        .map { case (a, b, v) => s"('$a', '$b', $v)" }
+        .mkString(s"INSERT INTO $target ($columns) VALUES ", ", ", "")
+    def select(rows: Seq[Row]): String = {
+      drop(source)
+      create(
+        source,
+        """{"properties": {"a": {"type": "keyword"}, "b": {"type": "keyword"},
+          | "v": {"type": "integer"}}}""".stripMargin
+      )
+      seed(source, documents(rows).zipWithIndex.map { case (row, i) => s"s$i" -> row })
+      s"INSERT INTO $target ($columns) AS SELECT $columns FROM $source"
+    }
+    def copy(rows: Seq[Row]): String = copyFrom(documents(rows), target, upsert = false)
+    for {
+      (route, write) <- Seq[(String, Seq[Row] => String)](
+        ("VALUES", values),
+        ("SELECT", select),
+        ("COPY INTO", copy)
+      )
+      clause <- Seq(doNothing, " ON CONFLICT (a, b) DO NOTHING")
+    } withClue(s"[$route$clause] ") {
+      drop(target)
+      runOk(s"CREATE TABLE $target (a KEYWORD, b KEYWORD, v INT, PRIMARY KEY (a, b))")
+      try {
+        written(write(Seq(("1", "x", 1)))) shouldBe ((1L, 0L))
+        val rows = Seq(("1", "x", 2), ("1", "y", 3), ("2", "x", 4), ("1", "y", 5))
+        written(write(rows) + clause) shouldBe ((2L, 0L))
+        stored(target)
+          .map(d => d.id -> d.source.path("v").asInt())
+          .sortBy(_._2) shouldBe Seq("1||x" -> 1, "1||y" -> 3, "2||x" -> 4)
+      } finally pkDrop(target)
+    }
+  }
+
+  it should "take every row under DO NOTHING without a PRIMARY KEY (pk N5)" in {
+    pkRoutes.zipWithIndex.foreach { case ((route, write), i) =>
+      val target = s"wrs_pkn5_$i"
+      withClue(s"[$route] ") {
+        drop(target)
+        runOk(s"CREATE TABLE $target (k KEYWORD, v INT)")
+        try {
+          // as 0.26.0
+          Seq(1, 2).foreach { _ =>
+            written(write(target, Seq("a" -> 1, "a" -> 2), false) + doNothing) shouldBe ((2L, 0L))
+          }
+          count(target) shouldBe 4L
+        } finally pkDrop(target)
+      }
+    }
+  }
+
+  it should "compare the key its pipeline writes under DO NOTHING (pk N6)" in {
+    val target = "wrs_pkn6"
+    def rows: Seq[(String, Int)] = pkStored(target).map { case (_, k, v) => k -> v }
+    // the statement does not give the key: the client sends no `_id` of it
+    drop(target)
+    runOk(s"CREATE TABLE $target (k KEYWORD DEFAULT 'd', v INT, PRIMARY KEY (k))")
+    try {
+      written(s"INSERT INTO $target (v) VALUES (1)$doNothing") shouldBe ((1L, 0L))
+      written(s"INSERT INTO $target (v) VALUES (2)$doNothing") shouldBe ((0L, 0L))
+      rows shouldBe Seq("d" -> 1)
+    } finally pkDrop(target)
+    // a row without its key is refused alone, and counted, as by 0.26.0
+    pkTable(target)
+    try {
+      val lines = Seq("""{"v":1}""", json("k" -> "a", "v" -> 2), json("k" -> "a", "v" -> 3))
+      written(copyFrom(lines, target, upsert = false) + doNothing) shouldBe ((1L, 1L))
+      rows shouldBe Seq("a" -> 2)
+    } finally pkDrop(target)
+  }
+
+  it should "not touch a DEFAULT or a computed column of a row it keeps (pk N7)" in {
+    val target = "wrs_pkn7"
+    drop(target)
+    runOk(
+      s"CREATE TABLE $target (id INT, s KEYWORD DEFAULT 'new', n INT, n2 INT SCRIPT AS (n * 2), " +
+      "PRIMARY KEY (id))"
+    )
+    try {
+      runOk(s"INSERT INTO $target (id, s, n) VALUES (1, 'paid', 1)")
+      // 0.26.0 stored ('ignored?', 7, 14) for the key 1
+      written(
+        s"INSERT INTO $target (id, s, n) VALUES (1, 'ignored?', 7)$doNothing"
+      ) shouldBe ((0L, 0L))
+      written(s"INSERT INTO $target (id, n) VALUES (1, 8), (2, 9)$doNothing") shouldBe ((1L, 0L))
+      stored(target)
+        .map { d =>
+          def int(column: String): Int = d.source.path(column).asInt()
+          (int("id"), d.source.path("s").asText(), int("n"), int("n2"))
+        }
+        .sortBy(_._1) shouldBe Seq((1, "paid", 1, 2), (2, "new", 9, 18))
+    } finally pkDrop(target)
+  }
+
+  it should "count the new rows of a load over several bulk requests under DO NOTHING (pk N8)" in {
+    val target = "wrs_pkn8"
+    def lines(n: Int, v: Int): Seq[String] = (1 to n).map(i => json("k" -> s"k$i", "v" -> v))
+    pkTable(target)
+    try {
+      written(copyFrom(lines(2500, 1), target, upsert = false) + doNothing) shouldBe ((2500L, 0L))
+      written(copyFrom(lines(2510, 2), target, upsert = false) + doNothing) shouldBe ((10L, 0L))
+      count(target) shouldBe 2510L
+      answer(runOk(s"SELECT COUNT(*) AS c FROM $target WHERE v = 2"))._1
+        .map(_("c").toString) shouldBe Seq("10")
+    } finally pkDrop(target)
+  }
+
+  it should "hold one row per key a CREATE TABLE ... AS SELECT gives twice (pk N9)" in {
+    val (twice, once) = ("wrs_pkn9", "wrs_pkn9_c")
+    drop(twice)
+    drop(once)
+    pkTable(twice)
+    // which one, the order the rows are read in says: 6.8 reads them by slices
+    def oneOfEach(stored: Seq[(String, String, Int)]): Unit = {
+      stored.map { case (id, k, _) => id -> k }.toSet shouldBe
+      pkExpected(pkTemplateIds, 0).map { case (id, k, _) => id -> k }.toSet
+      stored.map(_._3 % 100).sorted shouldBe pkRows(0).map(_._2).sorted
+      ()
+    }
+    try {
+      // four of the six keys twice, where the two `_id`s differ, as 0.25.0 could leave them
+      runOk(pkValues(twice, pkRows(0), false))
+      seed(twice, pkRows(100).map { case (k, v) => k -> json("k" -> k, "v" -> v) })
+      count(twice) shouldBe 10L
+      // as 0.26.0
+      written(s"CREATE TABLE $once AS SELECT k, v FROM $twice") shouldBe ((6L, 0L))
+      oneOfEach(pkStored(once))
+      written(s"CREATE OR REPLACE TABLE $once AS SELECT k, v FROM $twice") shouldBe ((6L, 0L))
+      oneOfEach(pkStored(once))
+    } finally pkDrop(twice, once)
+  }
+
+  it should "take the next row of a key whose first one is refused under DO NOTHING (pk N10)" in {
+    val target = "wrs_pkn10"
+    // the first key's `_id` would be over 512 bytes
+    Seq("k" * 513, "short").foreach { key =>
+      withClue(s"[${key.length} characters] ") {
+        pkTable(target)
+        try {
+          val lines = Seq(
+            json("k" -> key, "v" -> "abc"),
+            json("k" -> key, "v" -> 2),
+            json("k" -> key, "v" -> 3)
+          )
+          written(copyFrom(lines, target, upsert = false) + doNothing) shouldBe ((1L, 1L))
+          pkStored(target).map { case (_, k, v) => k -> v } shouldBe Seq(key -> 2)
+        } finally pkDrop(target)
+      }
+    }
+  }
+
+  it should "keep the rows an alias holds under DO NOTHING (pk N11)" in {
+    val target = "wrs_pkn11"
+    val alias = s"${target}_alias"
+    val (key, escaped) = ("""q"t""", """q\"t""")
+    pkTable(target)
+    try {
+      client.addAlias(target, alias).get shouldBe true
+      seed(target, Seq(escaped -> json("k" -> escaped, "v" -> 1)))
+      // `q"t` goes under the digest of its key, `a` under its own text
+      val rows = Seq(key -> 2, "a" -> 3, key -> 4, "a" -> 5, escaped -> 6)
+      written(pkValues(alias, rows, false) + doNothing) shouldBe ((2L, 0L))
+      written(pkValues(alias, rows, false) + doNothing) shouldBe ((0L, 0L))
+      pkStored(target).map { case (_, k, v) => k -> v } shouldBe
+      Seq(escaped -> 1, key -> 2, "a" -> 3)
+      // an upsert through the alias reaches the same rows
+      written(pkValues(alias, Seq(key -> 12, "a" -> 13, escaped -> 11), true)) shouldBe ((3L, 0L))
+      pkStored(target).map { case (_, k, v) => k -> v } shouldBe
+      Seq(escaped -> 11, key -> 12, "a" -> 13)
+    } finally pkDrop(target)
+  }
+
+  // Elasticsearch 6 wrote such a row without the pipeline of the table, or refused it
+  it should "run the pipeline of the table for a row sent through an alias (pk N13)" in {
+    val target = "wrs_pkn13"
+    val alias = s"${target}_alias"
+    drop(target)
+    runOk(s"CREATE TABLE $target (k KEYWORD, v INT, w INT DEFAULT 9, PRIMARY KEY (k))")
+    try {
+      client.addAlias(target, alias).get shouldBe true
+      written(
+        s"""INSERT INTO $alias (k, v) VALUES ('a', 1), ('q"t', 2) ON CONFLICT DO UPDATE"""
+      ) shouldBe
+      ((2L, 0L))
+      written(
+        s"INSERT INTO $alias (k, v) VALUES ('a', 3), ('b', 4) ON CONFLICT DO NOTHING"
+      ) shouldBe
+      ((1L, 0L))
+      answer(runOk(s"SELECT k, v, w FROM $target ORDER BY v"))._1
+        .map(r => (r("k"), r("v").toString, String.valueOf(r("w")))) shouldBe Seq(
+        ("a", "1", "9"),
+        ("q\"t", "2", "9"),
+        ("b", "4", "9")
+      )
+    } finally pkDrop(target)
+  }
+
+  it should "compare the key only, whatever the columns ON CONFLICT names (pk N12)" in {
+    val (target, source) = ("wrs_pkn12", "wrs_pkn12_src")
+    def rows: Seq[(String, Int)] = pkStored(target).map { case (_, k, v) => k -> v }
+    def refusal(sql: String): (Option[Int], String) =
+      Await.result(client.run(sql), 120.seconds) match {
+        case ElasticFailure(error) => (error.statusCode, error.message)
+        case ElasticSuccess(other) => fail(s"[$sql] expected a refusal, got $other")
+      }
+    // the key is the table's to give, or the SELECT's: 0.26.0 refused both clauses
+    drop(target)
+    runOk(s"CREATE TABLE $target (k KEYWORD DEFAULT 'd', v INT, PRIMARY KEY (k))")
+    try {
+      val onKey = " ON CONFLICT (k) DO NOTHING"
+      written(s"INSERT INTO $target (v) VALUES (1)$onKey") shouldBe ((1L, 0L))
+      written(s"INSERT INTO $target (v) VALUES (2)$onKey") shouldBe ((0L, 0L))
+      pkSelect(target, Seq("d" -> 3, "e" -> 4), false)
+      written(s"INSERT INTO $target SELECT * FROM $source$onKey") shouldBe ((1L, 0L))
+      rows shouldBe Seq("d" -> 1, "e" -> 4)
+      // another column than the key: 0.26.0 refused the upsert of an INSERT only, and replaced or
+      // updated the row of the key with the others
+      for {
+        action    <- Seq("DO NOTHING", "DO UPDATE")
+        statement <- Seq(pkValues, pkCopy).map(write => write(target, Seq("d" -> 5), false))
+      } refusal(s"$statement ON CONFLICT (v) $action") shouldBe (
+        (
+          Some(400),
+          "Conflict target columns [v] must match primary key [k]: name these columns, or leave " +
+          "the columns out."
+        )
+      )
+      rows shouldBe Seq("d" -> 1, "e" -> 4)
+    } finally pkDrop(target)
+    // no key: 0.26.0 took every row under DO NOTHING
+    drop(target)
+    runOk(s"CREATE TABLE $target (k KEYWORD, v INT)")
+    try {
+      for {
+        clause <- Seq("(k) DO NOTHING", "(k) DO UPDATE", "DO UPDATE")
+        write  <- Seq(pkValues, pkCopy)
+      } refusal(s"${write(target, Seq("a" -> 1), false)} ON CONFLICT $clause") shouldBe (
+        (
+          Some(400),
+          s"ON CONFLICT needs the PRIMARY KEY of $target, which has none: leave the clause out to " +
+          "insert every row, or create the table with a PRIMARY KEY."
+        )
+      )
+      rows shouldBe empty
+    } finally pkDrop(target)
   }
 
   it should "report an item that failed, not another one of its _id (pk W12)" in {

@@ -16,7 +16,7 @@
 
 package app.softnetwork.elastic.client
 
-import app.softnetwork.elastic.client.bulk.BulkItem
+import app.softnetwork.elastic.client.bulk.{BulkAction, BulkItem}
 import app.softnetwork.elastic.client.result.ElasticError
 import app.softnetwork.elastic.sql.schema.{CompositeKey, NullKeyColumn}
 import com.fasterxml.jackson.databind.JsonNode
@@ -31,6 +31,9 @@ import scala.jdk.CollectionConverters._
   *
   * Two keys never end on one `_id`: that would lose a row, silently.
   *
+  * A row that is only created (`DO NOTHING`) follows the same rule: one of its key found by 1. is
+  * left as it is, and nothing is sent.
+  *
   * An upsert addresses its row by the `_id` its table's pipeline writes (`CompositeKey.idOf`).
   * 0.25.0 addressed a key holding `"`, `\` or a control character, a dotted key and an array one by
   * another text (`CompositeKey.earlierIdOf`), and the rows of a JOIN by a digest of the key: a row
@@ -39,6 +42,10 @@ import scala.jdk.CollectionConverters._
   * an item; this object holds the question, its answer and the choice.
   */
 private[client] object EarlierIds {
+
+  /** The writes that address the row of their key: an upsert updates it, a `create` leaves it. */
+  def addressesRow(action: BulkAction.BulkAction): Boolean =
+    action == BulkAction.UPDATE || action == BulkAction.CREATE
 
   /** An item under the `_id` its table gives it, and the other ones its row may be stored under.
     *
@@ -136,17 +143,31 @@ private[client] object EarlierIds {
       catch { case _: NullKeyColumn => "" }
     else ""
 
-  /** The item where the rule above puts its row, `stored` being the rows found. */
-  def placed(keyed: Keyed, indices: Seq[String], stored: Map[Place, String]): BulkItem =
+  /** The item where the rule above puts its row, `stored` being the rows found; `None` for a
+    * `create` whose row is one of them.
+    *
+    * Under a digest it goes as a [[BulkAction.CREATE_AT]]: the table's pipeline would write its own
+    * `_id` over the one a `create` is sent with.
+    */
+  def placed(
+    keyed: Keyed,
+    indices: Seq[String],
+    stored: Map[Place, String]
+  ): Option[BulkItem] =
     (keyed.item.id, keyed.digest) match {
       case (Some(id), Some(digest)) =>
         val index = if (indices.isEmpty) "" else keyed.item.index
         def at(place: String): Option[String] = stored.get((index, place))
-        val place = keyed.places
-          .find(at(_).contains(id))
-          .getOrElse(if (CompositeKey.writable(id) && at(id).isEmpty) id else digest)
-        keyed.item.copy(id = Some(place))
-      case _ => keyed.item
+        val created = keyed.item.action == BulkAction.CREATE
+        keyed.places.find(at(_).contains(id)) match {
+          case Some(_) if created => None
+          case Some(found)        => Some(keyed.item.copy(id = Some(found)))
+          case None if CompositeKey.writable(id) && at(id).isEmpty => Some(keyed.item)
+          case None =>
+            val action = if (created) BulkAction.CREATE_AT else keyed.item.action
+            Some(keyed.item.copy(id = Some(digest), action = action))
+        }
+      case _ => Some(keyed.item)
     }
 
   /** The item as 0.25.0 wrote it: what is left when its row cannot be looked for. */

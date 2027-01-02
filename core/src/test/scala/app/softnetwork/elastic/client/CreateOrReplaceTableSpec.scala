@@ -49,7 +49,7 @@ import scala.util.Try
   *   - the way the new table is put in place, by version of Elasticsearch and by what the user may
   *     do;
   *   - the aliases and the pipelines, those of an index template included;
-  *   - the rows Elasticsearch refuses, the conflicts it does not;
+  *   - the rows Elasticsearch refuses, and how they are sent;
   *   - the name of the temporary index, which the statement never reads;
   *   - a copy whose answer is lost.
   *
@@ -112,8 +112,8 @@ class CreateOrReplaceTableSpec extends AnyFlatSpec with Matchers with BeforeAndA
 
     var rows: Source[ListMap[String, Any], NotUsed] = Source(answered.toList)
 
-    /** The ids a bulk answers a version conflict for. */
-    var conflicts: Set[String] = Set.empty
+    /** How each bulk sends its rows. */
+    var bulkActions: Vector[BulkAction.BulkAction] = Vector.empty
 
     /** The status every item of a bulk is refused with. */
     var busy: Option[Int] = None
@@ -340,14 +340,14 @@ class CreateOrReplaceTableSpec extends AnyFlatSpec with Matchers with BeforeAndA
       idKey: Option[Set[String]],
       suffixDateKey: Option[String],
       suffixDatePattern: Option[String],
-      update: Option[Boolean],
-      delete: Option[Boolean],
+      action: BulkAction.BulkAction,
       parentIdKey: Option[String],
       callbacks: BulkCallbacks,
       keyForm: CompositeKey.Form
     )(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult] = {
       implicit val ec: ExecutionContext = system.dispatcher
       val index = bulkOptions.defaultIndex
+      bulkActions = bulkActions :+ action
       items.runWith(Sink.seq).map { all =>
         calls += normalise(s"bulk($index)")
         val into = indices(index)
@@ -361,7 +361,6 @@ class CreateOrReplaceTableSpec extends AnyFlatSpec with Matchers with BeforeAndA
           if (busy.isDefined) refused("rejected execution", busy.get)
           else if (deniedRows(index))
             refused("action [indices:data/write/bulk[s]] is unauthorized for user [u]", 403)
-          else if (conflicts.contains(id)) refused("version conflict", 409)
           else if (!fits(into.mapping, document)) refused("failed to parse field [v]", 400)
           else {
             through(
@@ -1281,17 +1280,21 @@ class CreateOrReplaceTableSpec extends AnyFlatSpec with Matchers with BeforeAndA
   // the rows
   // ----------------------------------------------------------------------------------------------
 
-  "A document already there" should "be counted, not refused" in {
-    val c = cluster()
-    c.conflicts = Set("b")
-    run(c) shouldBe ElasticSuccess(DmlResult(inserted = 1L, rejected = 1L))
-    docs(c, "t") shouldBe newDocs - "b"
-    noTemporary(c)
+  "The rows of a CREATE TABLE AS SELECT" should "be sent as a plain INSERT sends them" in {
+    // whatever clause the SELECT carries: of two rows of one key, the last is kept
+    Seq("", " ON CONFLICT DO NOTHING", " ON CONFLICT DO UPDATE").foreach { clause =>
+      Seq("CREATE OR REPLACE TABLE t", "CREATE TABLE fresh").foreach { create =>
+        withClue(s"[$create$clause] ") {
+          val c = cluster()
+          run(c, s"$create AS SELECT id, v FROM src$clause") shouldBe inserted
+          c.bulkActions shouldBe Vector(BulkAction.INDEX)
+        }
+      }
+    }
   }
 
-  it should "not hide a refused one" in {
+  it should "be refused when Elasticsearch refuses one" in {
     val c = cluster()
-    c.conflicts = Set("a")
     c.rows = Source(List(row("a", 1), row("b", "abc")))
     refusal(run(c)).message shouldBe
     "CREATE OR REPLACE TABLE t AS SELECT: Elasticsearch refused 1 of 2 rows " +

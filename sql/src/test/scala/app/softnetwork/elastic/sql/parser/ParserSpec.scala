@@ -3806,6 +3806,29 @@ class ParserSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "let DO NOTHING name a key column the INSERT does not list, and not DO UPDATE" in {
+    // the table may give it: a DEFAULT, or the rows of a SELECT *
+    Seq(
+      "INSERT INTO users (name) VALUES ('Alice') ON CONFLICT (id)",
+      "INSERT INTO users SELECT * FROM old_users ON CONFLICT (id)"
+    ).foreach { sql =>
+      withClue(s"[$sql] ") {
+        Parser(s"$sql DO NOTHING") match {
+          case Right(insert: Insert) =>
+            insert.onConflict shouldBe Some(OnConflict(Some(Seq("id")), doUpdate = false))
+          case other => fail(s"Expected an Insert, got $other")
+        }
+        Parser(s"$sql DO UPDATE").left.map(_.msg) match {
+          case Left(message) =>
+            message should include(
+              "Conflict target columns (id) must be part of the inserted columns"
+            )
+          case Right(other) => fail(s"Expected a refusal, got $other")
+        }
+      }
+    }
+  }
+
   // COPY INTO had ZERO parser-level coverage before these tests: the production was only ever
   // exercised through the Docker integration suites, so nothing caught that `FILE_FORMAT = X` —
   // the form used by every documented example and every integration test — never parsed. Under

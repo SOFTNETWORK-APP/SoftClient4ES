@@ -293,7 +293,7 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
     * @param target
     *   - the target index name
     * @param doUpdate
-    *   - true to update existing documents, false to insert only
+    *   - true to update existing documents, false to replace them
     * @param fileFormat
     *   - optional file format (if not provided, will be inferred from the file extension)
     * @param hadoopConf
@@ -1756,8 +1756,7 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
     idKey: Option[Set[String]],
     suffixDateKey: Option[String],
     suffixDatePattern: Option[String],
-    update: Option[Boolean],
-    delete: Option[Boolean],
+    action: BulkAction.BulkAction,
     parentIdKey: Option[String],
     callbacks: BulkCallbacks,
     keyForm: CompositeKey.Form
@@ -1769,8 +1768,7 @@ trait ElasticClientDelegator extends ElasticClientApi with BulkTypes {
       idKey,
       suffixDateKey,
       suffixDatePattern,
-      update,
-      delete,
+      action,
       parentIdKey,
       callbacks,
       keyForm

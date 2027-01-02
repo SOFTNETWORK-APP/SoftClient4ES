@@ -5839,8 +5839,9 @@ package object query {
           case _ =>
             Right(())
         }
+        // an upsert lists its key; under DO NOTHING a DEFAULT or a SELECT * may give it
         _ <- conflictTarget match {
-          case Some(target) =>
+          case Some(target) if doUpdate =>
             values match {
               case Left(query: SingleSearch) =>
                 val queryFields =
