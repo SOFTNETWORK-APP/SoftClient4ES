@@ -1092,12 +1092,20 @@ object SQLTypeUtils {
     */
   def chainRendered(functions: List[Function]): SQLType = functions match {
     case (c: AnswersArms) :: _ => armsAnswer(c).map(_ => c.baseType).getOrElse(SQLTypes.Any)
-    case (f: TransformFunction[_, _]) :: receiver
-        if !f.producesOutputJavaType &&
-          (f.baseType == SQLTypes.Date || f.baseType == SQLTypes.Temporal) =>
-      chainRendered(receiver)
-    case f :: _ => f.baseType
-    case Nil    => SQLTypes.Any
+    case f :: receiver if movesItsReceiver(f) => chainRendered(receiver)
+    case f :: _                               => f.baseType
+    case Nil                                  => SQLTypes.Any
+  }
+
+  /** Does `f` only adjust the date it is applied to (`DATE_ADD`, `DATE_TRUNC`, an interval), whose
+    * class it renders (#368)?
+    */
+  private def movesItsReceiver(f: Function): Boolean = f match {
+    case _: AnswersArms => false
+    case t: TransformFunction[_, _] =>
+      !t.producesOutputJavaType &&
+        (t.baseType == SQLTypes.Date || t.baseType == SQLTypes.Temporal)
+    case _ => false
   }
 
   /** The functions under `f` in its chain, outermost first: its operand's chain. */
@@ -1110,6 +1118,33 @@ object SQLTypeUtils {
   /** Does the OPERAND of `f` render a DATE, a `java.time.LocalDate` ([[chainRendered]])? */
   def operandRendersDate(f: Function): Boolean =
     chainRendered(operandChain(f)) == SQLTypes.Date
+
+  /** The type the OPERAND of `f` has in the script of `context`: in a query the class its chain
+    * renders, where that says one ([[chainRendered]]); else the type it declares. `DATE_ADD`
+    * declares a DATE and answers the date-time it moves: what reads the declaration calls a method
+    * of a `LocalDate` on it, or keeps its time of day. Over a column it moves the value of the
+    * column, a date-time whatever the column is, but where a comparison with a DATE has narrowed
+    * the parameter of the column to a `LocalDate` (`rendersLocalDate`).
+    */
+  def operandTypeIn(f: Function, context: Option[PainlessContext]): SQLType = {
+    val chain = operandChain(f)
+    val rendered = if (convertsArms(context)) chainRendered(chain) else SQLTypes.Any
+    def movedColumn: Option[SQLType] =
+      if (!convertsArms(context) || !chain.forall(movesItsReceiver)) None
+      else
+        chain.lastOption.map(_.expr).collect {
+          case column: Identifier
+              if column.name.trim.nonEmpty &&
+                Set[SQLType](SQLTypes.Date, SQLTypes.DateTime, SQLTypes.Timestamp)
+                  .contains(column.baseType) =>
+            val narrowed =
+              context.flatMap(c => c.get(column).flatMap(c.find)).exists(_.rendersLocalDate)
+            if (narrowed) SQLTypes.Date else SQLTypes.Timestamp
+        }
+    if (rendered == SQLTypes.Any || rendered == SQLTypes.Temporal)
+      movedColumn.getOrElse(f.expr.baseType)
+    else rendered
+  }
 
   /** What an ARM renders -- a `THEN` / `ELSE` result of a `CASE`, an argument of `COALESCE`, the
     * value `NULLIF` answers, the date `GREATEST` / `LEAST` choose, the receiver of `LAST_DAY` --
@@ -1305,30 +1340,49 @@ object SQLTypeUtils {
     to: SQLType,
     context: Option[PainlessContext]
   ): Option[String] =
-    if (!convertsArms(context)) None
-    else {
-      def bound: String = {
-        val one = asOneValue(expr)
-        context.flatMap(_.addParam(LiteralParam(one))).getOrElse(one)
-      }
-      to match {
-        case SQLTypes.Date =>
-          val x = bound
-          Some(
-            s"($x == null ? null : $x instanceof LocalDate ? $x : " +
-            s"$x instanceof LocalDateTime ? $x.toLocalDate() : $x$painlessUtcLocalDate)"
-          )
-        case SQLTypes.BigInt =>
-          val x = bound
-          Some(
-            s"($x == null ? null : (def) ($x instanceof LocalDate ? " +
-            s"$x.atStartOfDay(ZoneId.of('Z')).toInstant().toEpochMilli() : " +
-            s"$x instanceof LocalDateTime ? $x.atZone(ZoneId.of('Z')).toInstant().toEpochMilli() : " +
-            s"$x.toInstant().toEpochMilli()))"
-          )
-        case _ => None
-      }
+    to match {
+      case SQLTypes.Date | SQLTypes.BigInt if convertsArms(context) =>
+        Some(byRuntimeClass(expr, to, context))
+      case _ => None
     }
+
+  /** The conversions [[byRuntimeClass]] spells: those of a temporal that SQL has. */
+  private[sql] def convertsByRuntimeClass(to: SQLType): Boolean =
+    isTextTemporal(to) || to == SQLTypes.BigInt
+
+  /** The temporal `expr` converted to the DATE, TIME, DATETIME, TIMESTAMP or BIGINT `to` from the
+    * class its value HAS, in UTC: a `LocalDate` is the midnight it starts, a `LocalDateTime` is
+    * read as it is, any other temporal by its instant. The operand is bound once, and NULL stays
+    * NULL. A value that holds no date (a `LocalTime`) throws, as no conversion makes one of it.
+    */
+  private[sql] def byRuntimeClass(
+    expr: String,
+    to: SQLType,
+    context: Option[PainlessContext]
+  ): String = {
+    val one = asOneValue(expr)
+    val x = context.flatMap(_.addParam(LiteralParam(one))).getOrElse(one)
+    val utc = "ZoneId.of('Z')"
+    def choice(date: String, dateTime: String, instant: String): String =
+      s"$x instanceof LocalDate ? $date : $x instanceof LocalDateTime ? $dateTime : $instant"
+    val converted = to match {
+      case SQLTypes.Date => choice(x, s"$x.toLocalDate()", s"$x$painlessUtcLocalDate")
+      case SQLTypes.Time =>
+        choice(
+          s"$x.atStartOfDay($utc).toLocalTime()",
+          s"$x.toLocalTime()",
+          s"$x$painlessUtcLocalTime"
+        )
+      case SQLTypes.BigInt =>
+        val millis = ".toInstant().toEpochMilli()"
+        s"(def) (${choice(s"$x.atStartOfDay($utc)$millis", s"$x.atZone($utc)$millis", s"$x$millis")})"
+      // a DATETIME made of a text is a `LocalDateTime`, and stays one
+      case SQLTypes.DateTime => choice(s"$x.atStartOfDay($utc)", x, x)
+      case _ =>
+        choice(s"$x.atStartOfDay($utc)", s"$x.atZone($utc)", s"$x$painlessUtcZonedDateTime")
+    }
+    s"($x == null ? null : $converted)"
+  }
 
   /** [[coerce]] with `reported = from`: the text of a temporal is read by the type the operand is
     * converted from. A caller that holds the operand passes the type it REPORTS instead
@@ -1376,11 +1430,14 @@ object SQLTypeUtils {
     // Elasticsearch 8.18.3 in a projection, beside other columns and alone.
     if (from == SQLTypes.Null) return "null"
 
-    /** The null guard the four temporal arms below must apply THEMSELVES, because they return from
-      * inside `ctx.addParam(...)` and so never reach the wrapper at the end of this method. Kept as
-      * one definition rather than four copies — the escape rule this file already learned the hard
-      * way (one key, one derivation).
-      */
+    // a text read as a DATE, a TIME or a date-time is bound as a parameter of the script: parsed once
+    // per document however often it is read, its NULL test inside it (a parameter is evaluated where
+    // it is declared, before any test of its name)
+    if (readsTextAsTemporal(from, to)) {
+      val read = textToTemporal(expr, to, nullable, context)
+      return context.flatMap(_.addParam(LiteralParam(read))).getOrElse(read)
+    }
+
     /** 🔴 The UTC normalisation belongs to a QUERY script and only to one.
       *
       * In a query, the operand of a temporal conversion is what Elasticsearch hands Painless for a
@@ -1426,32 +1483,6 @@ object SQLTypeUtils {
       */
     val isProcessorContext: Boolean = context.exists(_.isProcessor)
 
-    def temporalGuard(body: String): String =
-      if (nullable) s"($expr != null ? $body : null)" else body
-
-    /** 🔴 A date-only string is the midnight it starts, as DuckDB and PostgreSQL cast
-      * `'2024-01-03'` to a TIMESTAMP: `ISO_DATE_TIME` requires a time, so `CAST(kd AS TIMESTAMP)`
-      * over a keyword holding `2024-01-03` threw on every document and failed the statement.
-      *
-      * In a query, ONE length test on the operand, bound once (a parameter is its own name): no
-      * formatter is built per document. A string literal is decided when the script is rendered. An
-      * ingest processor keeps its bytes, so a pipeline does not churn on ALTER: there a date-only
-      * string still fails this cast, as before (`processorTemporal` reads a date-only value of a
-      * DATE column).
-      */
-    def midnightOfDate(operand: String): String =
-      context match {
-        case Some(ctx) if convertsArms(context) =>
-          operand match {
-            case StringLiteral(text) if text.length == 10 => "\"" + text + "T00:00:00\""
-            case StringLiteral(_)                         => operand
-            case _ =>
-              val s = ctx.addParam(LiteralParam(operand)).getOrElse(operand)
-              s"($s.length() == 10 ? $s + 'T00:00:00' : $s)"
-          }
-        case _ => operand
-      }
-
     val ret = {
       (from, to) match {
         // ---- DATE & TIME ----
@@ -1486,11 +1517,7 @@ object SQLTypeUtils {
         // itself under TIME (`2024-03-01T00:00Z`). In a query only: an ingest processor keeps its
         // bytes. The operand is bound once, and NULL answers NULL.
         case (SQLTypes.Temporal, SQLTypes.Time) if convertsArms(context) =>
-          val one = asOneValue(expr)
-          val x = context.flatMap(_.addParam(LiteralParam(one))).getOrElse(one)
-          return s"($x == null ? null : $x instanceof LocalDate ? " +
-          s"$x.atStartOfDay(ZoneId.of('Z')).toLocalTime() : $x instanceof LocalDateTime ? " +
-          s"$x.toLocalTime() : $x$painlessUtcLocalTime)"
+          return byRuntimeClass(expr, SQLTypes.Time, context)
 
         // ---- NUMERIQUES ----
         case (SQLTypes.Int, SQLTypes.BigInt) =>
@@ -1607,75 +1634,6 @@ object SQLTypeUtils {
         case (_: SQLVarchar, SQLTypes.TinyInt) =>
           s"Byte.parseByte($expr).byteValue()"
 
-        // ---- LITERAL (VARCHAR / TEXT / KEYWORD) -> TEMPORAL ----
-        // Same case-object-equality defect as the numeric arms above, same widening.
-        //
-        // 🔴 These four arms `return` from INSIDE `ctx.addParam(...)`, so they never reach the
-        // nullable wrapper at the end of this method — and issue #306, which made them reachable
-        // for a COLUMN operand, is what turned that into a live defect: a document merely MISSING
-        // the field yields `LocalDate.parse(null, ...)` -> NullPointerException -> all shards
-        // failed. The numeric arms fall through and are guarded; these must guard themselves.
-        //
-        // The guard goes on the param BODY, not on the param reference: the parse runs when the
-        // param is EVALUATED, so guarding the reference site would be too late. Each arm therefore
-        // owns its whole result and returns it, which also keeps the end-of-method wrapper from
-        // applying a second time. No boxing — every one of these returns a reference.
-        case (_: SQLVarchar, SQLTypes.Date) =>
-          val guarded = temporalGuard(
-            "LocalDate.parse(" + temporalSeparator(expr, "/", "-") +
-            ", DateTimeFormatter.ofPattern(\"yyyy-MM-dd\"))"
-          )
-          context match {
-            case Some(ctx) =>
-              ctx.addParam(LiteralParam(guarded)) match {
-                case Some(p) => return p
-                case None    => // continue
-              }
-            case None => // continue
-          }
-          return guarded
-        case (_: SQLVarchar, SQLTypes.Time) =>
-          val guarded = temporalGuard(
-            "LocalTime.parse(" + expr + ", DateTimeFormatter.ISO_LOCAL_TIME)"
-          )
-          context match {
-            case Some(ctx) =>
-              ctx.addParam(LiteralParam(guarded)) match {
-                case Some(p) => return p
-                case None    => // continue
-              }
-            case None => // continue
-          }
-          return guarded
-        case (_: SQLVarchar, SQLTypes.DateTime) =>
-          val guarded = temporalGuard(
-            "LocalDateTime.parse(" + temporalSeparator(midnightOfDate(expr), " ", "T") +
-            ", DateTimeFormatter.ISO_DATE_TIME)"
-          )
-          context match {
-            case Some(ctx) =>
-              ctx.addParam(LiteralParam(guarded)) match {
-                case Some(p) => return p
-                case None    => // continue
-              }
-            case None => // continue
-          }
-          return guarded
-        case (_: SQLVarchar, SQLTypes.Timestamp) =>
-          val guarded = temporalGuard(
-            "ZonedDateTime.parse(" + temporalSeparator(midnightOfDate(expr), " ", "T") +
-            ", DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z')))"
-          )
-          context match {
-            case Some(ctx) =>
-              ctx.addParam(LiteralParam(guarded)) match {
-                case Some(p) => return p
-                case None    => // continue
-              }
-            case None => // continue
-          }
-          return guarded
-
         // ---- IDENTITY ----
         case (_, _) if from == to =>
           return expr
@@ -1745,39 +1703,175 @@ object SQLTypeUtils {
     else s"($guardOperand != null ? $guarded : null)"
   }
 
-  /** The one normalisation the four `<string> -> <temporal>` arms share, so that a literal written
-    * the way a human writes one is accepted alongside the ISO spelling.
+  /** Does converting `from` to `to` read a text as a DATE, a TIME or a date-time
+    * ([[textToTemporal]])? `_: SQLVarchar` is VARCHAR, TEXT and KEYWORD: no mapping reports
+    * VARCHAR.
+    */
+  private[sql] def readsTextAsTemporal(from: SQLType, to: SQLType): Boolean =
+    from.isInstanceOf[SQLVarchar] && isTextTemporal(to)
+
+  /** The text `expr` read as the DATE, TIME, DATETIME or TIMESTAMP `to`: the ONE reading of a text
+    * as a temporal, whoever converts it.
     *
-    * 🔴 Why a normalisation and not an ordered list of formatters. The lead's OQ-3 ruling (story
-    * 21.8) is "accept a small ordered format set per target". Painless has no expression-level
-    * `try`/`catch` — `coerce` returns an EXPRESSION that is embedded anywhere, so a
-    * parse-then-fall-back chain cannot be written — and `DateTimeFormatter.ofPattern`'s optional
-    * sections cannot express ISO's variable-length fractional seconds, so a hand-written pattern
-    * would NARROW what is accepted today. Rewriting the separator in front of a WIDER ISO formatter
-    * yields the same accepted set in one parse, and is a strict superset of the old behaviour: a
-    * literal that already parsed is untouched by the rewrite.
+    * 🔴 An expression, never bound here. [[conversion]] binds it as a parameter of the script; a
+    * `TRY_CAST` places it inside its `try` (`Conversion.toPainless`): bound, it runs BEFORE the
+    * `try`, and one text that does not convert fails the whole search instead of answering NULL.
     *
-    * The accepted sets, after this:
+    * The spellings are DuckDB 1.5.5's ([[spelledTemporal]]); a text that spells no date throws, and
+    * so does a day the month does not have (`2025-02-30`). A day-first date (`10/01/2025`) is
+    * refused too: guessing between the day and the month is how a date silently becomes another.
     *
-    *   - `DATE` — `2025-01-10` and `2025/01/10`. `10/01/2025` still fails, LOUDLY: rewriting its
-    *     separators gives `10-01-2025`, which no pattern accepts. Day-first and month-first are
-    *     ambiguous and guessing between them is how a date silently becomes a different date.
-    *   - `TIME` — `ISO_LOCAL_TIME` replaces the hard-coded `HH:mm:ss`, so `14:30` and
-    *     `14:30:00.123` join `14:30:00`. Pure widening, and included for uniformity: a constant
-    *     justified by correctness applies with no "except".
-    *   - `DATETIME` / `TIMESTAMP` — the space separator becomes `T`.
+    * `safe`, the reading of a `TRY_CAST`: a text that is no date or no time from its first
+    * characters ([[maySpell]]) is NULL before any parse. A column such a cast reads is mostly made
+    * of these, and each would cost an exception and its stack trace.
     *
-    * `TIMESTAMP` additionally moves from `ISO_ZONED_DATE_TIME` to `ISO_DATE_TIME.withZone(UTC)`.
-    * `ISO_ZONED_DATE_TIME` REQUIRES an offset, so `2025-01-10 14:30:00` failed twice over — wrong
-    * separator AND no zone — while `ISO_DATE_TIME` parses the offset optionally and `withZone`
-    * supplies UTC only when the text carried none. An explicit `+01:00` still wins, so this widens
-    * without reinterpreting anything that already worked.
+    * Two operands keep the strict ISO reading ([[isoTemporal]]), one parse of a known text:
+    *   - a literal that spells one, decided when the script is rendered ([[isoLiteral]]);
+    *   - a rendering without a context, which has no prologue to bind the text in. An ingest
+    *     processor reads the value of a temporal column so ([[processorTemporalParse]]), a text its
+    *     mapping accepts.
+    */
+  private[sql] def textToTemporal(
+    expr: String,
+    to: SQLType,
+    nullable: Boolean,
+    context: Option[PainlessContext],
+    safe: Boolean = false
+  ): String =
+    context match {
+      case None =>
+        val read = isoTemporal(expr, to)
+        if (nullable) s"($expr != null ? $read : null)" else read
+      case Some(ctx) =>
+        isoLiteral(expr, to) match {
+          // a zone the literal names is the only thing that keeps it out of UTC
+          case Some(iso) if to == SQLTypes.Timestamp && iso.contains("[") =>
+            isoTemporal(iso, to) + sameInstantInUtc
+          case Some(iso) => isoTemporal(iso, to)
+          case None =>
+            def bound(value: String): String = ctx.addParam(LiteralParam(value)).getOrElse(value)
+            val x = bound(expr)
+            // the text without the spaces around it, bound once: every test of a position and every
+            // parse reads it. A JSON number of an ingest document is read as its text.
+            val t = bound(expr match {
+              case StringLiteral(text) => "\"" + text.trim + "\""
+              case _                   => s"($x == null ? null : String.valueOf($x).trim())"
+            })
+            val known = if (safe) s"$t != null && ${maySpell(t, to)}" else s"$t != null"
+            // `(def)`: Painless types `c ? <LocalDate> : null` as `Object`, on which no method of a
+            // date resolves, and the next function of a chain appends its own to this value
+            s"($known ? (def)${spelledTemporal(x, t, to)} : null)"
+        }
+    }
+
+  /** The literal `expr` as [[isoTemporal]] reads it, when it does: a date alone is completed to the
+    * midnight it starts for a date-time. Read with the formatters the script uses.
+    */
+  private def isoLiteral(expr: String, to: SQLType): Option[String] =
+    expr match {
+      case StringLiteral(text) =>
+        val iso =
+          if (text.length == 10 && (to == SQLTypes.Timestamp || to == SQLTypes.DateTime))
+            text + "T00:00:00"
+          else text
+        scala.util
+          .Try(to match {
+            case SQLTypes.Date => java.time.LocalDate.parse(iso.replace("/", "-"))
+            case SQLTypes.Time => java.time.LocalTime.parse(iso)
+            case _ => java.time.format.DateTimeFormatter.ISO_DATE_TIME.parse(iso.replace(" ", "T"))
+          })
+          .toOption
+          .map(_ => "\"" + iso + "\"")
+      case _ => None
+    }
+
+  /** The strict ISO reading of `text`: `yyyy-MM-dd` (a `/` for the `-`), `HH:mm[:ss[.f]]`, an ISO
+    * date-time (a space for the `T`), in UTC unless it names a zone.
     *
     * The operand is parenthesised because it is an arbitrary expression: `a + b.replace(...)` and
     * `(a + b).replace(...)` are different scripts, and only the second is this one.
     */
-  private def temporalSeparator(expr: String, from: String, to: String): String =
-    s"""($expr).replace("$from", "$to")"""
+  private def isoTemporal(text: String, to: SQLType): String =
+    to match {
+      case SQLTypes.Date =>
+        s"""LocalDate.parse(($text).replace("/", "-"), DateTimeFormatter.ofPattern("yyyy-MM-dd"))"""
+      case SQLTypes.Time =>
+        s"LocalTime.parse($text, DateTimeFormatter.ISO_LOCAL_TIME)"
+      case SQLTypes.DateTime =>
+        s"""LocalDateTime.parse(($text).replace(" ", "T"), DateTimeFormatter.ISO_DATE_TIME)"""
+      case _ =>
+        s"""ZonedDateTime.parse(($text).replace(" ", "T"), """ +
+          "DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z')))"
+    }
+
+  /** May `t`, a text without spaces around it, spell a DATE or a date-time -- a TIME when `to` is
+    * one? Read from a few characters, without a parse nor a formatter: it refuses an empty text, a
+    * word, a number, a day-first date, a text of another length, and it accepts every spelling
+    * [[spelledTemporal]] lists, whose parse decides the rest (`2025-02-30`).
+    *   - a date: four characters, `-` (45) or `/` (47), then a month and its own separator, which
+    *     sorts before every digit (48); past ten characters it holds a time, so a `:`;
+    *   - a time: a `:` after one or more digits, or after a date.
+    */
+  private def maySpell(t: String, to: SQLType): String = {
+    val year = s"($t.charAt(4) == 45 || $t.charAt(4) == 47)"
+    to match {
+      case SQLTypes.Time =>
+        s"""$t.indexOf(":") > 0 && $t.charAt(0) < 58 && ($t.indexOf(":") < 8 || $year)"""
+      case _ =>
+        s"$t.length() > 7 && $year && ($t.charAt(6) < 48 || $t.charAt(7) < 48) && " +
+          s"""($t.length() < 11 || $t.indexOf(":") > 9)"""
+    }
+  }
+
+  /** The text `t`, not NULL, read as `to` in the spellings DuckDB 1.5.5 converts; `x` is the same
+    * text with the spaces around it:
+    *   - a date alone: `2025-01-10`, `2025/01/10`, `2025-1-5`. A date-time starts at that day's
+    *     midnight, UTC, and refuses a date followed by a space, as DuckDB does;
+    *   - a date and a time, one space or a `T` between them, each part with or without its leading
+    *     zeros, the seconds and their fraction optional, then nothing, a `Z`, an offset (`+02:00`,
+    *     `+0200`, `+02`) or an offset and a zone. A DATE or a TIME is the one the text names; a
+    *     TIMESTAMP is the instant, in UTC whatever the text names: one instant is one value, so one
+    *     GROUP BY key. The parse answers it in UTC under an offset (the formatter's zone is the
+    *     result's) but keeps a zone the text names (`[Europe/Paris]`);
+    *   - a time alone: `9:05`, `10:30:00.123`.
+    *
+    * It runs once per document, so the common spellings are read by the JDK's constant formatters
+    * and only another one builds its own. A text longer than ten characters holds a time, and its
+    * first `:` is at 13 when the date and the hour are padded: then the constant reads it, unless
+    * it ends with a short offset -- a sign, which sorts before every digit and the `:` (45 is `-`),
+    * three characters from the end (`+02`) or five (`+0200`). No regex: Painless has them off by
+    * default on 6.8.
+    */
+  private def spelledTemporal(x: String, t: String, to: SQLType): String = {
+    val day =
+      s"""LocalDate.parse($t.replace("/", "-"), ($t.length() == 10 ? """ +
+      """DateTimeFormatter.ISO_LOCAL_DATE : DateTimeFormatter.ofPattern("uuuu-M-d")""" +
+      ".withResolverStyle(ResolverStyle.STRICT)))"
+    val text = s"""($t.charAt(4) == (char) "/" ? $t.replace("/", "-") : $t).replace(" ", "T")"""
+    val format =
+      s"""($t.indexOf(":") == 13 && $t.charAt($t.length() - 3) > 45 && """ +
+      s"""$t.charAt($t.length() - 5) > 45 ? DateTimeFormatter.ISO_DATE_TIME : """ +
+      """new DateTimeFormatterBuilder().appendPattern("uuuu-M-d'T'H:m[:s]")""" +
+      ".appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true)" +
+      """.appendPattern("[XXX][X]['['VV']']").toFormatter()""" +
+      ".withResolverStyle(ResolverStyle.STRICT))"
+    val local = s"LocalDateTime.parse($text, $format)"
+    // a date followed by a space is refused by the parse of the text as written; a literal without
+    // spaces around it is its own trimmed text
+    val midnightOf = if (x == t) day else s"($x.endsWith($t) ? $day : LocalDate.parse($x))"
+    to match {
+      case SQLTypes.Date => s"($t.length() < 11 ? $day : $local.toLocalDate())"
+      case SQLTypes.Time =>
+        s"""($t.indexOf(":") > 7 ? $local.toLocalTime() : LocalTime.parse(""" +
+          s"""($t.indexOf(":") == 1 ? "0" + $t : $t), DateTimeFormatter.ISO_LOCAL_TIME))"""
+      case SQLTypes.DateTime => s"($t.length() < 11 ? $midnightOf.atStartOfDay() : $local)"
+      case _ =>
+        s"($t.length() < 11 ? $midnightOf.atStartOfDay(ZoneId.of('Z')) : " +
+          s"ZonedDateTime.parse($text, $format.withZone(ZoneId.of('Z')))$sameInstantInUtc)"
+    }
+  }
+
+  private val sameInstantInUtc = ".withZoneSameInstant(ZoneId.of('Z'))"
 
   /** A double-quoted Painless string literal with no escape in it, and its text. */
   private val StringLiteral = "\"([^\"\\\\]*)\"".r
@@ -1826,9 +1920,9 @@ object SQLTypeUtils {
     * real ingest pipelines against `"2025-01-10"`, `"2025-01-10 14:30:00"`,
     * `"2025-01-10T14:30:00Z"` and `1736467200000`.
     *
-    * The DECLARED type chooses the temporal the value becomes, and the string branch reuses the
-    * very `<string> -> <temporal>` arms a CAST uses, so the accepted format set cannot differ
-    * between `CAST(col AS DATE)` and a date function over the same column.
+    * The DECLARED type chooses the temporal the value becomes, and the string branch is the strict
+    * ISO reading of a text ([[isoTemporal]]): the value of a temporal column is a text its mapping
+    * accepts, where a `CAST` reads whatever a text column holds ([[spelledTemporal]]).
     *
     * Returns `None` — leaving the emission byte-identical — for any non-temporal declared type: a
     * `keyword` is a `String` in BOTH contexts, which is why `UPPER(a)` and `CAST(zip AS BIGINT)`
@@ -1915,9 +2009,8 @@ object SQLTypeUtils {
 
   /** An INGEST operand as the UTC instant it denotes, decided by its RUNTIME class: a string is
     * parsed by its shape -- a date at the start of its UTC day, a date-time as the instant it
-    * spells, through the very `<string> -> <temporal>` conversions a `CAST` uses -- a number is
-    * epoch milliseconds, and anything else is a temporal a function already made
-    * (`DateDiff.utcInstant`).
+    * spells, by the strict ISO reading ([[isoTemporal]]) -- a number is epoch milliseconds, and
+    * anything else is a temporal a function already made (`DateDiff.utcInstant`).
     *
     * 🔴 Found by review, measured on Elasticsearch 8.18.3: an operand that is not a bare column
     * (`COALESCE(d, d2) - d2`, `NULLIF(d, d2) - d2`) holds the raw JSON string, and reading it as a

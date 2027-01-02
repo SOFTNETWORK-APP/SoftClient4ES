@@ -161,8 +161,7 @@ class MixedArmsRefusalSpec extends AnyFlatSpec with Matchers {
   private def positions(source: String): Seq[String] = Seq(
     s"SELECT id, %e AS v FROM $source",
     s"SELECT %e AS g, COUNT(*) AS cnt FROM $source GROUP BY g",
-    // `= 1`, not `IS NOT NULL`: the parser does not read `CASE ... END IS NOT NULL` (as on main);
-    // the native control gets the same comparison, so the two verdicts still compare one rule
+    // the native control gets the same comparison, so the two verdicts compare one rule
     s"SELECT id FROM $source WHERE %e = 1",
     s"SELECT id FROM $source ORDER BY %e"
   )

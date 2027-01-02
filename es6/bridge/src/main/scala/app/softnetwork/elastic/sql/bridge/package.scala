@@ -1083,25 +1083,34 @@ package object bridge {
     }
   }
 
+  /** The null test `test` (`x IS [NOT] NULL`, `ISNULL(x)`, `ISNOTNULL(x)`): the column of its
+    * operand answers, by an `exists` on its field, unless only the operand's own script says where
+    * it is NULL (`Identifier.nullOnlyInScript`).
+    */
+  private def nullTestQuery(test: Expression, forNull: Boolean)(implicit
+    timestamp: Long,
+    contextType: PainlessContextType,
+    target: PainlessTarget
+  ): Query =
+    if (test.identifier.nullOnlyInScript) scriptQueryOf(test)
+    else if (forNull) not(existsQuery(test.identifier.name))
+    else existsQuery(test.identifier.name)
+
   implicit def isNullToQuery(
     isNull: IsNullExpr
-  ): Query = {
-    import isNull._
-    not(existsQuery(identifier.name))
-  }
+  )(implicit
+    timestamp: Long,
+    contextType: PainlessContextType = PainlessContextType.Query,
+    target: PainlessTarget = PainlessTarget.Default
+  ): Query = nullTestQuery(isNull, forNull = true)
 
   implicit def isNotNullToQuery(
     isNotNull: IsNotNullExpr
-  ): Query = {
-    import isNotNull._
-    existsQuery(identifier.name)
-  }
-
-  /** Does this `ISNULL` / `ISNOTNULL` operand have no column to test? `exists` needs a field name
-    * and a conditional (`NULLIF(a, b)`, `COALESCE(a, b)`) has none: Elasticsearch rejects an
-    * `exists` on an empty field, so the script path, which renders the operand, answers it.
-    */
-  private[bridge] def hasNoField(identifier: Identifier): Boolean = identifier.name.trim.isEmpty
+  )(implicit
+    timestamp: Long,
+    contextType: PainlessContextType = PainlessContextType.Query,
+    target: PainlessTarget = PainlessTarget.Default
+  ): Query = nullTestQuery(isNotNull, forNull = false)
 
   implicit def isNullCriteriaToQuery(
     isNull: IsNullCriteria
@@ -1109,11 +1118,7 @@ package object bridge {
     timestamp: Long,
     contextType: PainlessContextType = PainlessContextType.Query,
     target: PainlessTarget = PainlessTarget.Default
-  ): Query = {
-    if (hasNoField(isNull.identifier)) return scriptQueryOf(isNull)
-    import isNull._
-    not(existsQuery(identifier.name))
-  }
+  ): Query = nullTestQuery(isNull, forNull = true)
 
   implicit def isNotNullCriteriaToQuery(
     isNotNull: IsNotNullCriteria
@@ -1121,11 +1126,7 @@ package object bridge {
     timestamp: Long,
     contextType: PainlessContextType = PainlessContextType.Query,
     target: PainlessTarget = PainlessTarget.Default
-  ): Query = {
-    if (hasNoField(isNotNull.identifier)) return scriptQueryOf(isNotNull)
-    import isNotNull._
-    existsQuery(identifier.name)
-  }
+  ): Query = nullTestQuery(isNotNull, forNull = false)
 
   implicit def inToQuery[R, T <: Value[R]](in: InExpr[R, T])(implicit
     timestamp: Long,

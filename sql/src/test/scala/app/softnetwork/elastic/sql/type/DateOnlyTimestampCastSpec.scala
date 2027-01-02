@@ -10,8 +10,8 @@ import org.scalatest.matchers.should.Matchers
 /** A date-only string cast to TIMESTAMP or DATETIME is the midnight it starts, as DuckDB and
   * PostgreSQL cast `'2024-01-03'`: `ISO_DATE_TIME` requires a time, so `CAST(kd AS TIMESTAMP)` over
   * a keyword holding `2024-01-03` threw on every document and failed the statement. Per document it
-  * is ONE length test on the operand, bound once; a literal is decided when the script renders. An
-  * ingest processor keeps its bytes.
+  * is ONE length test on the operand, bound once; a literal is decided when the script renders. The
+  * whole reading is pinned in [[TextToTemporalSpec]].
   */
 class DateOnlyTimestampCastSpec extends AnyFlatSpec with Matchers {
 
@@ -31,15 +31,17 @@ class DateOnlyTimestampCastSpec extends AnyFlatSpec with Matchers {
   "a keyword cast to TIMESTAMP" should "read a date-only value as its midnight" in {
     scriptOf("SELECT CAST(kd AS TIMESTAMP) FROM t") shouldBe
     "def param1 = (doc['kd'].size() == 0 ? null : doc['kd'].value); " +
-    "def param2 = (param1 != null ? ZonedDateTime.parse(((param1.length() == 10 ? param1 + 'T00:00:00' : param1)).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : null); " +
-    "param2"
+    "def param2 = (param1 == null ? null : String.valueOf(param1).trim()); " +
+    "def param3 = (param2 != null ? (def)(param2.length() < 11 ? (param1.endsWith(param2) ? LocalDate.parse(param2.replace(\"/\", \"-\"), (param2.length() == 10 ? DateTimeFormatter.ISO_LOCAL_DATE : DateTimeFormatter.ofPattern(\"uuuu-M-d\").withResolverStyle(ResolverStyle.STRICT))) : LocalDate.parse(param1)).atStartOfDay(ZoneId.of('Z')) : ZonedDateTime.parse((param2.charAt(4) == (char) \"/\" ? param2.replace(\"/\", \"-\") : param2).replace(\" \", \"T\"), (param2.indexOf(\":\") == 13 && param2.charAt(param2.length() - 3) > 45 && param2.charAt(param2.length() - 5) > 45 ? DateTimeFormatter.ISO_DATE_TIME : new DateTimeFormatterBuilder().appendPattern(\"uuuu-M-d'T'H:m[:s]\").appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).appendPattern(\"[XXX][X]['['VV']']\").toFormatter().withResolverStyle(ResolverStyle.STRICT)).withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z'))) : null); " +
+    "param3"
   }
 
   "a keyword cast to DATETIME" should "read a date-only value as its midnight" in {
     scriptOf("SELECT CAST(kd AS DATETIME) FROM t") shouldBe
     "def param1 = (doc['kd'].size() == 0 ? null : doc['kd'].value); " +
-    "def param2 = (param1 != null ? LocalDateTime.parse(((param1.length() == 10 ? param1 + 'T00:00:00' : param1)).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME) : null); " +
-    "param2"
+    "def param2 = (param1 == null ? null : String.valueOf(param1).trim()); " +
+    "def param3 = (param2 != null ? (def)(param2.length() < 11 ? (param1.endsWith(param2) ? LocalDate.parse(param2.replace(\"/\", \"-\"), (param2.length() == 10 ? DateTimeFormatter.ISO_LOCAL_DATE : DateTimeFormatter.ofPattern(\"uuuu-M-d\").withResolverStyle(ResolverStyle.STRICT))) : LocalDate.parse(param1)).atStartOfDay() : LocalDateTime.parse((param2.charAt(4) == (char) \"/\" ? param2.replace(\"/\", \"-\") : param2).replace(\" \", \"T\"), (param2.indexOf(\":\") == 13 && param2.charAt(param2.length() - 3) > 45 && param2.charAt(param2.length() - 5) > 45 ? DateTimeFormatter.ISO_DATE_TIME : new DateTimeFormatterBuilder().appendPattern(\"uuuu-M-d'T'H:m[:s]\").appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).appendPattern(\"[XXX][X]['['VV']']\").toFormatter().withResolverStyle(ResolverStyle.STRICT)))) : null); " +
+    "param3"
   }
 
   "a date-only literal" should "be completed when the script renders" in {
@@ -65,10 +67,12 @@ class DateOnlyTimestampCastSpec extends AnyFlatSpec with Matchers {
       .toString shouldBe "2024-01-03T10:15Z"
   }
 
-  "an ingest processor" should "render the cast as it did" in {
+  "an ingest processor" should "read it as a query does" in {
+    // it failed a date-only text, which the computed column's `ignore_failure` stored as nothing
     scriptOf("SELECT CAST(kd AS TIMESTAMP) FROM t", PainlessContextType.Processor) shouldBe
     "def param1 = ctx.kd; " +
-    "def param2 = (param1 != null ? ZonedDateTime.parse((param1).replace(\" \", \"T\"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z'))) : null); " +
-    "param2"
+    "def param2 = (param1 == null ? null : String.valueOf(param1).trim()); " +
+    "def param3 = (param2 != null ? (def)(param2.length() < 11 ? (param1.endsWith(param2) ? LocalDate.parse(param2.replace(\"/\", \"-\"), (param2.length() == 10 ? DateTimeFormatter.ISO_LOCAL_DATE : DateTimeFormatter.ofPattern(\"uuuu-M-d\").withResolverStyle(ResolverStyle.STRICT))) : LocalDate.parse(param1)).atStartOfDay(ZoneId.of('Z')) : ZonedDateTime.parse((param2.charAt(4) == (char) \"/\" ? param2.replace(\"/\", \"-\") : param2).replace(\" \", \"T\"), (param2.indexOf(\":\") == 13 && param2.charAt(param2.length() - 3) > 45 && param2.charAt(param2.length() - 5) > 45 ? DateTimeFormatter.ISO_DATE_TIME : new DateTimeFormatterBuilder().appendPattern(\"uuuu-M-d'T'H:m[:s]\").appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).appendPattern(\"[XXX][X]['['VV']']\").toFormatter().withResolverStyle(ResolverStyle.STRICT)).withZone(ZoneId.of('Z'))).withZoneSameInstant(ZoneId.of('Z'))) : null); " +
+    "param3"
   }
 }

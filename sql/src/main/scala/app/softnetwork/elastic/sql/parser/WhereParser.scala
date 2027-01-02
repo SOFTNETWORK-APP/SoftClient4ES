@@ -76,7 +76,9 @@ import app.softnetwork.elastic.sql.query.{
   GenericExpression,
   InExpr,
   InSubquery,
+  IsNotNullCriteria,
   IsNotNullExpr,
+  IsNullCriteria,
   IsNullExpr,
   MultiMatchCriteria,
   Predicate,
@@ -106,6 +108,15 @@ trait WhereParser {
   lazy val isNotNull: PackratParser[Criteria] =
     (quotedIdentifier | identifier) ~ IS_NOT_NULL.regex ^^ { case i ~ _ =>
       IsNotNullExpr(i)
+    }
+
+  /** `f(x) IS [NOT] NULL`: the criteria `ISNULL(f(x))` / `ISNOTNULL(f(x))` build, over the operand
+    * these two read, so the statement renders as one the grammar reads back. A bare column and a
+    * `::` cast of one are read by [[isNull]] / [[isNotNull]] before.
+    */
+  private lazy val expressionNullTest: PackratParser[Criteria] =
+    operandIdentifier ~ (IS_NOT_NULL.regex ^^ (_ => false) | IS_NULL.regex ^^ (_ => true)) ^^ {
+      case i ~ forNull => if (forNull) IsNullCriteria(i) else IsNotNullCriteria(i)
     }
 
   lazy val eq: PackratParser[ComparisonOperator] = EQ.sql ^^ (_ => EQ)
@@ -363,7 +374,8 @@ trait WhereParser {
     betweenDoubles |
     betweenIdentifiers |
     isNotNull |
-    isNull | /*coalesce | nullif | distanceCriteria | */
+    isNull |
+    expressionNullTest | /*coalesce | nullif | distanceCriteria | */
     matchCriteria |
     logical_criteria) ^^ (c => c)
 

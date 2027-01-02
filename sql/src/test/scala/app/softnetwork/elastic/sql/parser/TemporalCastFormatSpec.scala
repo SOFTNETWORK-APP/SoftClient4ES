@@ -78,7 +78,8 @@ class TemporalCastFormatSpec extends AnyFlatSpec with Matchers {
     //   "2025-01-10T14:30:00Z"       -> 2025-01-10T14:30Z          (unchanged)
     //   "2025-01-10T14:30:00+01:00"  -> 2025-01-10T13:30Z          (the explicit offset WINS)
     //   "2025-01-10T14:30:00.123Z"   -> 2025-01-10T14:30:00.123Z   (fractional seconds survive)
-    //   "…+01:00[Europe/Paris]"      -> kept as the zone region
+    //   "…+01:00[Europe/Paris]"      -> kept as the zone region, which a script with a context
+    //                                   brings back to UTC (`TextToTemporalSpec`)
     //   "not a date"                 -> still throws
     painlessOf("SELECT CAST('2025-01-10 14:30:00' AS TIMESTAMP) FROM t") shouldBe
     """ZonedDateTime.parse(("2025-01-10 14:30:00").replace(" ", "T"), DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneId.of('Z')))"""

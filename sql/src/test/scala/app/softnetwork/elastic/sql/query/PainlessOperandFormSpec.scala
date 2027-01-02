@@ -77,6 +77,8 @@ class PainlessOperandFormSpec extends AnyFlatSpec with Matchers {
     "SELECT id FROM t WHERE ABS(amount) NOT BETWEEN 1 AND 100",
     "SELECT id FROM t WHERE status IS NULL",
     "SELECT id FROM t WHERE status IS NOT NULL",
+    "SELECT id FROM t WHERE UPPER(status) IS NULL",
+    "SELECT id FROM t WHERE TRY_CAST(status AS INT) IS NOT NULL",
     "SELECT id FROM t WHERE UPPER(status) = 'A' AND ABS(amount) > 10",
     "SELECT id FROM t WHERE UPPER(status) = 'A' OR ABS(amount) > 10",
     "SELECT id FROM t WHERE ABS(amount) > 10 AND NOT UPPER(status) = 'A'"

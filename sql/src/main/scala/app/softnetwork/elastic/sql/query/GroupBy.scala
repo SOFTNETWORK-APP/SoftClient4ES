@@ -141,7 +141,7 @@ object Bucket {
   )
 
   /** A column's OWN type, without the functions a key applies to it. */
-  private[query] def columnType(column: Identifier): SQLType = column.withFunctions(Nil).baseType
+  private[sql] def columnType(column: Identifier): SQLType = column.withFunctions(Nil).baseType
 
   /** SCHEMA-7 (D2) -- whether `column` resolves to a field mapped with a type elasticsql does not
     * write for its SQL type (`Column.foreignMapping`: `ip`, `unsigned_long`, `half_float`, ...):

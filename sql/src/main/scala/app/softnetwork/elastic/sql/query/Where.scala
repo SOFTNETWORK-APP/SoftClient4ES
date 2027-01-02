@@ -1662,8 +1662,8 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
     val param = identifier.metricParam
     operator match {
       // A null test IS the guard -- guarding it again would render the contradiction
-      // `(p == null ? false : (p == null))`. Unreachable from SQL today (`IS NULL` takes a bare
-      // name), kept total so a grammar widening cannot ship it.
+      // `(p == null ? false : (p == null))`. Unreachable from SQL (`IS NULL` over an aggregate is
+      // `ISNULL`'s criteria), kept total so a grammar widening cannot ship it.
       case op if PainlessNullLogic.isNullTest(op) => PainlessNullLogic.nullTest(param, op)
       case _                                      =>
         // Never empty: the left operand is a metric, and nothing here handles its NULL.
@@ -2203,27 +2203,32 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
     * chain is not rendered: it is never read, and in an ingest processor a date cast's parse would
     * throw on the very NULL the test is asking about.
     *
+    * 🔴 Not under a `TRY_CAST`, which makes a NULL of a value it cannot convert
+    * (`Identifier.nullOnlyInScript`): there the operand is rendered and its VALUE is tested.
+    * `ISNULL(TRY_CAST(s AS DOUBLE))` read `s`, so `'abc'` answered false.
+    *
     * A nameless operand (no parameter answers) is bound once and tested: hoisted to the prologue
     * under a context, a `def left = …;` statement without one -- legal only there (the L-11
-    * invariant above).
+    * invariant above). An aggregate of a group filter is read as `params.<metric>`, a name: a
+    * `bucket_selector` takes no statement, and `AVG(TRY_CAST(s AS DOUBLE)) IS NULL` is a test.
     */
   protected final def nullTestPainless(
     op: Operator,
     context: Option[PainlessContext]
   ): String = {
     context match {
-      case Some(ctx) =>
+      case Some(ctx) if !identifier.nullOnlyInScript =>
         ctx.addParam(identifier) match {
           case Some(p) => return PainlessNullLogic.nullTest(p, op)
           case _       =>
         }
       case _ =>
     }
+    if (context.isEmpty && identifier.isAggregation && isMetric(identifier))
+      return PainlessNullLogic.nullTest(identifier.metricParam, op)
     if (identifier.nullable) {
       // See the L-11 invariant on `comparisonPainless`: the statement form is legal only with no
-      // context. A named operand makes `addParam` above answer, so this is unreachable under a
-      // context -- but a grammar widening must not be able to ship the statement form, so the
-      // binding is hoisted when there IS somewhere to hoist it to.
+      // context, so the binding is hoisted when there is one.
       val rendered = left(context)
       return context match {
         case Some(ctx) => PainlessNullLogic.nullTest(ctx.bindLocal(rendered), op)

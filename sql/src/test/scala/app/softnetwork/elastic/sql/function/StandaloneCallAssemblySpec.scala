@@ -141,10 +141,10 @@ class StandaloneCallAssemblySpec extends AnyFlatSpec with Matchers {
     """DateTimeFormatter.ofPattern("yyyy-MM-dd")))"""
     scriptOf("SELECT DATE_FORMAT(name, 'yyyy') FROM t") shouldBe
     "def param1 = (doc['name'].size() == 0 ? null : doc['name'].value); " +
-    """def param2 = (param1 != null ? LocalDate.parse((param1).replace("/", "-"), """ +
-    """DateTimeFormatter.ofPattern("yyyy-MM-dd")) : null); """ +
-    """def param3 = DateTimeFormatter.ofPattern("yyyy"); """ +
-    "(param1 == null) ? null : param3.format(param2)"
+    "def param2 = (param1 == null ? null : String.valueOf(param1).trim()); " +
+    """def param3 = (param2 != null ? (def)(param2.length() < 11 ? LocalDate.parse(param2.replace("/", "-"), (param2.length() == 10 ? DateTimeFormatter.ISO_LOCAL_DATE : DateTimeFormatter.ofPattern("uuuu-M-d").withResolverStyle(ResolverStyle.STRICT))) : LocalDateTime.parse((param2.charAt(4) == (char) "/" ? param2.replace("/", "-") : param2).replace(" ", "T"), (param2.indexOf(":") == 13 && param2.charAt(param2.length() - 3) > 45 && param2.charAt(param2.length() - 5) > 45 ? DateTimeFormatter.ISO_DATE_TIME : new DateTimeFormatterBuilder().appendPattern("uuuu-M-d'T'H:m[:s]").appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).appendPattern("[XXX][X]['['VV']']").toFormatter().withResolverStyle(ResolverStyle.STRICT))).toLocalDate()) : null); """ +
+    """def param4 = DateTimeFormatter.ofPattern("yyyy"); """ +
+    "(param1 == null) ? null : param4.format(param3)"
   }
 
   it should "keep that parse INSIDE a null guard" in {
@@ -152,7 +152,9 @@ class StandaloneCallAssemblySpec extends AnyFlatSpec with Matchers {
     // format call — a document merely MISSING the field would run `LocalDate.parse(null, …)` and
     // fail the shard. Executed on ES 8.18.3 against a document without the field: returns null.
     // (The first draft passed `nullable = false` here and did exactly that.)
-    scriptOf("SELECT DATE_FORMAT(name, 'yyyy') FROM t") should include("param1 != null ?")
+    scriptOf("SELECT DATE_FORMAT(name, 'yyyy') FROM t") should include(
+      "def param3 = (param2 != null ? "
+    )
   }
 
   // -- a call CHAINED onto a guarded standalone call ---------------------------------------------

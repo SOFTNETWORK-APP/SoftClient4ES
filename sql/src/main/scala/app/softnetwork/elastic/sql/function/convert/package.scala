@@ -20,6 +20,7 @@ import app.softnetwork.elastic.sql.{
   query,
   renderedTypeOf,
   Alias,
+  ComparisonRule,
   DateMathRounding,
   Expr,
   Identifier,
@@ -29,11 +30,13 @@ import app.softnetwork.elastic.sql.{
   TokenRegex,
   Updateable
 }
-import app.softnetwork.elastic.sql.`type`.{SQLType, SQLTypeUtils, SQLTypes}
+import app.softnetwork.elastic.sql.`type`.{SQLLiteral, SQLType, SQLTypeUtils, SQLTypes}
 import app.softnetwork.elastic.sql.function.cond.{
   functionsOf,
   Case,
   Coalesce,
+  IsNotNull,
+  IsNull,
   NullIf,
   NumericReducer
 }
@@ -58,11 +61,9 @@ package object convert {
     override def painless(context: Option[PainlessContext] = None): String =
       if (perGroupTemporal(context)) perGroupTemporalOf(value.painless(context))
       else if (convertsDate(context)) dateAtMidnight(value.painless(context), context)
-      else if (sourceType == SQLTypes.Temporal)
-        SQLTypeUtils
-          .temporalByRuntimeClass(value.painless(context), targetType, context)
+      else
+        byRuntimeClass(value.painless(context), sourceType, context)
           .getOrElse(SQLTypeUtils.coerce(value, targetType, context))
-      else SQLTypeUtils.coerce(value, targetType, context)
 
     /** A conversion renders as an expression -- EXCEPT the one case `toPainless` below folds: an
       * un-typed (no schema) identifier narrowed to DATE or TIME gets `.toLocalDate()` /
@@ -130,26 +131,31 @@ package object convert {
         case _ => // do nothing
       }
       if (perGroupTemporal(context)) return perGroupTemporalOf(base)
-      // a TEMPORAL operand converted to a DATE or a BIGINT by its runtime class, in a query
-      lazy val byRuntimeClass =
-        if (sourceType == SQLTypes.Temporal)
-          SQLTypeUtils.temporalByRuntimeClass(base, targetType, context)
-        else None
+      val from = sourceType
+      // a SAFE conversion of a text to a DATE, a TIME or a date-time: its parse is the one
+      // conversion that is otherwise a parameter of the script, which runs before the `try`
+      val textInTry = safe && SQLTypeUtils.readsTextAsTemporal(from, targetType)
+
+      /** The operand, rendered `operand`, converted to the target. */
+      def converted(operand: String, nullable: Boolean): String =
+        if (textInTry)
+          SQLTypeUtils.textToTemporal(operand, targetType, nullable, context, safe = true)
+        else
+          // to a text type, the operand prints by the type it REPORTS (story TF-1c, DS-4)
+          SQLTypeUtils.coerceOperand(value, operand, from, targetType, nullable, context)
+      lazy val ofItsClass = byRuntimeClass(base, from, context)
       val ret =
         if (date) dateAtMidnight(base, context)
-        else if (byRuntimeClass.isDefined) byRuntimeClass.get
+        else if (ofItsClass.isDefined) ofItsClass.get
         else if (caseOperand(context)) {
           // 🔴 A CASE renders an unparenthesised `p ? a : b`: the conversion appended to it
           // converted the ELSE branch only, and `String.valueOf(…)` around it answered the text
           // "null" for its NULL rows. In a query it is converted as ONE value, bound once and
           // guarded, every branch alike; a conversion that leaves it alone keeps its bytes.
           val operand = SQLTypeUtils.asOneValue(base)
-          val converted = SQLTypeUtils
-            .coerceOperand(value, operand, sourceType, targetType, nullable = true, context)
-          if (converted == operand) base else converted
-        } else
-          // to a text type, the operand prints by the type it REPORTS (story TF-1c, DS-4)
-          SQLTypeUtils.coerceOperand(value, base, sourceType, targetType, sourceNullable, context)
+          val one = converted(operand, nullable = true)
+          if (one == operand) base else one
+        } else converted(base, sourceNullable(context))
       val bloc = ret.startsWith("{") && ret.endsWith("}")
       val retWithBrackets = if (bloc) ret else s"{ $ret }"
       if (!safe) ret
@@ -181,9 +187,12 @@ package object convert {
           // because a table whose computed column used `TRY_CAST` could never be CREATED — the
           // assignment landed inside the `catch` and Elasticsearch answered `compile error`.
           case Some(ctx) if !bloc =>
-            ctx.bindLocalWith("safe")(name =>
+            def hoisted(name: String): String =
               s"def $name = null; try { $name = $ret; } catch (Exception e) {} "
-            )
+            // the parse of a text runs once per document however often the script reads it, as the
+            // parameter a plain `CAST` binds does
+            if (textInTry) ctx.bindLocalOnce("safe", ret)(hoisted)
+            else ctx.bindLocalWith("safe")(hoisted)
           case _ => s"try $retWithBrackets catch (Exception e) { return null; }"
         }
     }
@@ -207,8 +216,66 @@ package object convert {
       * 🔴 The nameless identifier around an arithmetic folds its chain from the arithmetic's INPUT
       * type, so it answered NUMERIC for `(n + x)`, and `NUMERIC -> BIGINT` has no conversion arm:
       * the cast was silently ignored (`(n + x)::BIGINT` answered 3.25 on main).
+      *
+      * 🔴 A resolved column answers its own type whatever function it wears: over a TEXT column, a
+      * date or a number a function made of the text is converted from what it is ([[madeOfText]]).
+      * To a text, the operand prints by the type it reports whatever this answers
+      * (`SQLTypeUtils.coerceOperand`).
       */
-    private def sourceType: SQLType = arithmetic.map(_.out).getOrElse(value.baseType)
+    private def sourceType: SQLType =
+      arithmetic.map(_.out).orElse(madeOfText).getOrElse(value.baseType)
+
+    /** What the functions of the operand make of a TEXT column -- or, in a query, a temporal they
+      * make of a NUMBER (`CAST(DATE_ADD(CAST(n AS TIMESTAMP), INTERVAL 1 DAY) AS DATE)`, which has
+      * no conversion from a number and came out as the date-time) -- when it is a value this
+      * conversion converts: a number, a boolean, a temporal. Read as a text, `CAST(DATE_PARSE(s, …)
+      * AS TIMESTAMP)` and `CAST(CAST(s AS INT) AS DOUBLE)` fail on every row, and a `TRY_CAST`
+      * answers NULL for every row. `None` for the text itself, whatever text type a function gives
+      * it (`CAST(CAST(s AS CHAR(10)) AS INT)`, `CAST(TRIM(s) AS INT)`), and for a conversion SQL
+      * does not have (a date to an INT), which fails as a text that spells no such value does.
+      *
+      * 🔴 A temporal is TEMPORAL, converted from the class its value HAS ([[byRuntimeClass]]),
+      * never from the type the function declares: `DATE_ADD` declares a DATE and answers what it is
+      * applied to, `DATETIME_PARSE` a DATETIME and answers a zoned date-time, `DATE_PARSE` a DATE
+      * and answers a zoned date-time in an ingest processor.
+      */
+    private def madeOfText: Option[SQLType] =
+      value match {
+        case i: Identifier
+            if i.functions.nonEmpty && !targetType.isInstanceOf[SQLLiteral] &&
+              (i.baseType.isText ||
+              // a column: with none, the type is the one this conversion makes (`CAST(NOW() AS
+              // BIGINT)`)
+              (i.name.trim.nonEmpty && i.baseType.isNumber && convertedType.isTemporal &&
+              !SQLTypeUtils.rendersOutsideQuery)) =>
+          convertedType match {
+            case made if made.isTemporal =>
+              if (
+                targetType == SQLTypes.Time &&
+                SQLTypeUtils.chainRendered(i.functions) == SQLTypes.Time
+              ) Some(SQLTypes.Time)
+              else if (SQLTypeUtils.convertsByRuntimeClass(targetType)) Some(SQLTypes.Temporal)
+              else None
+            case made if made.isBoolean || (made.isNumber && targetType != SQLTypes.Time) =>
+              Some(made)
+            case _ => None
+          }
+        case _ => None
+      }
+
+    /** The conversion of a temporal whose class only its value says (`from` TEMPORAL), `rendered`:
+      * of what a function made of a text, to every temporal type and in every context; of any other
+      * operand, `SQLTypeUtils.temporalByRuntimeClass`. Per group, a metric has no such class.
+      */
+    private def byRuntimeClass(
+      rendered: => String,
+      from: SQLType,
+      context: Option[PainlessContext]
+    ): Option[String] =
+      if (from != SQLTypes.Temporal) None
+      else if (!value.hasAggregation && madeOfText.isDefined)
+        Some(SQLTypeUtils.byRuntimeClass(rendered, targetType, context))
+      else SQLTypeUtils.temporalByRuntimeClass(rendered, targetType, context)
 
     /** 🔴 A DATE converted to a BIGINT is the epoch milliseconds of its UTC midnight, and to a TIME
       * that midnight (`00:00:00`), whatever renders the DATE: a cast to DATE, `CURRENT_DATE`, a
@@ -285,13 +352,6 @@ package object convert {
     private def perGroupTemporalOf(base: String): String =
       if (targetType == SQLTypes.Date) s"(Math.floor($base / 86400000.0) * 86400000.0)" else base
 
-    /** Can the value converted be NULL? Asked of the chain's innermost PRODUCER: the nameless
-      * identifier around an arithmetic answers `false` whatever its operands hold, so the
-      * conversion was emitted unguarded -- `((long) <null>)` failed with `Cannot cast null to a
-      * primitive type`, `String.valueOf(<null>)` answered the text "null", and `<null> != 0`
-      * answered TRUE. Guarded, the value is bound once and the conversion applies to it when it is
-      * not NULL (`SQLTypeUtils.coerce`'s nullable form): `(v == null ? null : conversion)`.
-      */
     /** Is the operand a CASE, converted in a query as one value under one NULL guard
       * ([[toPainless]])? A CASE answers NULL without being `nullable` (`CASE WHEN … THEN NULL ELSE
       * CAST(d AS DATE) END`, a CASE with no ELSE), so the guard does not ask.
@@ -303,8 +363,24 @@ package object convert {
         case _ => false
       })
 
-    private def sourceNullable: Boolean =
-      value.nullable || (value match {
+    /** Is the operand `ISNULL(…)` or `ISNOTNULL(…)`? */
+    private def nullTest(operand: Identifier): Boolean =
+      operand.functions.headOption.exists {
+        case _: IsNull | _: IsNotNull => true
+        case _                        => false
+      }
+
+    /** Can the value converted be NULL? Asked of the chain's innermost PRODUCER: the nameless
+      * identifier around an arithmetic or a function answers `false` whatever its operands hold, so
+      * the conversion was emitted unguarded -- `((long) <null>)` failed with `Cannot cast null to a
+      * primitive type`, `Double.parseDouble(<null>)` with a null pointer, `String.valueOf(<null>)`
+      * answered the text "null", and `<null> != 0` answered TRUE. Guarded, the value is bound once
+      * and the conversion applies to it when it is not NULL (`SQLTypeUtils.coerce`'s nullable
+      * form): `(v == null ? null : conversion)`.
+      */
+    private def sourceNullable(context: Option[PainlessContext]): Boolean =
+      // a failed safe conversion inside the operand is a NULL whatever the operand reads
+      value.nullable || argRendersNullOnFailure(value) || (value match {
         case i: Identifier if i.name.trim.isEmpty =>
           i.functions.lastOption.exists {
             case a: ArithmeticExpression => a.nullable
@@ -313,6 +389,11 @@ package object convert {
             case c @ (_: Coalesce | _: NullIf | _: NumericReducer)
                 if !SQLTypeUtils.rendersOutsideQuery =>
               c.nullable
+            // ... and so does a call for a NULL argument (`REPLACE(s, ',', '.')`, `LENGTH(s)`; never
+            // `CONCAT`), and a CASE whatever its arms are ([[caseOperand]]); a null test of one is
+            // never NULL
+            case f: FunctionN[_, _] if SQLTypeUtils.convertsArms(context) && !nullTest(i) =>
+              f.isInstanceOf[Case] || f.checkIfNullable
             case _ => false
           }
         case a: ArithmeticExpression => a.nullable
@@ -393,7 +474,10 @@ package object convert {
       if (safe) s"$TryCast($ret)"
       else s"$Cast($ret)"
     }
-    value.cast(targetType)
+    // a literal converts itself to the type it is cast to, and a text to a date is then a parameter
+    // of the script, which runs before the `try`: under a TRY_CAST it stays the text it is, which
+    // the conversion reads
+    if (!safe || ComparisonRule.stringLiteral(value).isEmpty) value.cast(targetType)
 
     override def update(request: query.SingleSearch): Conversion = {
       value match {

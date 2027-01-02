@@ -960,6 +960,23 @@ package object sql {
       name
     }
 
+    // The locals bound by [[bindLocalOnce]], by the expression each one holds.
+    private[this] var _once: Map[String, String] = Map.empty
+
+    /** [[bindLocalWith]] for the value of `expr`, which one script may read several times: the
+      * local its first reading bound answers the others, so `expr` is evaluated once per document.
+      */
+    private[sql] def bindLocalOnce(prefix: String, expr: String)(
+      declaration: String => String
+    ): String =
+      _once.get(expr) match {
+        case Some(name) => name
+        case None =>
+          val name = bindLocalWith(prefix)(declaration)
+          _once += expr -> name
+          name
+      }
+
     def exists(token: Token): Boolean = {
       token match {
         case param: PainlessParam      => _keys.exists(_.contextKey == param.contextKey)
@@ -2807,6 +2824,20 @@ package object sql {
       this.nullable = b
       this
     }
+
+    /** Does only the operand's own script say whether it is NULL? It names no column (`COALESCE(a,
+      * b)`, `NULLIF(a, b)`, a `CASE`, `a / b`, `UPPER(a)`), or a function of its column is not NULL
+      * exactly where the column is: a `TRY_CAST` answers NULL for a value it cannot convert,
+      * `ISNULL` / `ISNOTNULL` never answer it. For any other (`CAST(a AS DATE)`, `YEAR(a)`) the
+      * column answers, without a script: `exists`, `value_count`.
+      *
+      * The ONE answer a null test and a `COUNT` read.
+      */
+    private[sql] def nullOnlyInScript: Boolean =
+      name.trim.isEmpty || rendersNullOnFailure || functions.exists {
+        case _: function.cond.IsNull | _: function.cond.IsNotNull => true
+        case _                                                    => false
+      }
 
     override lazy val value: String =
       script match {

@@ -241,13 +241,17 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
     // `(param1 != null ? param1 : "2024-01-15").plus(1, ChronoUnit.DAYS)` failed every document
     // (`dynamic method [java.lang.String, plus/2] not found`) and the column was silently absent
     processor("DATE", "DATE_ADD(COALESCE(d, '2024-01-15'), INTERVAL 1 DAY)") shouldBe
-    "def param1 = ctx.d; def param2 = LocalDate.parse(((param1 != null ? param1 : \"2024-01-15\"))" +
-    ".replace(\"/\", \"-\"), DateTimeFormatter.ofPattern(\"yyyy-MM-dd\")); " +
-    "ctx.c = param2.plus(1, ChronoUnit.DAYS)"
+    "def param1 = ctx.d; def param2 = (param1 != null ? param1 : \"2024-01-15\"); " +
+    "def param3 = (param2 == null ? null : String.valueOf(param2).trim()); " +
+    "def param4 = (param3 != null ? (def)(param3.length() < 11 ? LocalDate.parse(param3.replace(\"/\", \"-\"), (param3.length() == 10 ? DateTimeFormatter.ISO_LOCAL_DATE : DateTimeFormatter.ofPattern(\"uuuu-M-d\").withResolverStyle(ResolverStyle.STRICT))) : LocalDateTime.parse((param3.charAt(4) == (char) \"/\" ? param3.replace(\"/\", \"-\") : param3).replace(\" \", \"T\"), (param3.indexOf(\":\") == 13 && param3.charAt(param3.length() - 3) > 45 && param3.charAt(param3.length() - 5) > 45 ? DateTimeFormatter.ISO_DATE_TIME : new DateTimeFormatterBuilder().appendPattern(\"uuuu-M-d'T'H:m[:s]\").appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).appendPattern(\"[XXX][X]['['VV']']\").toFormatter().withResolverStyle(ResolverStyle.STRICT))).toLocalDate()) : null); " +
+    "ctx.c = param4.plus(1, ChronoUnit.DAYS)"
     val overCase =
       processor("DATE", "DATE_ADD(CASE WHEN n > 0 THEN d ELSE '2024-01-15' END, INTERVAL 1 DAY)")
     withClue(overCase) {
-      overCase should include(": \"2024-01-15\"; def param5 = LocalDate.parse((param4)")
+      overCase should include(
+        ": \"2024-01-15\"; def param5 = (param4 == null ? null : String.valueOf(param4).trim()); "
+      )
+      overCase should include("LocalDate.parse(param5.replace(")
       callsOnStringLiteral(overCase) shouldBe false
     }
     // a TIMESTAMP reading renders the literal as written, and is tested as text: main's bytes;
@@ -269,11 +273,13 @@ class QuotedArmReadingSpec extends AnyFlatSpec with Matchers {
     processor("DATE", "DATE_ADD(COALESCE(ts, '2024-01-15'), INTERVAL 1 DAY)") should include(
       "(param1 != null ? param1 : \"2024-01-15\")"
     )
-    // under a cast, the arm renders as on main (`CAST(CASE … END AS TIMESTAMP)` keeps main's bytes)
+    // under a cast, the arm renders as written, and the cast reads the value of the whole CASE
     processor(
       "TIMESTAMP",
       "CAST(CASE WHEN n > 0 THEN d ELSE '2024-01-15' END AS TIMESTAMP)"
-    ) should include(": \"2024-01-15\").replace(\" \", \"T\")")
+    ) should include(
+      ": \"2024-01-15\"; def param5 = (param4 == null ? null : String.valueOf(param4).trim()); "
+    )
   }
 
   it should "be compared as its text outside a query, as 0.24.0 compares it (R1-1)" in {
