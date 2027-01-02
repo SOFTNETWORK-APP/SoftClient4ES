@@ -656,6 +656,24 @@ class PredicateTransformSurvivalSpec extends AnyFlatSpec with Matchers {
       "def param1 = (doc['d'].size() == 0 ? null : doc['d'].value.toInstant().atZone(ZoneId.of('Z'))" +
       ".toLocalDate().withDayOfMonth(1));"
     )
+
+    // under a DATE_ADD too: the comparison has narrowed the `d` it moves, so the value is no
+    // date-time (`LocalDate.truncatedTo/1 not found`)
+    for {
+      f    <- Seq("DATE_ADD", "DATE_SUB")
+      unit <- Seq("MONTH", "DAY")
+      op   <- Seq("=", ">", "<=")
+    } {
+      val emitted = predicateOf(
+        s"SELECT id FROM t WHERE DATE_TRUNC($f(d, INTERVAL 1 DAY), $unit) $op " +
+        "CAST('2025-02-01' AS DATE)"
+      )
+      withClue(s"[$f, $unit, $op] $emitted: ") {
+        emitted should include("doc['d'].value.toLocalDate()")
+        emitted should not include "truncatedTo"
+        if (unit == "MONTH") emitted should include(".withDayOfMonth(1)")
+      }
+    }
   }
 
   /** 🔴 An INTERVAL must land on the operand only, and this is a REGRESSION pin with a measured

@@ -247,14 +247,35 @@ object ElasticAggregation {
       }
     }
 
+    /** The field an aggregation is given beside its script: none where the script makes a number of
+      * a TEXT column. Elasticsearch takes the type of the values from the field, and refuses the
+      * SUM of a keyword whatever the script answers ("Script yielding [unknown type] is not
+      * supported for aggregation [sum]"). The script reads the column itself, and answers NULL for
+      * a document without a value.
+      */
+    val valuesField: String =
+      if (
+        app.softnetwork.elastic.sql.query.Bucket.columnType(identifier).isText &&
+        AggregateFunction.outputTypeOf(identifier).exists(_.isNumber)
+      ) ""
+      else sourceField
+
+    /** A COUNT: of the values of its column, or of those its script answers where only the script
+      * says which are NULL (`Identifier.nullOnlyInScript`).
+      */
+    def countOperand: Aggregation =
+      if (distinct || !identifier.nullOnlyInScript)
+        countAggregation(aggName, sourceField, distinct)
+      else
+        aggWithFieldOrScript(valueCountAgg, (name, s) => valueCountAgg(name, "").script(s))
+
     val _agg =
       aggType match {
-        case COUNT =>
-          countAggregation(aggName, sourceField, distinct)
-        case MIN => aggWithFieldOrScript(minAgg, (name, s) => minAgg(name, sourceField).script(s))
-        case MAX => aggWithFieldOrScript(maxAgg, (name, s) => maxAgg(name, sourceField).script(s))
-        case AVG => aggWithFieldOrScript(avgAgg, (name, s) => avgAgg(name, sourceField).script(s))
-        case SUM => aggWithFieldOrScript(sumAgg, (name, s) => sumAgg(name, sourceField).script(s))
+        case COUNT => countOperand
+        case MIN   => aggWithFieldOrScript(minAgg, (name, s) => minAgg(name, valuesField).script(s))
+        case MAX   => aggWithFieldOrScript(maxAgg, (name, s) => maxAgg(name, valuesField).script(s))
+        case AVG   => aggWithFieldOrScript(avgAgg, (name, s) => avgAgg(name, valuesField).script(s))
+        case SUM   => aggWithFieldOrScript(sumAgg, (name, s) => sumAgg(name, valuesField).script(s))
         case STDDEV | STDDEV_SAMP | STDDEV_POP | VARIANCE | VAR_SAMP | VAR_POP =>
           aggWithFieldOrScript(
             extendedStatsAgg,
@@ -262,19 +283,19 @@ object ElasticAggregation {
             // elastic4s's ExtendedStatsAggregationBuilder drops `script`, so the library type
             // would serialise as the statistic of the raw field. See ScriptedExtendedStatsAggregation.
             (name, s) =>
-              ScriptedExtendedStatsAggregation(extendedStatsAgg(name, sourceField).script(s))
+              ScriptedExtendedStatsAggregation(extendedStatsAgg(name, valuesField).script(s))
           )
         case th: WindowFunction =>
           th.window match {
-            case COUNT => countAggregation(aggName, sourceField, distinct)
+            case COUNT => countOperand
             case MIN =>
-              aggWithFieldOrScript(minAgg, (name, s) => minAgg(name, sourceField).script(s))
+              aggWithFieldOrScript(minAgg, (name, s) => minAgg(name, valuesField).script(s))
             case MAX =>
-              aggWithFieldOrScript(maxAgg, (name, s) => maxAgg(name, sourceField).script(s))
+              aggWithFieldOrScript(maxAgg, (name, s) => maxAgg(name, valuesField).script(s))
             case AVG =>
-              aggWithFieldOrScript(avgAgg, (name, s) => avgAgg(name, sourceField).script(s))
+              aggWithFieldOrScript(avgAgg, (name, s) => avgAgg(name, valuesField).script(s))
             case SUM =>
-              aggWithFieldOrScript(sumAgg, (name, s) => sumAgg(name, sourceField).script(s))
+              aggWithFieldOrScript(sumAgg, (name, s) => sumAgg(name, valuesField).script(s))
             case STDDEV | STDDEV_SAMP | STDDEV_POP | VARIANCE | VAR_SAMP | VAR_POP =>
               aggWithFieldOrScript(
                 extendedStatsAgg,
@@ -282,7 +303,7 @@ object ElasticAggregation {
                 // elastic4s's ExtendedStatsAggregationBuilder drops `script`, so the library type
                 // would serialise as the statistic of the raw field. See ScriptedExtendedStatsAggregation.
                 (name, s) =>
-                  ScriptedExtendedStatsAggregation(extendedStatsAgg(name, sourceField).script(s))
+                  ScriptedExtendedStatsAggregation(extendedStatsAgg(name, valuesField).script(s))
               )
             case PERCENTILE_CONT | PERCENTILE_DISC =>
               // Both map to ES `percentiles` (TDigest). One call → one percent;
@@ -293,7 +314,7 @@ object ElasticAggregation {
               }
               aggWithFieldOrScript(
                 (name, field) => percentilesAgg(name, field).percents(pct),
-                (name, s) => percentilesAgg(name, sourceField).percents(pct).script(s)
+                (name, s) => percentilesAgg(name, valuesField).percents(pct).script(s)
               )
             case _ =>
               val isRanking = th.isInstanceOf[RankingWindow]

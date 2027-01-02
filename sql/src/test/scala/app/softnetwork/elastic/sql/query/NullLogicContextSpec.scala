@@ -34,8 +34,8 @@ import org.scalatest.matchers.should.Matchers
   *     what `ISNULL(x)` renders, bare or cast, with no context and under a query and an ingest
   *     processor (a view's source query is a query, story TF-3: `TransformSourceQuerySpec`).
   *
-  * The population is DERIVED, not listed: every null-test shape x every operand the grammar's `IS
-  * NULL` accepts (a bare name, over each type, and a `::` cast) x every context; every simple-CASE
+  * The population is DERIVED, not listed: every null-test shape x every operand `IS NULL` tests by
+  * its column (a bare name, over each type, and a `::` cast) x every context; every simple-CASE
   * shape x every context. The executed rows (DuckDB's answers on a real cluster) live in the
   * testkit's `NullSemanticsPainlessSpec`.
   */
@@ -115,8 +115,8 @@ class NullLogicContextSpec extends AnyFlatSpec with Matchers {
 
   // ------------------------------------------------------------------------------ the population
 
-  /** Every operand the grammar's `IS NULL` accepts (`identifier` = `qualifiedName >> cast`): a bare
-    * name over each type, and a `::` cast.
+  /** Every operand `IS NULL` tests by its column (`identifier` = `qualifiedName >> cast`): a bare
+    * name over each type, and a `::` cast. The others are [[functionOperands]].
     */
   private val bareOperands = Seq("n", "x", "d", "f", "b", "o.p")
   private val castOperands =
@@ -233,6 +233,52 @@ class NullLogicContextSpec extends AnyFlatSpec with Matchers {
       s"SELECT id FROM $table WHERE ISNULL(n::VARCHAR)",
       PainlessContextType.Query
     ) shouldBe "param1 == null"
+  }
+
+  /** The operands `ISNULL(…)` reads that are no bare column: `f(x) IS NULL` is its criteria. */
+  private val functionOperands = Seq(
+    "TRY_CAST(f AS DOUBLE)",
+    "CAST(f AS DOUBLE)",
+    "TRY_CAST(f AS DATE)::TIMESTAMP",
+    "UPPER(f)",
+    "YEAR(d)",
+    "COALESCE(f, c)",
+    "NULLIF(n, 0)",
+    "CASE WHEN n > 0 THEN f END",
+    "d + INTERVAL 1 DAY"
+  )
+
+  it should "be read over a function as ISNULL() is, in every clause and context" in {
+    for {
+      o               <- functionOperands
+      (sqlOp, fnName) <- Seq("IS NULL" -> "ISNULL", "IS NOT NULL" -> "ISNOTNULL")
+    } {
+      val operator = s"SELECT id FROM $table WHERE $o $sqlOp"
+      val function = s"SELECT id FROM $table WHERE $fnName($o)"
+      withClue(s"[$operator] vs [$function]: ") {
+        // one criteria, which renders as a statement the grammar reads back
+        single(operator).sql shouldBe single(function).sql
+        single(single(operator).sql).sql shouldBe single(operator).sql
+        // a CASE renders in a context only
+        contexts
+          .filterNot(t => t.isEmpty && o.startsWith("CASE"))
+          .foreach(t => criteria(operator, t) shouldBe criteria(function, t))
+        // after an operator, under a NOT, in a CASE of a query and of an ingest processor
+        criteria(s"$operator OR m > 3", Some(PainlessContextType.Query)) shouldBe
+        criteria(s"$function OR m > 3", Some(PainlessContextType.Query))
+        criteria(
+          s"SELECT id FROM $table WHERE m = 1 AND NOT $o $sqlOp",
+          Some(PainlessContextType.Query)
+        ) shouldBe criteria(
+          s"SELECT id FROM $table WHERE m = 1 AND NOT $fnName($o)",
+          Some(PainlessContextType.Query)
+        )
+        field(s"CASE WHEN $o $sqlOp THEN 'n' ELSE 'v' END", PainlessContextType.Query) shouldBe
+        field(s"CASE WHEN $fnName($o) THEN 'n' ELSE 'v' END", PainlessContextType.Query)
+        processor(s"CASE WHEN $o $sqlOp THEN 'n' ELSE 'v' END") shouldBe
+        processor(s"CASE WHEN $fnName($o) THEN 'n' ELSE 'v' END")
+      }
+    }
   }
 
   // ------------------------------------------------------------------------------ simple CASE

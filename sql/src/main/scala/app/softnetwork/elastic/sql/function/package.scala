@@ -710,7 +710,13 @@ package object function {
                 // operand produces no ternary, appending was always correct there, and re-binding
                 // it would move working bytes for nothing (`LAST_DAY(...)` in a HAVING is the
                 // case that caught it).
-                if (!nullable) s"$base$p" // no guard to land outside of: append, as before
+                val guarded =
+                  nullable || (SQLTypeUtils.convertsArms(context) && (expr match {
+                    // a TRY_CAST of a literal is NULL when it fails (`YEAR(TRY_CAST('x' AS DATE))`)
+                    case operand: PainlessScript => argRendersNullOnFailure(operand)
+                    case _                       => false
+                  }))
+                if (!guarded) s"$base$p" // no guard to land outside of: append, as before
                 else
                   ctx.addParam(LiteralParam(base)) match {
                     case Some(bound) =>

@@ -99,9 +99,37 @@ package object time {
     private def promotesDate: Boolean =
       subDay && !SQLTypeUtils.rendersOutsideQuery && SQLTypeUtils.operandRendersDate(this)
 
-    /** The type the operand is converted FROM before the interval applies. */
+    /** The type the operand is converted FROM before the interval applies: what it declares, but
+      * for a DATE, which `DATE_ADD` declares of a date-time it moves. `DATE_TRUNC` declares a
+      * TEMPORAL, which is converted to nothing: its readers know the class it has.
+      */
     private def operandType(context: Option[PainlessContext]): SQLType =
-      if (promotes(context)) SQLTypes.Date else expr.baseType
+      if (promotes(context)) SQLTypes.Date
+      else if (expr.baseType == SQLTypes.Date) SQLTypeUtils.operandTypeIn(this, context)
+      else expr.baseType
+
+    /** Can the operand be NULL in the script of `context`? A TRY_CAST of a literal is, when it
+      * fails, whatever it reads.
+      */
+    private def guarded(context: Option[PainlessContext]): Boolean =
+      nullable || (SQLTypeUtils.convertsArms(context) && (expr match {
+        case operand: PainlessScript => argRendersNullOnFailure(operand)
+        case _                       => false
+      }))
+
+    /** The type a bound operand is converted TO before the interval applies: [[out]], but in a
+      * query a date-time stays one. An interval answers the class of what it moves
+      * (`SQLTypeUtils.chainRendered`), and `DATE_ADD` / `DATE_SUB` declare a DATE whatever that is:
+      * converted to it, `DATE_ADD(CAST(s AS TIMESTAMP), INTERVAL 1 DAY)` lost its time of day,
+      * which the same call over a TIMESTAMP column keeps. An ingest processor keeps its bytes.
+      */
+    private def movedAs(from: SQLType, context: Option[PainlessContext]): SQLType =
+      from match {
+        case SQLTypes.DateTime | SQLTypes.Timestamp
+            if out == SQLTypes.Date && SQLTypeUtils.convertsArms(context) =>
+          from
+        case _ => out
+      }
 
     /** Is the operand promoted to its UTC midnight before the interval applies, in this script? */
     private def promotes(context: Option[PainlessContext]): Boolean =
@@ -153,18 +181,19 @@ package object time {
             // ran on the NULL of every document missing `d`. A column's parameter guards an
             // appended method itself (`checkNotNull`). In a query.
             case Some(param)
-                if (!param.isInstanceOf[LiteralParam] || !nullable ||
+                if (!param.isInstanceOf[LiteralParam] || !guarded(context) ||
                 !SQLTypeUtils.convertsArms(context)) && !promotes(context) =>
               param.addPainlessMethod(painless(context))
               return base
-            case _ if nullable =>
+            case _ if guarded(context) =>
               // `base` is an EXPRESSION (a guarded ternary from the previous function): bind it,
               // then apply the interval INSIDE the guard -- 21.8's rule 2, the same shape
               // `TransformFunction.toPainless` uses.
               ctx.addParam(LiteralParam(base)) match {
                 case Some(bound) =>
+                  val from = operandType(context)
                   return s"($bound == null) ? null : (def)(${SQLTypeUtils
-                    .coerce(bound, operandType(context), out, nullable = false, context)}${painless(context)})"
+                    .coerce(bound, from, movedAs(from, context), nullable = false, context)}${painless(context)})"
                 case None =>
               }
             case _ =>
@@ -430,7 +459,9 @@ package object time {
       // on the object, i.e. on the order of the predicates in the script (review).
       val receiver: Option[PainlessParam] =
         context.flatMap(ctx => ctx.get(expr).flatMap(ctx.find))
-      val receiverIsDateOnly = expr.baseType == SQLTypes.Date || receiver.exists(_.rendersLocalDate)
+      val receiverIsDateOnly =
+        SQLTypeUtils.operandTypeIn(this, context) == SQLTypes.Date ||
+        receiver.exists(_.rendersLocalDate)
       val truncateTime = if (receiverIsDateOnly) "" else ".truncatedTo(ChronoUnit.DAYS)"
       unit match {
         case TimeUnit.YEARS  => s".withDayOfYear(1)$truncateTime"

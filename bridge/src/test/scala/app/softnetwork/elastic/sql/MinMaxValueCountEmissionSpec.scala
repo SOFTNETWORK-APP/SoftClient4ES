@@ -147,6 +147,18 @@ class MinMaxValueCountEmissionSpec extends AnyFlatSpec with Matchers {
     empty
   }
 
+  it should "be sent with the count of what its script converts, without the field, over a text" in {
+    val request =
+      body("SELECT g1, AVG(TRY_CAST(g1 AS DOUBLE)) AS a FROM t GROUP BY g1", es8)
+    val avg = aggNamed(request, "a").map(_.get("avg")).getOrElse(fail(s"no [a] in $request"))
+    val count = aggNamed(request, "a__value_count")
+      .map(_.get("value_count"))
+      .getOrElse(fail(s"no value count in $request"))
+    // the keyword field beside the script is refused; the count of its texts would not be 0
+    count.fieldNames().asScala.toSeq shouldBe Seq("script")
+    count shouldBe avg
+  }
+
   behavior of "a MIN / MAX of a date or a timestamp, on Elasticsearch 8"
 
   it should "be sent alone for a date or a timestamp, which tells NULL by its value_as_string" in {

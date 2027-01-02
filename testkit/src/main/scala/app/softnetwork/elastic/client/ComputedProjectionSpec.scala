@@ -468,8 +468,7 @@ trait ComputedProjectionSpec extends AnyFlatSpecLike with ElasticDockerTestKit w
   /** The cells whose Painless fails on Elasticsearch whatever their type -- its bytes are main's
     * (RENDER, 2026-11-02), so they fail on main too: a `LocalDate` receiver has no `truncatedTo`
     * (HOUR over a date-producing operand), `ChronoUnit.QUARTERS` is not whitelisted (QUARTER over
-    * the clock), DATE_PARSE's QUARTER reads its text, and a DATE_ADD over a DATE truncated to the
-    * DAY calls `atStartOfDay` on a `ZonedDateTime` (measured on main, T0-1). Recorded, not this
+    * the clock), DATE_PARSE's QUARTER reads its text (measured on main, T0-1). Recorded, not this
     * story's.
     */
   private val failingTruncs: Set[String] = Set(
@@ -480,8 +479,7 @@ trait ComputedProjectionSpec extends AnyFlatSpecLike with ElasticDockerTestKit w
     "DATE_TRUNC(CAST(ts AS DATE), HOUR)",
     "DATE_TRUNC(DATE_PARSE(s, '%Y-%m-%d'), QUARTER)",
     "DATE_TRUNC(DATE_PARSE(s, '%Y-%m-%d'), HOUR)",
-    "DATE_TRUNC(LAST_DAY(ts), HOUR)",
-    "DATE_TRUNC(DATE_ADD(d, INTERVAL 1 MONTH), DAY)"
+    "DATE_TRUNC(LAST_DAY(ts), HOUR)"
   )
 
   private val truncs: Seq[String] = (for {

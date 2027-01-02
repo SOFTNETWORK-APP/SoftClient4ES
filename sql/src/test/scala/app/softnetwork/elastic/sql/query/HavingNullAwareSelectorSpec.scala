@@ -78,6 +78,14 @@ class HavingNullAwareSelectorSpec extends AnyFlatSpec with Matchers with OptionV
   it should "test the value itself for ISNULL and ISNOTNULL" in {
     script(group + "ISNULL(MAX(v))") shouldBe s"$maxV == null"
     script(group + "ISNOTNULL(MAX(v))") shouldBe s"$maxV != null"
+    script(group + "MAX(v) IS NULL") shouldBe s"$maxV == null"
+    script(group + "MAX(v) IS NOT NULL") shouldBe s"$maxV != null"
+    // one expression, whatever the aggregate reads
+    Seq("AVG(TRY_CAST(v AS DOUBLE)) IS NULL", "ISNULL(AVG(TRY_CAST(v AS DOUBLE)))").foreach { sql =>
+      withClue(s"[$sql] ") {
+        script(group + sql) should (endWith(" == null") and not include "def ")
+      }
+    }
     script(group + "COUNT(*) > 2 AND NOT ISNULL(MAX(v))") shouldBe
     s"((params.c == null ? false : (params.c > 2))) && $maxV != null"
   }
