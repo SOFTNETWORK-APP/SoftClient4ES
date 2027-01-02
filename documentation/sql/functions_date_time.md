@@ -771,6 +771,12 @@ DATE_TRUNC(date_or_datetime_expr, unit)
   days, `DATE_TRUNC(…) + 1` is a `TIMESTAMP`). Over a mapped date column it already was a
   `TIMESTAMP`. An ingest processor (`SCRIPT AS`) and a materialized view keep the type they had.
 
+**In `GROUP BY` and `PARTITION BY`:**
+- `GROUP BY DATE_TRUNC(ts, MINUTE)` answers one group per minute, as the other units do (*since `0.26.0`*
+  on Elasticsearch 8 and 9: it answered one group per month).
+- `OVER (PARTITION BY DATE_TRUNC(ts, MONTH))` joins each row to the period its date is in (*since
+  `0.26.0`*; see [Known limitations](known_limitations.md#windows-partitions-that-read-null)).
+
 **Week:**
 - `WEEK` truncates to the **Monday** that starts the ISO-8601 week, at 00:00 UTC, in every clause: a `GROUP BY DATE_TRUNC(…, WEEK)` buckets on that same Monday.
 

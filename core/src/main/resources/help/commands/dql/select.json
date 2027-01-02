@@ -66,12 +66,12 @@
     },
     {
       "name": "WHERE",
-      "description": "Filter rows based on conditions",
+      "description": "Filter rows based on conditions. On a VARCHAR column, =, <>, IN and NOT IN compare the whole value (since 0.26.0; earlier versions compared its words); use MATCH (column) AGAINST ('word') to find a word in the text",
       "optional": true
     },
     {
       "name": "GROUP BY",
-      "description": "Group rows for aggregation",
+      "description": "Group rows for aggregation. The rows whose key is NULL form one group (since 0.26.0), last when the groups are sorted by the key; add WHERE key IS NOT NULL to leave it out",
       "optional": true
     },
     {
@@ -172,9 +172,16 @@
     "A WHERE subquery that reads an outer alias (a correlated subquery) executes through the relational engine shipped in softclient4es-arrow-extensions, and is refused with HTTP 400 at every venue without it. An outer reference must be QUALIFIED with the outer table's alias - a bare column name inside the subquery is read as the subquery's own column - and an object path inside the body should be qualified with the body's own alias",
     "NOT IN follows SQL: when the subquery's values contain NULL, no row matches. ANY/SOME over an empty subquery is false and ALL over an empty subquery is true",
     "A CTE name shadows an index of the same name for the duration of the statement, so a CTE cannot be named after the index it reads: write WITH orders_f AS (SELECT ... FROM orders ...) rather than WITH orders AS (SELECT ... FROM orders ...). A CTE referenced twice is executed twice (inline semantics)",
-    "Set operation branches must project the same number of compatible columns; the output column names come from the first branch, and branch names are not required to agree"
+    "Set operation branches must project the same number of compatible columns; the output column names come from the first branch, and branch names are not required to agree",
+    "A column beside an aggregate needs a GROUP BY. To repeat the whole table's value on every row, write the aggregate as a window: SELECT id, SUM(n) OVER () FROM t",
+    "RANK(), DENSE_RANK() and ROW_NUMBER() beside a GROUP BY rank the groups (since 0.26.0), by their keys and by aggregates: SELECT city, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM t GROUP BY city",
+    "NULL values come last in an ORDER BY, ascending and descending, unless NULLS FIRST is written"
   ],
   "limitations": [
+    "An aggregate window takes PARTITION BY only and answers one value per partition: no running total is computed, and an ORDER BY that would change that value, a frame or a LIMIT inside its OVER is refused (since 0.26.0; earlier versions ignored them)",
+    "A window whose value varies by row cannot be a sort key: ORDER BY SUM(n) OVER (PARTITION BY g) is refused. A ranking beside a GROUP BY can",
+    "PARTITION BY on an ARRAY column, on a field of a list of objects, or on a column whose type differs between the indices read (a date in one, a keyword in another) is refused",
+    "LIKE, RLIKE, <, <=, >, >= and BETWEEN over a VARCHAR column compare its words, not the whole value: use a KEYWORD column",
     "Derived tables parse and are validated but execute only through the relational engine (softclient4es-arrow-extensions); without it the statement is refused with HTTP 400",
     "A WHERE subquery may return at most 65536 distinct values (Elasticsearch index.max_terms_count); a larger set must be written as a JOIN",
     "Subqueries are accepted in WHERE only (SELECT, DELETE, UPDATE): not in HAVING, CASE, JOIN ON, MATERIALIZED VIEW or WATCHER definitions; a subquery body may not itself be a set operation (UNION, UNION ALL, INTERSECT or EXCEPT) and may not be FROM-less",

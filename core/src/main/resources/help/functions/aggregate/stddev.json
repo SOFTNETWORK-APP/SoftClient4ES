@@ -4,7 +4,7 @@
   "shortDescription": "Sample standard deviation of values",
   "syntax": [
     "STDDEV(column)",
-    "STDDEV(column) OVER (PARTITION BY partition_expr, ...)"
+    "STDDEV(column) OVER ([PARTITION BY partition_expr, ...])"
   ],
   "description": "Computes the sample standard deviation (Bessel-corrected). Alias for STDDEV_SAMP — matches PostgreSQL and Snowflake defaults.",
   "parameters": [
@@ -32,7 +32,8 @@
   "notes": [
     "Defaults to sample (matches PostgreSQL / Snowflake / MySQL 8.0+); use STDDEV_POP for population.",
     "NULL values are ignored.",
-    "Sample variants (STDDEV / STDDEV_SAMP / VARIANCE / VAR_SAMP) require Elasticsearch 7.7+; population variants work on ES 6+."
+    "Works on Elasticsearch 6+.",
+    "As a window it answers one value per partition (the whole result's under OVER ()) on every row: no running total. An ORDER BY that would change it, a frame or a LIMIT inside OVER is refused (since 0.26.0)"
   ],
   "seeAlso": ["STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP"],
   "aliases": ["STDDEV_SAMP"]

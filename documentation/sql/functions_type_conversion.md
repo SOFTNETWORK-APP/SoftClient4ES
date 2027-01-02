@@ -127,7 +127,7 @@ produced: `CAST` / `::VARCHAR`, `CONCAT`, the string functions (`UPPER`, `LENGTH
 (`SCRIPT AS`). A `DATE` column holding an instant prints its UTC day (`2025-01-31T20:30:00Z` gives
 `'2025-01-31'`).
 
-Earlier versions printed the stored instant's ISO text (`'2025-01-06T00:00Z'`,
+Before `0.26.0`, it was the stored instant's ISO text (`'2025-01-06T00:00Z'`,
 `'2025-01-06T10:30Z'`). A filter that compares a converted date with that text, such as
 `WHERE CAST(d AS VARCHAR) = '2025-01-06T00:00Z'`, no longer matches; compare with SQL's text
 (`= '2025-01-06'`) or with the date itself (`WHERE d = '2025-01-06'`). A year outside 0001–9999 and
@@ -165,7 +165,7 @@ SELECT CAST(CURRENT_TIMESTAMP AS DATE) AS d;
 -- Epoch MILLISECONDS to TIMESTAMP. WARNING - the operand is read as milliseconds, not seconds, so
 -- a seconds-precision epoch lands in 1970. Multiply by 1000, or use a millisecond epoch.
 SELECT CAST(1704902400000 AS TIMESTAMP) AS ts;
--- Result: 2024-01-10 12:00:00
+-- Result: 2024-01-10 16:00:00
 
 -- The same over an integer or decimal column (created_ms), in a SELECT, in WHERE and in a
 -- computed column; a fraction of a millisecond is dropped, toward zero
@@ -301,12 +301,12 @@ WHERE CAST(order_date_str AS DATE) >= '2025-01-01';
 
 **5. Type conversion in JOIN conditions:**
 ```sql
--- Convert types for joining
+-- Convert types for joining: ON compares columns only, so the cast is made in a derived table
 SELECT 
   o.order_id,
   p.product_name
-FROM orders o
-JOIN products p ON CAST(o.product_id AS VARCHAR) = p.product_code;
+FROM (SELECT order_id, CAST(product_id AS VARCHAR) AS product_code FROM orders) AS o
+JOIN products AS p ON o.product_code = p.product_code;
 ```
 
 **6. Boolean logic:**
@@ -330,10 +330,6 @@ SELECT CAST('not-a-number' AS INT);
 -- Invalid date format
 SELECT CAST('invalid-date' AS DATE);
 -- ERROR: Cannot parse date
-
--- Overflow
-SELECT CAST(999999999999999999 AS TINYINT);
--- ERROR: Value out of range
 ```
 
 ---
@@ -353,12 +349,19 @@ SAFE_CAST(expr AS TYPE)
 - `TYPE` - Target data type (same as CAST)
 
 **Output:**
-- Value converted to target `TYPE`, or `NULL` if conversion fails
+- Value converted to target `TYPE`, or `NULL` if conversion fails. ⚠️ To `DATE`, `TIME` or `TIMESTAMP`, a
+  text that does not convert still fails the query
 
 **Behavior:**
 - Returns `NULL` instead of throwing error on failure
 - Useful for handling dirty/inconsistent data
 - Safe for data validation and cleaning
+- `TRY_CAST(…) IS NULL` and `TRY_CAST(…) IS NOT NULL` are parse errors, in a `WHERE` and in a `CASE`. To
+  find what is missing or does not convert, replace the `NULL` by a value the column cannot hold,
+  `COALESCE(TRY_CAST(x AS DOUBLE), -1) = -1`, or compute the cast in a
+  [derived table](dql_statements.md#derived-tables) (run by the relational engine) and test its column
+- ⚠️ `ISNULL(TRY_CAST(x AS DOUBLE))` and `ISNOTNULL(TRY_CAST(x AS DOUBLE))` are accepted but test the
+  column `x`, not the conversion: `'abc'` is not NULL for them
 
 **Examples:**
 
@@ -380,11 +383,7 @@ SELECT SAFE_CAST('invalid' AS DOUBLE) AS result;
 SELECT 
   value,
   TRY_CAST(value AS INT) AS parsed_value
-FROM (
-  SELECT '123' AS value
-  UNION ALL SELECT 'abc'
-  UNION ALL SELECT '456'
-) AS data;
+FROM raw_values;
 -- Results:
 -- '123' -> 123
 -- 'abc' -> NULL
@@ -393,19 +392,16 @@ FROM (
 
 **Safe Date Conversions:**
 ```sql
--- Invalid date returns NULL
-SELECT TRY_CAST('invalid-date' AS DATE) AS d;
--- Result: NULL
-
 -- Valid date works
 SELECT TRY_CAST('2025-01-10' AS DATE) AS d;
 -- Result: 2025-01-10
 
--- Handle multiple date formats
+-- Keep the texts that have the shape of a date, then convert them
 SELECT 
   date_str,
-  TRY_CAST(date_str AS DATE) AS parsed_date
-FROM dates_table;
+  CAST(date_str AS DATE) AS parsed_date
+FROM dates_table
+WHERE date_str RLIKE '[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}';
 ```
 
 **In a computed column:**
@@ -460,17 +456,23 @@ SELECT TRY_CAST('true' AS BOOLEAN) AS b1,
 
 **1. Data validation and cleaning:**
 ```sql
--- Identify and filter invalid data
+-- Identify missing and invalid data: -1 is a price no product has
 SELECT 
   product_id,
   price_str,
   TRY_CAST(price_str AS DOUBLE) AS price,
   CASE 
-    WHEN TRY_CAST(price_str AS DOUBLE) IS NULL 
+    WHEN COALESCE(TRY_CAST(price_str AS DOUBLE), -1) = -1 
     THEN 'Invalid'
     ELSE 'Valid'
   END AS validation_status
 FROM raw_products;
+
+-- The same where any number is a possible value
+SELECT 
+  r.product_id,
+  CASE WHEN r.price IS NULL THEN 'Invalid' ELSE 'Valid' END AS validation_status
+FROM (SELECT product_id, TRY_CAST(price_str AS DOUBLE) AS price FROM raw_products) AS r;
 ```
 
 **2. Handle missing or corrupt data:**
@@ -485,13 +487,13 @@ FROM orders_import;
 
 **3. Filter out invalid records:**
 ```sql
--- Only process valid conversions
+-- Only process valid conversions: a comparison does not keep the rows that do not convert
 SELECT 
   user_id,
-  signup_date_str,
-  TRY_CAST(signup_date_str AS DATE) AS signup_date
+  age_str,
+  TRY_CAST(age_str AS INT) AS age
 FROM users_raw
-WHERE TRY_CAST(signup_date_str AS DATE) IS NOT NULL;
+WHERE TRY_CAST(age_str AS INT) >= 0;
 ```
 
 **4. Data quality reporting:**
@@ -499,14 +501,15 @@ WHERE TRY_CAST(signup_date_str AS DATE) IS NOT NULL;
 -- Count valid vs invalid conversions
 SELECT 
   COUNT(*) AS total_records,
-  COUNT(TRY_CAST(price AS DOUBLE)) AS valid_prices,
-  COUNT(*) - COUNT(TRY_CAST(price AS DOUBLE)) AS invalid_prices,
-  ROUND(
-    COUNT(TRY_CAST(price AS DOUBLE)) * 100.0 / COUNT(*), 
-    2
-  ) AS valid_percentage
-FROM products_import;
+  COUNT(p.price) AS valid_prices,
+  COUNT(*) - COUNT(p.price) AS invalid_prices,
+  COUNT(p.price) * 100.0 / COUNT(*) AS valid_percentage
+FROM (SELECT TRY_CAST(price_str AS DOUBLE) AS price FROM products_import) AS p;
 ```
+
+Convert in a derived table, as here, before you aggregate: `COUNT(TRY_CAST(price_str AS DOUBLE))` counts
+every text of the column, valid or not, and Elasticsearch refuses `SUM(TRY_CAST(price_str AS DOUBLE))`
+over a text column.
 
 **5. Safe type conversion in calculations:**
 ```sql
@@ -516,21 +519,20 @@ SELECT
   name,
   TRY_CAST(price AS DOUBLE) * TRY_CAST(quantity AS INT) AS total_value
 FROM products
-WHERE TRY_CAST(price AS DOUBLE) IS NOT NULL
-  AND TRY_CAST(quantity AS INT) IS NOT NULL;
+WHERE TRY_CAST(price AS DOUBLE) >= 0
+  AND TRY_CAST(quantity AS INT) >= 0;
 ```
 
 **6. Multiple conversion attempts:**
 ```sql
--- Try multiple formats
+-- Try multiple formats: 12.5, then 12,5
 SELECT 
-  date_field,
+  amount_str,
   COALESCE(
-    TRY_CAST(date_field AS DATE),
-    TRY_CAST(REPLACE(date_field, '/', '-') AS DATE),
-    TRY_CAST(CONCAT(date_field, '-01') AS DATE)
-  ) AS parsed_date
-FROM date_strings;
+    TRY_CAST(amount_str AS DOUBLE),
+    TRY_CAST(REPLACE(amount_str, ',', '.') AS DOUBLE)
+  ) AS amount
+FROM amount_strings;
 ```
 
 **7. ETL data validation:**
@@ -539,51 +541,38 @@ FROM date_strings;
 SELECT 
   row_id,
   customer_id,
-  order_date,
   amount,
   CASE
-    WHEN TRY_CAST(customer_id AS INT) IS NULL 
+    WHEN COALESCE(TRY_CAST(customer_id AS INT), -1) = -1 
       THEN 'Invalid customer_id'
-    WHEN TRY_CAST(order_date AS DATE) IS NULL 
-      THEN 'Invalid order_date'
-    WHEN TRY_CAST(amount AS DOUBLE) IS NULL 
-      THEN 'Invalid amount'
-    ELSE 'Valid'
+    ELSE 'Invalid amount'
   END AS validation_error
 FROM staging_orders
-WHERE TRY_CAST(customer_id AS INT) IS NULL
-   OR TRY_CAST(order_date AS DATE) IS NULL
-   OR TRY_CAST(amount AS DOUBLE) IS NULL;
+WHERE COALESCE(TRY_CAST(customer_id AS INT), -1) = -1
+   OR COALESCE(TRY_CAST(amount AS DOUBLE), -1) = -1;
 ```
 
 **8. Safe aggregations:**
 ```sql
 -- Aggregate only valid numeric values
 SELECT 
-  category,
+  p.category,
   COUNT(*) AS total_products,
-  COUNT(TRY_CAST(price AS DOUBLE)) AS products_with_valid_price,
-  AVG(TRY_CAST(price AS DOUBLE)) AS avg_price,
-  SUM(TRY_CAST(price AS DOUBLE)) AS total_value
-FROM products_raw
-GROUP BY category;
+  COUNT(p.price) AS products_with_valid_price,
+  AVG(p.price) AS avg_price,
+  SUM(p.price) AS total_value
+FROM (SELECT category, TRY_CAST(price_str AS DOUBLE) AS price FROM products_raw) AS p
+GROUP BY p.category;
 ```
 
 **9. Conditional conversion:**
 ```sql
--- Apply different conversions based on conditions
+-- Apply different conversions based on conditions: one column per type
 SELECT 
   field_name,
   field_value,
-  CASE 
-    WHEN field_name = 'age' 
-      THEN TRY_CAST(field_value AS INT)
-    WHEN field_name = 'salary' 
-      THEN TRY_CAST(field_value AS DOUBLE)
-    WHEN field_name = 'hire_date' 
-      THEN TRY_CAST(field_value AS DATE)
-    ELSE field_value
-  END AS converted_value
+  CASE WHEN field_name = 'age' THEN TRY_CAST(field_value AS INT) END AS age,
+  CASE WHEN field_name = 'salary' THEN TRY_CAST(field_value AS DOUBLE) END AS salary
 FROM dynamic_fields;
 ```
 
@@ -594,19 +583,16 @@ INSERT INTO products_clean (
   product_id,
   name,
   price,
-  quantity,
-  created_date
+  quantity
 )
 SELECT 
   product_id,
   name,
-  TRY_CAST(price_str AS DECIMAL(10, 2)) AS price,
-  TRY_CAST(quantity_str AS INT) AS quantity,
-  TRY_CAST(created_date_str AS DATE) AS created_date
+  TRY_CAST(price_str AS DOUBLE) AS price,
+  TRY_CAST(quantity_str AS INT) AS quantity
 FROM products_staging
-WHERE TRY_CAST(price_str AS DECIMAL(10, 2)) IS NOT NULL
-  AND TRY_CAST(quantity_str AS INT) IS NOT NULL
-  AND TRY_CAST(created_date_str AS DATE) IS NOT NULL;
+WHERE TRY_CAST(price_str AS DOUBLE) >= 0
+  AND TRY_CAST(quantity_str AS INT) >= 0;
 ```
 
 ---
@@ -615,7 +601,7 @@ WHERE TRY_CAST(price_str AS DECIMAL(10, 2)) IS NOT NULL
 
 | Feature               | CAST                  | TRY_CAST              |
 |-----------------------|-----------------------|-----------------------|
-| On conversion failure | Throws error          | Returns NULL          |
+| On conversion failure | Throws error          | Returns NULL (to `DATE`, `TIME` or `TIMESTAMP`: throws error) |
 | Use case              | Clean, validated data | Dirty, uncertain data |
 | Performance           | Slightly faster       | Slightly slower       |
 | Data validation       | Manual required       | Built-in              |
@@ -657,11 +643,9 @@ FROM products;
 
 **3. Date String Parsing (flexible):**
 ```sql
+-- Both 2025-01-10 and 2025/01/10
 SELECT 
-  COALESCE(
-    TRY_CAST(date_str AS DATE),
-    TRY_CAST(REPLACE(date_str, '/', '-') AS DATE)
-  ) AS parsed_date
+  CAST(date_str AS DATE) AS parsed_date
 FROM dates;
 ```
 
@@ -726,7 +710,7 @@ SELECT CAST(user_input AS INT) FROM form_data;  -- May fail
 SELECT CAST(price AS DOUBLE)
 FROM products
 WHERE price IS NOT NULL 
-  AND price REGEXP '^[0-9]+\\.?[0-9]*$';
+  AND price RLIKE '[0-9]+(\\.[0-9]+)?';
 ```
 
 **3. Provide defaults for failed conversions:**
@@ -736,14 +720,15 @@ SELECT COALESCE(TRY_CAST(value AS INT), -1) AS safe_value
 FROM data_table;
 ```
 
-**4. Use appropriate precision for DECIMAL:**
+**4. Round with ROUND, not with DECIMAL:**
 ```sql
 -- Good
-SELECT CAST(price AS DECIMAL(10, 2))  -- 10 digits, 2 decimal places
+SELECT ROUND(price, 2) AS price
 FROM products;
 
--- Avoid
-SELECT CAST(price AS DECIMAL(5, 2))  -- May overflow
+-- Avoid: the scale is ignored, 12.3456 stays 12.3456
+SELECT CAST(price AS DECIMAL(10, 2)) AS price
+FROM products;
 ```
 
 **5. Document conversion logic:**

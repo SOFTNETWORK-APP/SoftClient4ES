@@ -10,7 +10,7 @@ The **MappingApi** trait provides comprehensive mapping management functionality
 - Set and retrieve index mappings
 - Compare mappings to detect changes
 - Automatic mapping migration with rollback on failure
-- Zero-downtime mapping updates
+- In-place update when only root keys change (`_meta`, `dynamic`, …)
 - Comprehensive validation and error handling
 - Backup and restore mechanisms
 
@@ -233,21 +233,22 @@ Determines if an index's mapping differs from a provided mapping definition.
 ```scala
 def shouldUpdateMapping(
   index: String,
-  mapping: String
+  mapping: String,
+  settings: String = defaultSettings
 ): ElasticResult[Boolean]
 ```
 
 **Parameters:**
 - `index` - The index name to check
 - `mapping` - The target mapping to compare against
+- `settings` - The settings the mapping needs, such as its analyzers (*since `0.26.0`*; defaults to `defaultSettings`)
 
 **Returns:**
 - `ElasticSuccess[Boolean]` with `true` if mappings differ, `false` if identical
 - `ElasticFailure` with error details
 
 **Behavior:**
-- Uses `MappingComparator.isMappingDifferent` for comparison
-- Compares structural differences in field definitions
+- Compares the mappings as [updateMapping](#updatemapping) does, a difference being confirmed by Elasticsearch
 
 **Examples:**
 
@@ -342,7 +343,7 @@ When mapping update requires reindexing:
 8. Delete temporary index
 9. **On failure:** Automatic rollback, which never deletes the last copy of the documents (see [rollbackMigration](#rollbackmigration))
 
-The index is re-created with its aliases (filters, routing and write flag included); the temporary index never carries an alias. While a migration runs, the index and its aliases are absent from the deletion of the index to its re-creation, and read part of the documents during the copy back: pause the writes and reads that must see every document, or use the [versioned-index recipe](#zero-downtime-mapping-update) for zero downtime.
+The index is re-created with its aliases (filters, routing and write flag included); the temporary index never carries an alias. While a migration runs, the index and its aliases are absent from the deletion of the index to its re-creation, and read part of the documents during the copy back: pause the writes and reads that must see every document, or use the [versioned-index recipe](#version-based-migration) for zero downtime.
 
 A migration is refused before it starts when the new mapping disables or filters `_source`, or the index's own `_source` is filtered: a reindex copies each document only through its `_source`. The error ends with `Index '<index>' is unchanged.` An index holding no document is migrated all the same.
 
@@ -551,8 +552,7 @@ private[client] def rollbackMigration(
   index: String,
   tempIndex: String,
   original: IndexBackup,
-  failedAt: MigrationStep,
-  tempAliases: Seq[TableAlias] = Nil
+  failedAt: MigrationStep
 ): RollbackOutcome
 ```
 
@@ -662,10 +662,10 @@ val strictMapping = """
 
 ## Migration Workflows
 
-### Zero-Downtime Mapping Update
+### Mapping Update with Automatic Rollback
 
 ```scala
-def zeroDowntimeMappingUpdate(
+def updateMappingIfNeeded(
   index: String,
   newMapping: String
 ): ElasticResult[Unit] = {

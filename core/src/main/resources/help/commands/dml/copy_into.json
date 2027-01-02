@@ -6,7 +6,7 @@
     "COPY INTO table_name",
     "FROM 'file_path'",
     "[FILE_FORMAT = {PARQUET | JSON | JSON_ARRAY | DELTA_LAKE}]",
-    "[ON CONFLICT DO {NOTHING | UPDATE}]"
+    "[ON CONFLICT [(column, ...)] DO UPDATE]"
   ],
   "description": "Bulk load data from a file into an Elasticsearch index. Supports JSON Lines, JSON arrays, PARQUET and DELTA_LAKE formats. The file format is auto-detected from the extension (and file content for .json) if not specified.",
   "clauses": [
@@ -20,11 +20,6 @@
       "description": "Format of the source file",
       "optional": true,
       "variants": ["PARQUET (auto-detected for .parquet/.parq)", "JSON (JSON Lines; auto-detected for .jsonl/.ndjson)", "JSON_ARRAY (a .json file is content-sniffed as JSON or JSON_ARRAY)", "DELTA_LAKE (auto-detected from a _delta_log directory)"]
-    },
-    {
-      "name": "ON CONFLICT DO NOTHING",
-      "description": "Skip documents with duplicate IDs",
-      "optional": true
     },
     {
       "name": "ON CONFLICT DO UPDATE",
@@ -62,10 +57,12 @@
   "notes": [
     "File path must be accessible from the server",
     "Large files are processed in batches for efficiency",
-    "Document IDs are determined by PRIMARY KEY if defined"
+    "Document IDs are determined by PRIMARY KEY if defined",
+    "A NULL in a PRIMARY KEY column fails the statement with a 400 naming the column (since 0.26.0)"
   ],
   "limitations": [
-    "Remote filesystems (e.g. s3://) require the matching Hadoop filesystem jars on the classpath"
+    "Remote filesystems (e.g. s3://) require the matching Hadoop filesystem jars on the classpath",
+    "A table created with PARTITION BY is an index template: COPY INTO and INSERT INTO answer a 404 when they name it. Write to its partitions (logs-2025-12) with another client"
   ],
   "seeAlso": ["INSERT"],
   "minVersion": null,

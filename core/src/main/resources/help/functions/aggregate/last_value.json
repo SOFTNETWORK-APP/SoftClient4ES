@@ -24,8 +24,8 @@
     }
   ],
   "notes": [
-    "Window frame affects which row is considered 'last'",
-    "Default frame may not include all rows - use ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING for full partition"
+    "Returns the last value of the whole partition on every row, where SQL's default frame stops at the current row",
+    "No frame clause (ROWS BETWEEN ...) is accepted"
   ],
   "seeAlso": ["FIRST_VALUE"],
   "aliases": []

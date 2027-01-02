@@ -72,7 +72,7 @@ Some BI tools auto-generate nested SQL (subqueries / derived tables) even when y
 - **Derived tables** — *since engine `0.24.0`*: `FROM (SELECT …) d` and `JOIN (SELECT …) d ON …`, nested
   to any depth — including bodies that themselves carry a JOIN or another derived table.
 - **Aggregations** + `GROUP BY` / `HAVING`.
-- **Analytical SQL**: `ROW_NUMBER` / `RANK` / `DENSE_RANK`; the `STDDEV` / `VARIANCE` family (`STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`, `VAR_SAMP`); `PERCENTILE_CONT` / `PERCENTILE_DISC`; window aggregates and `FIRST_VALUE` / `LAST_VALUE` / `ARRAY_AGG` over `OVER (PARTITION BY …)`.
+- **Analytical SQL**: `ROW_NUMBER` / `RANK` / `DENSE_RANK`, over rows and, *since engine `0.26.0`*, over the groups of a `GROUP BY`; the `STDDEV` / `VARIANCE` family (`STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`, `VAR_SAMP`); `PERCENTILE_CONT` / `PERCENTILE_DISC`; window aggregates and `FIRST_VALUE` / `LAST_VALUE` / `ARRAY_AGG` over `OVER (PARTITION BY …)` and, *since engine `0.26.0`*, `OVER ()`.
 - **Conditionals & null handling**: `CASE` / `COALESCE` / `NULLIF` / `GREATEST` / `LEAST` / `ISNULL` / `ISNOTNULL`.
 - `ORDER BY … NULLS FIRST | NULLS LAST`.
 - **Non-recursive CTEs** — *since engine `0.24.0`*: `WITH name AS (SELECT …)` at the top of a `SELECT`,
@@ -150,9 +150,9 @@ the engine** — the JDBC driver, the ADBC driver and the Arrow Flight SQL sidec
 
 The two-phase path resolves the inner statement into a set of values, so it is bounded by what an
 Elasticsearch `terms` query accepts by default — **65,536 distinct values**, a fixed bound that raising
-`index.max_terms_count` does not lift. Past that the statement fails loudly, on a default cluster with
-Elasticsearch's own *too many buckets* error, which names the 65,536 limit; it is never silently truncated.
-Rewrite such a statement as a JOIN. A
+`index.max_terms_count` does not lift. Past that, or past the cluster's `search.max_buckets` when it is
+lower, the statement is refused with a `400` that names the subquery and the limit; it is never silently
+truncated. Rewrite such a statement as a JOIN. A
 plain `SELECT <column> FROM …` body is resolved with a single bounded `terms` aggregation, so the values are
 already distinct and `DISTINCT` buys nothing.
 
@@ -341,6 +341,10 @@ they do **not** cover yet:
 ## Not yet supported
 
 - **Recursive CTEs** (`WITH RECURSIVE …`) and **CTE column lists** (`WITH a (x, y) AS …`), both refused by name. Plain non-recursive CTEs work since engine `0.24.0`, with two further limits: a `WITH` clause is accepted only at the top of a `SELECT` (not inside a subquery body, CTAS, `INSERT … SELECT` or a materialized view), and a CTE body may not name the CTE itself — unlike PostgreSQL, which binds such a name to the base table, this engine rejects it.
+- **Running totals and window frames** — an `ORDER BY`, a frame (`ROWS BETWEEN …`) or a `LIMIT` inside the
+  `OVER` of an aggregate (`SUM(n) OVER (ORDER BY id)`) is refused by name (*since engine `0.26.0`*; earlier
+  releases ignored it and answered a wrong value). An aggregate window takes `PARTITION BY` only, and its
+  value is the whole partition's. See [Window Functions](dql_statements.md#window-functions).
 - **Positional / tiling window functions**: `NTILE`, `LAG`, `LEAD` — not yet implemented. (Note: `PERCENTILE_CONT` / `PERCENTILE_DISC` — percentile *aggregates* — already work; the positional/tiling window functions are a different family.)
 - **`SELECT TOP n PERCENT` and `SELECT TOP n WITH TIES`**, both refused *by name*. `TOP n` itself
   works and is a spelling of `LIMIT n`. Take the plain row count, or compute the percentage
@@ -437,6 +441,26 @@ and `COPY INTO t` answer a 404, and so do the other statements that name `t` (`S
 definition. Write to its partitions (`t-2025-12-10`) with another client: Elasticsearch creates each
 one from the template with its first document. Read them with `SELECT ... FROM t-*`.
 
+## Upserts and updates over `DEFAULT` and computed columns
+
+In a table whose columns have a `DEFAULT` or are computed (`SCRIPT AS`), these writes store values you
+did not ask for, and no error says so:
+
+- `INSERT … ON CONFLICT DO UPDATE` that leaves out a column with a `DEFAULT` writes the default over the
+  stored value. With `s KEYWORD DEFAULT 'new'` and a row whose `s` is `'paid'`,
+  `INSERT INTO t (id, n) VALUES (1, 2) ON CONFLICT DO UPDATE` sets `s` back to `'new'`.
+- The same statement computes the computed columns from the columns it gives alone: one whose source
+  column is left out becomes `NULL`. Give the statement every column that has a `DEFAULT` and every
+  column a computed column reads.
+- `UPDATE … SET` does not compute the computed columns again: they keep the value of the last `INSERT`.
+  Write the row with an upsert that gives its columns instead.
+- `INSERT … ON CONFLICT DO NOTHING` (and the same clause of `COPY INTO`) does not keep the stored row: it
+  replaces it, as a plain `INSERT` does. An `INSERT … SELECT … JOIN` refuses the clause. To write only
+  the rows the table does not hold, filter them: `INSERT INTO t (id, n) AS SELECT id, n FROM src WHERE
+  id NOT IN (SELECT id FROM t)`.
+
+An upsert into a table with neither keeps the columns it leaves out.
+
 ## `STDDEV` / `VARIANCE` over a transformed expression — Elasticsearch 6 refuses it
 
 `STDDEV(YEAR(hire_date))`, `VARIANCE(ABS(salary))` and the rest of the `extended_stats` family over
@@ -475,7 +499,7 @@ A single value in either list is unaffected, and so is every other combination.
 ## A fractional number compared with an integer GROUP BY key needs the mapping
 
 `HAVING year = 2025.5` over an integer grouping key keeps no group, `HAVING year <> 2025.5` keeps
-every group, as SQL answers: no integer equals that number, while Elasticsearch would round it down
+every group but the `NULL` one, as SQL answers: no integer equals that number, while Elasticsearch would round it down
 and keep the group `2025`. The rule needs the index mapping; an index pattern or several indices
 have one too, merged over the indices they match into the wider type. Where no mapping is known — a pattern that matches no index, or a key the matched indices map with
 types a `UNION ALL` gives no common type (a `long` in one, a `date` in another) — the number is
@@ -539,13 +563,41 @@ Elasticsearch refuses to index, so **the whole document is rejected**.
 
 Guard it with `NULLIF`: `a % NULLIF(b, 0)` answers NULL on the rows where `b` is `0` or missing, in
 a search and in a computed column (before `0.24.0` it threw a `null_pointer_exception` on exactly
-those rows). See [operators](operators.md#-mod).
+those rows). See [operators](operators.md#operator--mod).
 
 ## `ORDER BY` over arithmetic on a nullable column
 
 `ORDER BY <arithmetic over a nullable column>` fails. The bridge emits a `number`-typed script sort,
 and Elasticsearch rejects a sort script that can return null. Order by a stored column instead, or
 make the expression a computed column and sort on that.
+
+## `ORDER BY` the alias of arithmetic over aggregates
+
+`SELECT city, SUM(n) + 1 AS s FROM t GROUP BY city ORDER BY s` is refused by Elasticsearch with a `400`:
+*Invalid aggregation order path [s]*. It orders groups by an aggregate, not by a calculation over
+aggregates. Order by the aggregate (`ORDER BY SUM(n)`, or the alias of a plain `SUM(n)`), or sort the
+result of a derived table, which runs on the
+[relational engine](#which-forms-need-the-relational-engine):
+
+```sql
+SELECT d.city, d.s
+FROM (SELECT city, SUM(n) + 1 AS s FROM t GROUP BY city) AS d
+ORDER BY d.s DESC;
+```
+
+## `WHERE` does not read a `SELECT` alias
+
+A condition of `WHERE` on an alias of the `SELECT` list answers no row, without an error: Elasticsearch
+reads the alias as the name of a field the index does not hold. `GROUP BY`, `HAVING` and `ORDER BY` do
+read an alias. Name the column in `WHERE`:
+
+```sql
+-- answers no row
+SELECT city AS c, COUNT(*) AS cnt FROM t WHERE c <> 'Lyon' GROUP BY city;
+
+-- answers the groups
+SELECT city AS c, COUNT(*) AS cnt FROM t WHERE city <> 'Lyon' GROUP BY city;
+```
 
 ## A function over an UNNEST column is refused
 
@@ -631,6 +683,12 @@ not give yet:
   [GROUP BY and HAVING](dql_statements.md#group-by-and-having).
 - **`COALESCE(MAX(n), 0)` without a `GROUP BY`** fails with a script compile error. Read `MAX(n)` and
   apply the default to the result.
+- **A computed constant beside an aggregate, without a `GROUP BY`, reads NULL**:
+  `SELECT CURRENT_DATE AS t, COUNT(*) AS c FROM t`. Over a JOIN it is answered.
+- **Beside a `GROUP BY`, an aggregate window reads the group's own aggregate**: in
+  `SELECT city, COUNT(*) OVER () AS n FROM t GROUP BY city`, `n` is the group's number of rows, where SQL
+  answers the number of groups. Only the [rankings](dql_statements.md#row_number--rank--dense_rank-ranking-windows)
+  are computed over the groups.
 - **A scripted `MIN` alone** (`MIN(n + 1)`) runs its script twice per document on Elasticsearch 8: a
   cost, not a wrong answer.
 
@@ -657,6 +715,9 @@ columns it returns keeping their values.
 
 These partitions still read NULL:
 
+- a partition named by a `SELECT` alias, on every row and without an error, in the ranking functions
+  too: in `SELECT id, city AS c, COUNT(*) OVER (PARTITION BY c) AS n FROM t`, `n` is NULL. Write the
+  column, or the function itself: `PARTITION BY city`, `PARTITION BY UPPER(city)`;
 - a row with several values of the partition column reads NULL for the windows of that partition;
   a row with none (a missing field, a `null`, a `keyword` over its `ignore_above`) reads the
   windows of the partition of the rows with none, the `NULL` partition, as SQL does (*since
@@ -689,8 +750,8 @@ parent documents, not over the rows the `UNNEST` produces: `COUNT(*) OVER (PARTI
 ## Windows: partition keys that are refused, and `ARRAY_AGG`'s size
 
 A window `PARTITION BY` Elasticsearch cannot partition as SQL does is refused with a 400 naming the
-column, before anything runs (`run`, `DESCRIBE` and `CREATE TABLE … AS SELECT` alike; earlier
-versions answered NULL windows, per-element counts or Elasticsearch's own error). A `CREATE [OR
+column, before anything runs (`run`, `DESCRIBE` and `CREATE TABLE … AS SELECT` alike; *since
+`0.26.0`*: earlier versions answered NULL windows, per-element counts or Elasticsearch's own error). A `CREATE [OR
 REPLACE] TABLE … AS SELECT` refused before anything runs leaves its target as it was (earlier
 versions could empty an `OR REPLACE` target, or leave a new one behind empty, before refusing). A
 `WHERE` subquery is the exception: its own query (a type refusal, an invalid date literal, a
@@ -699,7 +760,8 @@ rows, or a multi-valued cell, for a scalar subquery) are judged only when the st
 refusal, an Elasticsearch error on the query (on Elasticsearch 6.8, also a client-side refusal of the
 translated query) or while copying, leaves the target of a `CREATE OR REPLACE TABLE … AS SELECT` as
 it was (*since `0.26.0`*: earlier versions deleted it first; a partitioned target still is, see
-[Replacing a table](ddl_statements.md#replacing-a-table)); a plain `CREATE TABLE … AS SELECT` leaves
+[Replacing a table](ddl_statements.md#replacing-a-table), which also gives the rule for a query the
+relational engine runs); a plain `CREATE TABLE … AS SELECT` leaves
 its new table behind, empty or with the rows copied before the error. The partition keys refused:
 
 - a column declared `ARRAY<X>`, or a field of a list of objects (`items.sku`): Elasticsearch puts
@@ -714,7 +776,14 @@ its new table behind, empty or with the rows copied before the error. The partit
   are not refused yet: Elasticsearch may drop the keys of one family, or fail the statement with
   its own error.
 
-`ARRAY_AGG` answers every value of its partition or group, or fails: without `LIMIT n` in its
+A function of a column that the `SELECT` list does not return
+(`SELECT id, COUNT(*) OVER (PARTITION BY UPPER(k)) AS c FROM t`) is refused by Elasticsearch itself,
+with a `400`: *Invalid aggregation name []*. Return it too:
+`SELECT id, UPPER(k) AS uk, COUNT(*) OVER (PARTITION BY UPPER(k)) AS c FROM t`. `DATE_TRUNC` is the
+exception: it needs no such item.
+
+`ARRAY_AGG` answers every value of its partition or group, or fails (*since `0.26.0`*: it answered 2 or
+3 values, or as many as the statement's `LIMIT`): without `LIMIT n` in its
 `OVER` clause it asks for the source's `index.max_inner_result_window` values (100 by default; the
 lowest of a pattern's indices), and a partition holding more fails the statement, naming the
 setting and `LIMIT n`. `LIMIT n` answers the first n values and runs from 1 to the same setting;
@@ -785,7 +854,8 @@ and an index whose setting is lower fails at the first fetch with Elasticsearch'
 
 - **`LIKE`, `RLIKE`, `<`, `<=`, `>`, `>=` and `BETWEEN` over a `VARCHAR`, and an enrich policy's or a
   watcher's `WHERE` over one, compare its words**, not the whole value; use a `KEYWORD`. `=`, `<>`, `IN`
-  and `NOT IN` compare the whole value (*since `0.26.0`*), but in the three cases below.
+  and `NOT IN` compare the whole value (*since `0.26.0`*), but in the three cases below. To find a word
+  in a text, use [`MATCH … AGAINST`](functions_string.md#full-text-search-function).
 - **A `VARCHAR` of a nested object (`ARRAY<STRUCT>`) without a `KEYWORD` sub-field is compared word by
   word** by `=`, `<>`, `IN` and `NOT IN`: `items.product = 'Paris Nord'` finds nothing, and
   `items.product <> 'Paris Nord'` finds that row too. Give it a sub-field (`product VARCHAR FIELDS (raw
@@ -810,7 +880,11 @@ and an index whose setting is lower fails at the first fetch with Elasticsearch'
   engine (a JOIN, for instance) it arrived as its text, nanoseconds included, before
   arrow-extensions `0.3.5`. A plain query through the JDBC driver keeps the nanoseconds.
 - **An `unsigned_long` value above 2^63-1 is answered as stored**, a `java.math.BigInteger` in a
-  `BIGINT` column (core has no unsigned type); every smaller value is a `Long`.
+  `BIGINT` column (core has no unsigned type); every smaller value is a `Long`. Three reads of such a
+  value are not answered: a computed column over it reads the negative number Elasticsearch's scripts
+  give (`-2` for 2^64-2); selecting it from an `UNNEST` element fails the statement on the
+  Elasticsearch 8 and 9 clients; and a window partitioned by an `unsigned_long` column fails on
+  Elasticsearch 8.
 - **A `flattened` field, an `alias`, a `wildcard`, a `match_only_text`, a `version` or a `geo_shape`
   field has no SQL type** (`ANY`): its values are answered as read.
 - **A `constant_keyword` value is read from its doc value** where a row reads the column; a
@@ -854,9 +928,6 @@ and an index whose setting is lower fails at the first fetch with Elasticsearch'
   7.17 cluster), unsliced where `_settings` is refused; a privilege granted later is seen once the
   schema-cache TTL expires, and the cluster's version once the client restarts. See
   [A user who may not read the mapping](../client/gateway.md#a-user-who-may-not-read-the-mapping).
-- **A date cast to text prints its instant**: `CAST(d AS VARCHAR)` over a `DATE` column answers
-  `'2024-01-03T00:00Z'`, where DuckDB answers `'2024-01-03'`. Format it with `DATE_FORMAT(d,
-  '%Y-%m-%d')`.
 - **A value that is not finite reads back as text**: a computed `DOUBLE` that is `Infinity` or `NaN`
   (`EXP(1000)`) answers the text `'Infinity'`, not a number.
 - **Transcendental results can differ from DuckDB's by one unit in the last place** — `EXP(1)` is

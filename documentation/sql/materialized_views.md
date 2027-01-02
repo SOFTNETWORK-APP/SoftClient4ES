@@ -34,7 +34,7 @@ Under the hood, a materialized view translates into a pipeline of Elasticsearch 
 
 When a materialized view is created, the engine deploys artifacts in this order:
 
-1. **Alter source schemas** — add changelog tracking fields (`_updated_at`)
+1. **Alter source schemas** — add an ingest timestamp (`_last_updated`) to a source table that has none
 2. **Create intermediate indices** — changelog indices, enriched indices, final view index
 3. **Preload changelogs** — copy existing data into changelog indices
 4. **Create enrich policies** — define lookup enrichment from source indices
@@ -46,6 +46,11 @@ When a materialized view is created, the engine deploys artifacts in this order:
 10. **Save metadata** — persist MV definition for SHOW/DESCRIBE/DROP
 
 Rollback is automatic on deployment failure.
+
+The statement answers once the view is deployed, and the waits of step 9 take most of the time: about
+30 seconds for a view over one table with the default options, 12 seconds with `REFRESH EVERY 8 SECONDS
+WITH (delay = '1s')`, and more with a `JOIN`. The REPL stops waiting after 30 seconds: run `timeout 120`
+in the session before you create a view.
 
 ---
 
@@ -102,7 +107,7 @@ rejected.
 | Component          | Required | Description                                                    |
 |--------------------|----------|----------------------------------------------------------------|
 | `view_name`        | Yes      | Unique name for the materialized view                          |
-| `OR REPLACE`       | No       | Replace existing view (drops and recreates artifacts). Cannot be combined with `IF NOT EXISTS`. A new definition refused for its JOIN structure (for example a `RIGHT` or `FULL OUTER JOIN`), for aggregates without a `GROUP BY`, for an aggregate of an expression or for two aggregates sharing a column name leaves the existing view in place, and so does a new definition whose source tables cannot be loaded; a later refusal (the refresh interval or `delay`, column lineage) and a failure while deploying the new definition come after the existing view has been dropped |
+| `OR REPLACE`       | No       | Replace existing view (drops and recreates artifacts). Cannot be combined with `IF NOT EXISTS`. With the same `SELECT` it does nothing, even when `REFRESH EVERY` or `WITH` differ. A new definition that is refused, or whose source tables cannot be loaded, leaves the existing view in place; a failure while deploying the new definition comes after the existing view has been dropped |
 | `IF NOT EXISTS`    | No       | Skip creation if view already exists. Accepted only on `CREATE MATERIALIZED VIEW`, never after `OR REPLACE` |
 | `REFRESH EVERY`    | No       | Automatic refresh interval (default: engine-defined)           |
 | `WITH (...)`       | No       | Additional options (see below)                                 |
@@ -141,7 +146,8 @@ WITH (delay = '5s', user_latency = '1s')
 
 A materialized view over a **single table is supported**. With no JOIN there is no enrichment chain:
 the engine generates exactly **one** transform, reading the source table and writing the view index,
-applying the `WHERE`, `GROUP BY` and aggregations of the definition.
+applying the `WHERE`, `GROUP BY` and aggregations of the definition. A `SELECT` that also computes a
+column (`UPPER(name) AS name_upper`) adds a transform and an ingest pipeline before it.
 
 ```sql
 CREATE MATERIALIZED VIEW active_orders_mv
@@ -159,8 +165,9 @@ This creates:
   [Watcher Dependency and Elasticsearch Licensing](#watcher-dependency-and-elasticsearch-licensing))
 - The view index `active_orders_mv`
 
-A single-table view whose `SELECT` has no `WHERE`, no `GROUP BY` and no aggregation is also accepted —
-it materialises the projected columns of the source table.
+A single-table view whose `SELECT` has no `WHERE`, no `GROUP BY` and no aggregation is also accepted
+when it computes no column (see [Limitations](#limitations)) — it materialises the projected columns of
+the source table.
 
 #### Minimum refresh interval
 
@@ -174,6 +181,7 @@ REFRESH EVERY  ≥  2 × (number of transforms) × 10 seconds
 | View shape | Transforms | Minimum `REFRESH EVERY` |
 |---|---|---|
 | Single table (no JOIN) | 1 | 20 seconds |
+| Single table + `WHERE` + computed columns | 2 (computed-fields + final) | 40 seconds |
 | One JOIN + `WHERE` | 3 (changelog + enrichment + final) | 60 seconds |
 | One JOIN + `WHERE` + computed columns | 4 (+ computed-fields) | 80 seconds |
 
@@ -207,7 +215,7 @@ WHERE o.status = 'completed';
 ```
 
 This creates:
-- Changelog transforms to track changes in `orders` and `customers`
+- A changelog transform to track changes in `customers`, the joined table
 - An enrich policy on `customers` matching on `id`
 - An ingest pipeline with enrich processor + script processors for computed columns
 - An enrichment transform to apply the pipeline
@@ -297,6 +305,9 @@ Drops the materialized view and all associated artifacts:
 - Enrich policies
 - Watchers (enrich policy auto-refresh)
 
+*Since community-extensions `0.3.5`*, a `DROP` that stopped half-way can be run again, and a view one of
+whose transforms no longer exists is dropped.
+
 **Example:**
 
 ```sql
@@ -320,12 +331,16 @@ Forces an immediate refresh of the materialized view by:
 | Option               | Description                                        |
 |----------------------|----------------------------------------------------|
 | `IF EXISTS`          | Skip if view does not exist                        |
-| `WITH SCHEDULE NOW`  | Schedule transforms for immediate execution        |
+| `WITH SCHEDULE NOW`  | Accepted, and has no effect                        |
+
+The view's transforms are not started by this statement: they run on the view's own schedule
+(`REFRESH EVERY`). The rows of the `FROM` table written from then on read the refreshed data; a row
+already stored keeps its joined values (see [Limitations](#limitations)).
 
 **Example:**
 
 ```sql
-REFRESH MATERIALIZED VIEW orders_with_customers_mv WITH SCHEDULE NOW;
+REFRESH MATERIALIZED VIEW orders_with_customers_mv;
 ```
 
 ---
@@ -341,9 +356,14 @@ DESCRIBE MATERIALIZED VIEW view_name;
 Returns the schema of the materialized view index, showing columns, types, nullability, and other
 metadata. The types are the ones the view declares (see [Column types](#column-types)).
 
-Besides the `SELECT` items, the view index holds the `keyword` sub-field of each text column copied
-from a source table (here `customer_name` and `email`), the columns its stages read (here the join key `customer_id`, the `WHERE` column `status` and the
-`createdAt` the computed `effective_date` reads), and `_last_updated`, the time of the last write.
+Besides the `SELECT` items, the index of a view with a `JOIN` and no `GROUP BY` holds the other columns
+of its `FROM` table, whether the view reads them or not (here `customer_id`, `status` and `createdAt`),
+the `keyword` sub-field of each text column copied from a joined table (here `customer_name` and
+`email`), and `_last_updated`, the time of the last write. A `SELECT *` over the view returns them all,
+but the sub-fields.
+*Since community-extensions `0.3.5`*, a view with a `GROUP BY` holds no column that only its `WHERE`
+reads; in the others, such a column takes the name `<alias>_<column>` when another column has its own:
+`c_id` for a `WHERE c.id IS NOT NULL` here.
 
 **Example:**
 
@@ -424,23 +444,25 @@ SHOW MATERIALIZED VIEW STATUS view_name;
 ```
 
 Returns the runtime status of all transforms backing the materialized view, including:
-- Transform state (`started`, `stopped`, `failed`)
+- Transform state (`STARTED`, `STOPPED`, `FAILED`)
 - Documents processed and indexed
 - Index failures and search failures
 - Last checkpoint number
 - Operations behind
 - Processing time
 
-**Example:**
+**Example** (some of the columns; `transform_id` names the transform of each step):
 
 ```sql
 SHOW MATERIALIZED VIEW STATUS orders_with_customers_mv;
 ```
 
-| stepNumber | sourceTable | targetTable                              | state   | documentsProcessed | documentsIndexed | lastCheckpoint |
-|------------|-------------|------------------------------------------|---------|--------------------|------------------|----------------|
-| 1          | customers   | orders_with_customers_mv_step1_changelog | started | 200                | 200              | 3              |
-| 2          | orders      | orders_with_customers_mv_step2_enriched  | started | 1500               | 1500             | 3              |
+| step_number | source_table | target_table                             | state   | documents_processed | documents_indexed | last_checkpoint |
+|-------------|--------------|------------------------------------------|---------|---------------------|-------------------|-----------------|
+| 1           | customers    | orders_with_customers_mv_step1_changelog | STARTED | 0                   | 0                 | 1               |
+| 2           | orders       | orders_with_customers_mv_step2_enriched  | STARTED | 3                   | 3                 | 1               |
+| 3           | orders_with_customers_mv_step2_enriched | orders_with_customers_mv_step3_computed | STARTED | 3 | 3 | 1               |
+| 4           | orders_with_customers_mv_step3_computed | orders_with_customers_mv                | STARTED | 2 | 2 | 1               |
 
 ---
 
@@ -557,7 +579,7 @@ LIMIT 10;
 ### 6. Force a refresh
 
 ```sql
-REFRESH MATERIALIZED VIEW orders_with_customers_mv WITH SCHEDULE NOW;
+REFRESH MATERIALIZED VIEW orders_with_customers_mv;
 ```
 
 ### 7. Drop the view
@@ -573,7 +595,6 @@ DROP MATERIALIZED VIEW IF EXISTS orders_with_customers_mv;
 | Feature                  | ES6 | ES7  | ES8 | ES9 |
 |--------------------------|-----|------|-----|-----|
 | Materialized Views       | No  | Yes* | Yes | Yes |
-| `WITH SCHEDULE NOW`      | No  | No   | Yes | Yes |
 
 \* Requires Elasticsearch 7.5+ (transforms and enrich policies)
 
@@ -586,10 +607,12 @@ DROP MATERIALIZED VIEW IF EXISTS orders_with_customers_mv;
 | **`HAVING`**                                | More constrained than in a `SELECT`: every aggregate the clause reads must be published in the `SELECT` list with an alias, and it cannot filter on a grouping key (see below) |
 | **`LIMIT` / `OFFSET`**                      | A `LIMIT` in the definition is only recorded: the view stores every row or group. An `OFFSET` of groups is refused by name. |
 | **A `GROUP BY` key the view cannot compute** | A key whose function the engine does not script — `DATE_TRUNC` with an interval, `DATE_FORMAT`, … — is refused at creation, naming the key and its expression. So is a view whose aggregation would never write one of its key columns. |
-| **The `NULL` group**                         | *Since engine `0.26.0` with community-extensions `0.3.5`* a view that reads one table or only `LEFT JOIN`s stores the `NULL` group its query answers (see [GROUP BY and HAVING](dql_statements.md#group-by-and-having)), on Elasticsearch 7.10 or later. With an `INNER JOIN` (a plain `JOIN` is one), or below Elasticsearch 7.10, a group whose key is `NULL` is not stored. A view created earlier keeps its groups, and `CREATE OR REPLACE` with an unchanged definition does nothing: drop the view and create it again to store its `NULL` group. |
+| **The `NULL` group**                         | *Since engine `0.26.0` with community-extensions `0.3.5`* a view that reads one table or only `LEFT JOIN`s stores the `NULL` group its query answers (see [GROUP BY and HAVING](dql_statements.md#group-by-and-having)), on Elasticsearch 7.10 or later. With an `INNER JOIN` (a plain `JOIN` is one), or below Elasticsearch 7.10, a group whose key is `NULL` is not stored. |
 | **A comparison only a query converts**      | *Since engine `0.25.0`* a query compares a text column with a number by converting the text (see [Comparing values of different types](operators.md#comparing-values-of-different-types)). A view keeps the earlier refusal where the comparison runs as a script — a computed column or `GROUP BY` key (`NULLIF(k, 0)`, `CASE WHEN k = 0 …` over a `KEYWORD` or `TEXT` column `k`), or a `WHERE` that compares the text column with a number column (`WHERE k = n`): the view is refused at creation with HTTP 400 and the engine's type message, for example *"NULLIF(k, 0) compares KEYWORD with BIGINT: NULLIF requires two arguments of comparable types, so cast one of them"*, before anything is created. Without the refusal, a view grouped by `CASE WHEN k = 0 …` stored a wrong group, without an error. A text column compared with a literal (`WHERE k = 0`) runs as before. |
 | **A `BOOLEAN` ordered against a number in `WHERE`** | Measured on Elasticsearch `8.x`: `WHERE b > 0` over a `BOOLEAN` column `b` fails as a query too, with HTTP 400 *"Can't parse boolean value [0]"*; a view whose `WHERE` reads it fails at creation with HTTP 500 — *"Failed to deploy materialized view artifacts: Deployment failed and rolled back: …"* — and the deployment is rolled back. |
 | **The clock in `WHERE`**                    | A `WHERE` condition that compares with the clock inside a script — `DATEDIFF(CURRENT_DATE, created_at) > 0` — is refused at creation with HTTP 400, naming the condition, before anything is created: the view would compare every document with the instant it was created. A condition Elasticsearch runs as date math — `created_at < CURRENT_DATE` — is accepted, and the creation answers a warning (*since community-extensions `0.3.5`*): the view re-checks a row only when it changes, so rows are not added or removed as time passes. In both cases, apply the condition when querying the view. |
+| **A view created by an earlier version**    | It keeps what it deployed, such as groups without their `NULL` group, a `WHERE` that compares a `VARCHAR` by its words (before engine `0.26.0`), or a joined column stored with its table's `DEFAULT` (before community-extensions `0.3.5`). Drop the view and create it again. |
+| **A view that neither filters nor groups**  | A view over one table that computes a column (`SELECT id, UPPER(name) AS name_upper FROM customers`), and a JOIN view that computes none, are refused without a `WHERE` or a `GROUP BY` (*"Columns without lineage in …"*), before anything is created. Add a `WHERE` every row meets: `WHERE id IS NOT NULL`. |
 | **Every table needs its schema**             | A view one of whose tables has no schema under its index name is refused: *"Materialized view v cannot be typed: no schema was loaded for table t."* |
 | **The name of a view**                      | In lower case, as the name of an index. *Since community-extensions `0.3.5`* a view whose name is already the name of a table is refused with HTTP 400, and the table is untouched; earlier versions deleted the table. |
 | **The names of what a view creates**        | *Since community-extensions `0.3.5`* each step of a new view, or of one created again, is named after the view and the number `SHOW MATERIALIZED VIEW STATUS` shows: `<view>_step<N>_<kind>`, the kind being `changelog`, `enriched`, `computed`, `final`, `pipeline` or `policy`. When the name of the view is too long, or holds a character Elasticsearch does not take there, these names hold its beginning and a short hash of the whole. Leave the names that begin with `<view>_step` to the view: one whose transform or index already exists and is not its own is refused with HTTP 400. A deployed view keeps the names it has. |
@@ -719,7 +742,7 @@ A **wrong** credential is not this case. Supplying a username with no password, 
 keeps failing the statement loudly — that is a fixable misconfiguration, not a missing capability,
 and hiding it behind a warning would hide the typo.
 
-A view created this way keeps `auto_refresh: unavailable` even if the cluster is later upgraded to a license that includes Watcher — re-run `CREATE OR REPLACE MATERIALIZED VIEW` with a changed definition to redeploy it with a watcher.
+A view created this way keeps `auto_refresh: unavailable` even if the cluster is later upgraded to a license that includes Watcher — drop it and create it again to deploy it with a watcher.
 
 **Refreshing a view on a cluster without Watcher:**
 

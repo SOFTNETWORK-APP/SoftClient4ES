@@ -3,7 +3,8 @@
   "category": "Aggregate",
   "shortDescription": "Aggregate values into an array",
   "syntax": [
-    "ARRAY_AGG(column) OVER ([PARTITION BY partition_expr, ...]  [ORDER BY order_expr [ASC|DESC], ...])"
+    "ARRAY_AGG(column)",
+    "ARRAY_AGG(column) OVER ([PARTITION BY partition_expr, ...] [ORDER BY order_expr [ASC|DESC], ...] [LIMIT n])"
   ],
   "description": "Aggregate function that collects values into an array for each partition.",
   "parameters": [
@@ -19,13 +20,14 @@
   "examples": [
     {
       "title": "Collect values",
-      "description": "Collect employee names per department (sorted and limited)",
+      "description": "Collect the first 100 employee names of each department, by hire date",
       "sql": "SELECT department,\n  ARRAY_AGG(name) OVER (PARTITION BY department ORDER BY hire_date ASC LIMIT 100) AS employees\nFROM emp;"
     }
   ],
   "notes": [
-    "Returns an array of values",
-    "Can use with window functions"
+    "Returns an array of values, per partition, per GROUP BY group, or over the whole result",
+    "Without LIMIT n it answers every value (since 0.26.0), and fails when a partition or a group holds more values than the index's index.max_inner_result_window (100 by default): raise that setting, or write LIMIT n",
+    "LIMIT n inside OVER answers the first n values; n runs from 1 to the same setting. The statement's own LIMIT limits the rows, never the list"
   ],
   "seeAlso": ["COUNT", "FIRST_VALUE"],
   "aliases": []

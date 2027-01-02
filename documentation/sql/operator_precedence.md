@@ -437,14 +437,14 @@ WHERE name NOT LIKE '%discontinued%';
 
 **RLIKE (Regular Expression):**
 ```sql
--- Regex pattern matching
+-- Regex pattern matching (the pattern covers the whole value)
 SELECT * FROM products
-WHERE name RLIKE '^[A-Z].*Pro$';
+WHERE name RLIKE '[A-Z].*Pro';
 
 -- With OR
 SELECT * FROM products
-WHERE name RLIKE 'iPhone|iPad' OR category = 'Apple';
--- Evaluated as: (name RLIKE 'iPhone|iPad') OR (category = 'Apple')
+WHERE name RLIKE '(iPhone|iPad).*' OR category = 'Apple';
+-- Evaluated as: (name RLIKE '(iPhone|iPad).*') OR (category = 'Apple')
 ```
 
 **Mixed with AND:**

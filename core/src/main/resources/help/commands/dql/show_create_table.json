@@ -15,7 +15,7 @@
     }
   ],
   "notes": [
-    "Useful for documentation or replication",
+    "The statement is a CREATE OR REPLACE: run on the same cluster, it empties the table",
     "Includes all columns, constraints, and options"
   ],
   "limitations": [],

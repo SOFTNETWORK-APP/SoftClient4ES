@@ -45,7 +45,8 @@
   "notes": [
     "Conditions are evaluated in order, first match wins",
     "ELSE is optional - returns NULL if no match and no ELSE",
-    "All result expressions must be compatible types"
+    "All result expressions must be compatible types",
+    "In a simple CASE a NULL matches no value, not even a NULL one (since 0.26.0): test it with CASE WHEN x IS NULL THEN ... END"
   ],
   "seeAlso": ["COALESCE", "NULLIF"],
   "aliases": []

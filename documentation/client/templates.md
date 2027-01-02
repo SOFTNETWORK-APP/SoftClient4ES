@@ -1598,4 +1598,4 @@ class TemplateApiSpec extends AnyFlatSpec with Matchers {
 
 ---
 
-[Back to index](README.md) | [Next: Component Templates](component-templates.md)
+[Back to index](README.md)

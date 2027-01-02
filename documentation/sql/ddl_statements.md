@@ -355,6 +355,8 @@ CREATE TABLE users (
   CREATE TABLE users2 (id KEYWORD, name VARCHAR, PRIMARY KEY (id));
   INSERT INTO users2 SELECT id, name FROM users;
   ```
+- While a client of `0.25.0` and one of `0.26.0` write to the same table, a new key holding `"`, `\` or a
+  control character can still be stored twice: upgrade them together.
 - A pipeline that writes another `_id`, or that writes a key column (`LOWERCASE` on `id`, a
   `DEFAULT` or a `SCRIPT AS` declared on it), decides under which `_id` an `INSERT` stores its row:
   `ON CONFLICT DO UPDATE` then writes the key's text as it was sent, as before.
@@ -409,26 +411,26 @@ PARTITION BY birthdate (MONTH);
 
 ### Table Options (index settings)
 
-Index settings are declared with a table-level `OPTIONS (…)` clause after the column list:
+Index settings are declared in the `settings` entry of a table-level `OPTIONS (…)` clause, after the
+column list:
 
 ```sql
 CREATE TABLE users (
   id INT,
   name VARCHAR,
   PRIMARY KEY (id)
-) OPTIONS (number_of_shards = 1, number_of_replicas = 0);
+) OPTIONS (settings = (number_of_shards = 1, number_of_replicas = 0));
 ```
 
-Any index setting can be passed — for example `default_pipeline` to route inserts through a
-custom ingest pipeline (see [Using Enrich Policies in Pipelines](#using-enrich-policies-in-pipelines)):
+Any index setting can be given there. `OPTIONS` also takes `mappings = (…)` (`dynamic = false`, for
+example) and `aliases = (…)`. A setting written outside `settings` (`OPTIONS (number_of_shards = 1)`)
+is not applied.
 
-```sql
-CREATE TABLE events (
-  id INT,
-  user_id KEYWORD,
-  PRIMARY KEY (id)
-) OPTIONS (default_pipeline = 'events_enriched');
-```
+To run a processor of your own on the rows of a table, add it to the table's pipeline
+(`users_ddl_default_pipeline`) with `ALTER PIPELINE`, as in
+[Using Enrich Policies in Pipelines](#using-enrich-policies-in-pipelines). Do not name a pipeline of
+yours in `settings = (default_pipeline = '…')`: `CREATE TABLE` writes the table's own pipeline under
+that name, in its place.
 
 > ⚠️ `OPTIONS`, not `WITH` — `WITH (…)` belongs to `CREATE MATERIALIZED VIEW`. A
 > `CREATE TABLE … WITH (…)` is rejected by the parser (the whole statement must parse).
@@ -471,11 +473,12 @@ The gateway:
 >
 > A `CREATE OR REPLACE` may select from the table it replaces (*since `0.26.0`*), by its name, by an
 > index pattern that matches it or in a `WHERE` subquery: `CREATE OR REPLACE TABLE t AS SELECT id,
-> v + 1 AS v FROM t` stores the rows of `t` transformed. It is refused (*"CREATE TABLE t cannot
-> select from itself."*) in a `JOIN`, when the rows go to partitions, and where `t` would be deleted
-> before its rows are written (see [Replacing a table](#replacing-a-table)): below Elasticsearch 7.7,
-> when the pattern matches every index (`*`). So is a `CREATE TABLE t AS SELECT … FROM t` that
-> creates `t`.
+> v + 1 AS v FROM t` stores the rows of `t` transformed. So may a `JOIN` the relational engine runs:
+> it reads its rows before `t` is deleted. The statement is refused (*"CREATE TABLE t cannot select
+> from itself."*) in a `JOIN` without that engine, when the rows go to partitions, and where `t` would
+> be deleted before its rows are written (see [Replacing a table](#replacing-a-table)) and, below
+> Elasticsearch 7.7, when the pattern matches every index (`*`). So is a `CREATE TABLE t AS SELECT …
+> FROM t` that creates `t`.
 >
 > The table inherits the source's `PRIMARY KEY` when that key tells every row of the query from the
 > others: the query reads one index and selects all the key's columns, each as itself (`SELECT b AS a`
@@ -516,6 +519,11 @@ would not let the user create it again or write into it: the statement is refuse
 - **Every row, or none.** A row Elasticsearch refuses fails the statement: *"CREATE OR REPLACE TABLE
   t AS SELECT: Elasticsearch refused 3 of 1000 rows (first: …). Index 't' is unchanged."* Earlier
   versions answered a success with `rejected: 3`.
+- **A query the relational engine runs** (a `JOIN` between two indices, a derived table, a correlated
+  subquery, a set operation other than `UNION ALL`, which a `CREATE TABLE … AS SELECT` refuses) gets no
+  temporary index. It runs first, and a query that fails leaves `t` as it was; then `t` is deleted,
+  created again and filled, and an error while its rows are written leaves it with the rows written
+  before the error. A statement that reads `t` cannot be run again then: copy `t` first.
 - **Readers** see the old rows until the new ones take their place, then no table for the time
   Elasticsearch needs to delete `t` and put the new index under its name: well under a second,
   whatever the number of rows, on a node with disk to spare. Above the
@@ -739,7 +747,8 @@ column is not rewritten. Every `ALTER TABLE` derives each computed column's scri
 SQL expression the table stores, so a column also follows a change of its own `format` (`ALTER
 COLUMN … SET OPTIONS (format = …)`, `ALTER COLUMN … DROP OPTION format`). Documents indexed before
 keep the value they were stored with: reindex them. For a table written by `INSERT … SELECT` or
-`CREATE TABLE … AS SELECT`, run the write again; for a materialized view, `CREATE OR REPLACE` it.
+`CREATE TABLE … AS SELECT`, run the write again; for a materialized view, drop it and create it
+again (a `CREATE OR REPLACE` with the same `SELECT` changes nothing).
 
 > An operand must name a column the table declares, and must have a type the function can take.
 > `CREATE TABLE t (c INTEGER SCRIPT AS (YEAR(nosuch)))` and
@@ -776,7 +785,8 @@ spelling as that day, and a date-time spelling (which Elasticsearch accepts into
 of the instant it spells. `CURRENT_DATE`, `CURRENT_TIMESTAMP`, `NOW` and `TODAY` are the ingest time
 of the document.
 
-> A document that does not carry the source field leaves the computed column absent, as before.
+> A document that does not carry the source field leaves the computed column absent, unless the
+> expression answers a value for `NULL` (`COALESCE(YEAR(created), 0)` stores `0`).
 
 > Before `0.23.0` these functions failed at ingest and the column was silently missing from the
 > stored document. If a table was created on an earlier version, re-run its `CREATE TABLE` (or
@@ -918,7 +928,7 @@ Type changes fall into two categories:
 - **Convertible types** (`SQLTypeUtils.canConvert(from, to) = true`)  
 	The change is allowed but requires a full **reindex** of the underlying data.  
 	The Gateway automatically performs the reindex operation through a temporary index. The table's index is re-created with its aliases; the temporary index never carries one. The index and its aliases are absent from the deletion of the index to its re-creation, and read part of the documents during the copy back.  
-	A migration is refused before it starts when the new mapping disables or filters `_source`, or the index's own `_source` is filtered: a reindex copies each document only through its `_source`. The error ends with `Index '<table>' is unchanged.` A table holding no document is migrated all the same.  
+	A migration is refused before it starts (*since `0.26.0`*) when the new mapping disables or filters `_source`, or the index's own `_source` is filtered: a reindex copies each document only through its `_source`. The error ends with `Index '<table>' is unchanged.` A table holding no document is migrated all the same.  
 	If the reindex fails, the statement fails with the cause and says where the documents are: `Index '<table>' is unchanged.` (the failure came before the table's index was deleted), `Index '<table>' was restored with its documents.` (it came after; the index is re-created with its definition, aliases included), or `Index '<table>' could not be restored: …; its documents are kept in index '<table>~tmp~…'.` (the restore failed too; copy them back once the cause is fixed). The rollback never deletes the last copy of the documents. A reindex copies the documents as they are when it starts: pause the writes to the table while it runs.  
 	These changes are classified as `UnsafeReindex`.
 
@@ -926,7 +936,9 @@ Type changes fall into two categories:
 	The change is **not allowed** and the `ALTER TABLE` statement fails.  
 	These changes are classified as `Impossible`.
 
-This is the only case where an `ALTER TABLE` operation can be rejected for safety reasons.  
+`DROP COLUMN` and `RENAME COLUMN` reindex the table in the same way, and so does an option, a mapping or a setting the gateway does not know how to change in place (`default_pipeline` and `final_pipeline` included).
+
+Apart from a migration that would lose documents (above), this is the only case where an `ALTER TABLE` operation can be rejected for safety reasons.  
 All other ALTER operations (adding/dropping columns, renaming, modifying options, modifying nested fields, etc.) are allowed.
 
 #### Declaring an existing field a list
@@ -998,10 +1010,12 @@ For a user who may not read the mapping (see
 DROP TABLE IF EXISTS users;
 ```
 
-Deletes:
+Deletes the table's index and its documents.
 
-- index (non-partitioned)
-- template (partitioned)
+It does not delete a table created with `PARTITION BY`: the statement answers a 404, or with `IF EXISTS`
+a success that deletes nothing (see
+[known limitations](known_limitations.md#a-table-created-with-partition-by-is-not-reached-by-its-name)).
+Delete its template and its partitions with the Elasticsearch API.
 
 ---
 
@@ -1016,7 +1030,6 @@ Deletes all documents while keeping:
 - mapping
 - settings
 - pipeline
-- template (if any)
 
 ---
 
@@ -1078,7 +1091,7 @@ Watchers provide scheduled monitoring and alerting on Elasticsearch data.
 A watcher consists of:
 
 - **Trigger** — scheduling (cron or interval)
-- **Input** — data source (search, simple, HTTP, chain, or none)
+- **Input** — data source (search, simple, HTTP or chain)
 - **Condition** — evaluation logic (always, never, compare, script)
 - **Actions** — what to do when condition is met (logging, webhook)
 
@@ -1164,13 +1177,17 @@ AT SCHEDULE '0 0 9 * * ?'
 
 Inputs define the data source for the watcher.
 
-#### No Input
+A watcher needs an input: on Elasticsearch 8, a statement without one fails. For a watcher that reads no
+data, give a static payload:
 
 ```sql
-WITH NO INPUT
+CREATE WATCHER heartbeat AS
+  EVERY 1 HOUR
+  WITH INPUT (source = "heartbeat")
+  ALWAYS DO
+  beat LOG "The watcher runs" AT INFO
+END
 ```
-
-No data is loaded. The watcher executes with an empty payload.
 
 ---
 
@@ -1220,6 +1237,9 @@ FROM my_index WITHIN 2 MINUTES
 ```sql
 FROM logs-*, metrics-* WHERE level = 'ERROR' WITHIN 5 MINUTES
 ```
+
+The `WHERE` compares a `VARCHAR` by its words, not by its whole value as a query does (see
+[Known limitations](known_limitations.md#types-and-values)): filter on a `KEYWORD`.
 
 > **`JOIN` is not supported in a search input.** A watcher input maps to a single Elasticsearch
 > `search` request over a list of indices — there is no join engine behind it. A `FROM` clause
@@ -1306,7 +1326,7 @@ WITH INPUT GET PROTOCOL https HOST "api.example.com" PORT 443 PATH "/data"
 
 | Component         | Required  | Description                                         |
 |-------------------|-----------|-----------------------------------------------------|
-| `method`          | ✔         | HTTP method: `GET`, `POST`, `PUT`, `DELETE`, `HEAD` |
+| `method`          | ✔         | HTTP method: `GET`, `POST`, `PUT`, `DELETE`         |
 | URL or `PROTOCOL` | ✔         | Either full URL string or protocol (`http`/`https`) |
 | `HOST`            | ✔*        | Hostname (required if using decomposed format)      |
 | `PORT`            | ✖         | Port number (default: 80 for http, 443 for https)   |
@@ -1316,7 +1336,7 @@ WITH INPUT GET PROTOCOL https HOST "api.example.com" PORT 443 PATH "/data"
 | `BODY`            | ✖         | Request body (quoted string)                        |
 | `TIMEOUT`         | ✖         | Connection and read timeouts                        |
 
-> ⚠️ **Note:** Only `HEAD`, `GET`, `POST`, `PUT`, and `DELETE` methods are supported by Elasticsearch.
+> ⚠️ **Note:** Any other method, `HEAD` included, is refused.
 
 **Generates:**
 
@@ -1508,7 +1528,7 @@ Actions define what happens when the condition is met.
 #### Logging Action
 
 ```sql
-action_name [AS] LOG "message" [AT level] [FOREACH "path"] [LIMIT n]
+action_name [AS] LOG "message" [AT level] [FOREACH "path" LIMIT n]
 ```
 
 | Component | Required | Description |
@@ -1516,7 +1536,7 @@ action_name [AS] LOG "message" [AT level] [FOREACH "path"] [LIMIT n]
 | Message | ✔ | Log message (supports Mustache templates) |
 | `AT level` | ✖ | Log level: `DEBUG`, `INFO`, `WARN`, `ERROR` (default: `INFO`) |
 | `FOREACH` | ✖ | Path to iterate over |
-| `LIMIT` | ✖ | Maximum iterations (default: 100) |
+| `LIMIT` | ✔* | Maximum iterations (required with `FOREACH`) |
 
 **Example:**
 
@@ -1550,7 +1570,7 @@ Webhook requests can be defined in **two ways**, similar to HTTP inputs:
 ##### Option 1: Full URL String
 
 ```sql
-action_name [AS] WEBHOOK method "full_url" [HEADERS (...)] [BODY "body"] [TIMEOUT (...)] [FOREACH "path"] [LIMIT n]
+action_name [AS] WEBHOOK method "full_url" [HEADERS (...)] [BODY "body"] [TIMEOUT (...)] [FOREACH "path" LIMIT n]
 ```
 
 **Example:**
@@ -1565,7 +1585,7 @@ webhook_action WEBHOOK POST "https://api.example.com:443/alert?source={{ctx.watc
 ##### Option 2: Decomposed URL Components
 
 ```sql
-action_name [AS] WEBHOOK method PROTOCOL protocol HOST "hostname" [PORT port] [PATH "path"] [PARAMS (...)] [HEADERS (...)] [BODY "body"] [TIMEOUT (...)] [FOREACH "path"] [LIMIT n]
+action_name [AS] WEBHOOK method PROTOCOL protocol HOST "hostname" [PORT port] [PATH "path"] [PARAMS (...)] [HEADERS (...)] [BODY "body"] [TIMEOUT (...)] [FOREACH "path" LIMIT n]
 ```
 
 **Example:**
@@ -1580,7 +1600,7 @@ webhook_action WEBHOOK POST PROTOCOL https HOST "api.example.com" PORT 443 PATH 
 
 | Component         | Required  | Description                                         |
 |-------------------|-----------|-----------------------------------------------------|
-| Method            | ✔         | HTTP method: `GET`, `POST`, `PUT`, `DELETE`, `HEAD` |
+| Method            | ✔         | HTTP method: `GET`, `POST`, `PUT`, `DELETE`         |
 | URL or `PROTOCOL` | ✔         | Either full URL string or protocol                  |
 | `HOST`            | ✔*        | Hostname (required if using decomposed format)      |
 | `PORT`            | ✖         | Port number                                         |
@@ -1590,9 +1610,9 @@ webhook_action WEBHOOK POST PROTOCOL https HOST "api.example.com" PORT 443 PATH 
 | `BODY`            | ✖         | Request body (quoted string, supports Mustache)     |
 | `TIMEOUT`         | ✖         | Connection and read timeouts                        |
 | `FOREACH`         | ✖         | Path to iterate over                                |
-| `LIMIT`           | ✖         | Maximum iterations (default: 100)                   |
+| `LIMIT`           | ✔*        | Maximum iterations (required with `FOREACH`)        |
 
-> ⚠️ **Note:** Only `HEAD`, `GET`, `POST`, `PUT`, and `DELETE` methods are supported by Elasticsearch.
+> ⚠️ **Note:** Any other method, `HEAD` included, is refused.
 
 **Generates:**
 
@@ -1746,6 +1766,9 @@ CREATE [OR REPLACE] ENRICH POLICY policy_name
 | `ON`          | ✔         | Field used to match documents               |
 | `ENRICH`      | ✔         | Fields to add from the source index         |
 | `WHERE`       | ✖         | Filter criteria for source documents        |
+
+The `WHERE` of a policy compares a `VARCHAR` by its words, not by its whole value as a query does (see
+[Known limitations](known_limitations.md#types-and-values)): filter on a `KEYWORD`.
 
 ---
 
@@ -1968,7 +1991,7 @@ CREATE TABLE users (
   PRIMARY KEY (user_id)
 );
 
-INSERT INTO users VALUES 
+INSERT INTO users (user_id, name, email, department) VALUES 
   ('U001', 'Alice Smith', 'alice@example.com', 'Engineering'),
   ('U002', 'Bob Jones', 'bob@example.com', 'Marketing');
 ```
@@ -1988,22 +2011,7 @@ CREATE ENRICH POLICY user_enrichment
 EXECUTE ENRICH POLICY user_enrichment;
 ```
 
-#### 4. Create pipeline with enrich processor
-
-```sql
-CREATE PIPELINE events_enriched
-WITH PROCESSORS (
-    ENRICH (
-        policy_name = "user_enrichment",
-        field = "user_id",
-        target_field = "user",
-        max_matches = 1,
-        ignore_missing = true
-    )
-);
-```
-
-#### 5. Create table with pipeline
+#### 4. Create the table
 
 ```sql
 CREATE TABLE events (
@@ -2012,13 +2020,27 @@ CREATE TABLE events (
   event_type KEYWORD,
   timestamp TIMESTAMP,
   PRIMARY KEY (id)
-) OPTIONS (default_pipeline = 'events_enriched');
+);
+```
+
+#### 5. Add the enrich processor to the table's pipeline
+
+```sql
+ALTER PIPELINE events_ddl_default_pipeline
+    ADD PROCESSOR ENRICH (
+        policy_name = "user_enrichment",
+        field = "user_id",
+        target_field = "user",
+        max_matches = 1,
+        ignore_missing = true
+    );
 ```
 
 #### 6. Insert data
 
 ```sql
-INSERT INTO events VALUES (1, 'U001', 'login', '2025-02-05T10:00:00Z');
+INSERT INTO events (id, user_id, event_type, timestamp)
+VALUES (1, 'U001', 'login', '2025-02-05T10:00:00Z');
 ```
 
 #### Result
@@ -2094,8 +2116,7 @@ The Gateway ensures:
 - non-destructive updates
 - mapping compatibility checks
 - pipeline regeneration when needed
-- template updates for partitioned tables
-- index updates for non-partitioned tables
+- index updates for non-partitioned tables (an `ALTER TABLE` of a partitioned one answers a 404)
 
 ---
 
@@ -2146,9 +2167,8 @@ CREATE [OR REPLACE] WATCHER name AS
   EVERY n {MILLISECONDS|SECONDS|MINUTES|HOURS|DAYS|WEEKS|MONTHS|YEARS}
   | AT SCHEDULE 'cron'
   
-  -- Input (required)
-  WITH NO INPUT
-  | WITH INPUT (key = value, ...)
+  -- Input (required: on Elasticsearch 8, a statement without one fails)
+  WITH INPUT (key = value, ...)
   | FROM index [WHERE criteria] [WITHIN n unit]
   | WITH INPUT method "url" [HEADERS (...)] [BODY "..."] [TIMEOUT (...)]
   | WITH INPUT method PROTOCOL scheme HOST "host" [PORT n] [PATH "path"] [PARAMS (...)] [HEADERS (...)] [BODY "..."] [TIMEOUT (...)]
@@ -2160,14 +2180,14 @@ CREATE [OR REPLACE] WATCHER name AS
   | WHEN SCRIPT '...' USING LANG '...' WITH PARAMS (...) RETURNS TRUE DO
   
   -- Actions (at least one, AS is optional)
-  name [AS] LOG "message" [AT level] [FOREACH "path"] [LIMIT n]
-  | name [AS] WEBHOOK method "url" [HEADERS (...)] [BODY "..."] [TIMEOUT (...)] [FOREACH "path"] [LIMIT n]
-  | name [AS] WEBHOOK method PROTOCOL scheme HOST "host" [PORT n] [PATH "path"] [PARAMS (...)] [HEADERS (...)] [BODY "..."] [TIMEOUT (...)] [FOREACH "path"] [LIMIT n]
+  name [AS] LOG "message" [AT level] [FOREACH "path" LIMIT n]
+  | name [AS] WEBHOOK method "url" [HEADERS (...)] [BODY "..."] [TIMEOUT (...)] [FOREACH "path" LIMIT n]
+  | name [AS] WEBHOOK method PROTOCOL scheme HOST "host" [PORT n] [PATH "path"] [PARAMS (...)] [HEADERS (...)] [BODY "..."] [TIMEOUT (...)] [FOREACH "path" LIMIT n]
   [, ...]
 END
 ```
 
-**Supported HTTP methods:** `HEAD`, `GET`, `POST`, `PUT`, `DELETE`
+**Supported HTTP methods:** `GET`, `POST`, `PUT`, `DELETE`
 
 ### Enrich Policy Syntax Summary
 

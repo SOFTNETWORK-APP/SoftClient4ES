@@ -4,7 +4,7 @@
   "shortDescription": "Calculate the sum of values",
   "syntax": [
     "SUM(column)",
-    "SUM(column) OVER (PARTITION BY partition_expr, ...)"
+    "SUM(column) OVER ([PARTITION BY partition_expr, ...])"
   ],
   "description": "Aggregate function that calculates the sum of numeric values.",
   "parameters": [
@@ -16,7 +16,7 @@
       "defaultValue": null
     }
   ],
-  "returnType": "DOUBLE",
+  "returnType": "BIGINT over whole-number columns, DOUBLE over REAL and DOUBLE columns",
   "examples": [
     {
       "title": "Sum all values",
@@ -31,8 +31,9 @@
   ],
   "notes": [
     "NULL values are ignored",
-    "Returns NULL if all values are NULL",
-    "SUM(DISTINCT column) is refused: Elasticsearch sums every value, so DISTINCT would be ignored"
+    "Returns 0 when there is no value to sum",
+    "SUM(DISTINCT column) is refused: Elasticsearch sums every value, so DISTINCT would be ignored",
+    "As a window it answers one value per partition (the whole result's under OVER ()) on every row: no running total. An ORDER BY that would change it, a frame or a LIMIT inside OVER is refused (since 0.26.0)"
   ],
   "seeAlso": ["COUNT", "AVG", "MIN", "MAX"],
   "aliases": []

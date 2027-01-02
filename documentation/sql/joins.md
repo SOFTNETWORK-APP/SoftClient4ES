@@ -224,7 +224,7 @@ JOIN jdbc_join_dept d ON e.dept_id = d.dept_id;
 
 ### CREATE OR REPLACE TABLE … AS
 
-Real REPLACE — drops then recreates, so re-running a narrower query shrinks the table:
+Real REPLACE — the query runs first, then the table is dropped and created again with its rows, so re-running a narrower query shrinks the table. A query that fails leaves the existing table as it was; an error while the new rows are written does not: run the statement again. If it reads the table it replaces, the old rows are lost by then: copy that table first. (A statement Elasticsearch runs on its own, without a JOIN, keeps the existing table until the new one is ready: see [Replacing a table](ddl_statements.md#replacing-a-table).)
 
 ```sql
 CREATE OR REPLACE TABLE jdbc_row1_replace_ctas_target AS

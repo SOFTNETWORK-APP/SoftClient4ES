@@ -15,13 +15,17 @@ The **Scroll API** provides efficient streaming access to large result sets from
 - **Memory-efficient streaming** for large datasets
 - **Configurable batch sizes** and limits
 
-**Which rows.** `scroll` streams the rows `run` answers for the same statement. A statement with
+**Which rows.** `scroll` streams the rows `run` answers for the same statement (*since `0.26.0`*: it
+paged every statement, so one with aggregations answered one row per document, and one with a `LIMIT`
+every row). A statement with
 aggregations (a `GROUP BY` or a global aggregate), a `LIMIT` within `max_result_window` (10,000) and
-a window function with such a `LIMIT` are read by the ONE search `run` issues: no scroll context
+a window function with such a `LIMIT` are read by the search `run` issues: no scroll context
 and no PIT are opened, `maxDocuments` still bounds the stream, and every row carries one
-`ScrollMetrics` (one batch, one slice). Every other statement is paged by the strategies below; a
-`LIMIT` above `max_result_window` is paged sequentially, bounded at `offset + limit` rows. The typed
-`scrollAs` / `scrollAsUnchecked` answer the entities `searchAs` / `searchAsUnchecked` answer, and an
+`ScrollMetrics` (one batch, one slice). `run` issues a second search for the values of a window, and
+asks a `GROUP BY` with a `LIMIT` again when one answer cannot tell its first groups (see
+[GROUP BY](../sql/dql_statements.md#group-by-without-an-aggregate)). Every other statement is paged
+by the strategies below; a `LIMIT` above `max_result_window` is paged sequentially, bounded at
+`offset + limit` rows. The typed `scrollAs` / `scrollAsUnchecked` answer the entities `searchAs` / `searchAsUnchecked` answer, and an
 `INSERT ... AS SELECT` or `CREATE TABLE ... AS SELECT` stores these rows.
 
 **Dependencies:**

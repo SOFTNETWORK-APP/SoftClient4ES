@@ -37,7 +37,8 @@
     }
   ],
   "notes": [
-    "CAST is preferred for standard SQL"
+    "CAST is preferred for standard SQL",
+    "A date, a timestamp or a time converted to VARCHAR prints SQL's text, in UTC: 2025-01-06, 2025-01-06 10:30:00, 10:30:00 (since 0.26.0)"
   ],
   "seeAlso": ["CAST", "TRY_CAST"],
   "aliases": []

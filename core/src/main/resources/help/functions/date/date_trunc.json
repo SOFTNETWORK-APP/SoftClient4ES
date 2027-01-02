@@ -43,7 +43,8 @@
   ],
   "notes": [
     "Useful for grouping by time periods",
-    "WEEK truncates to Monday"
+    "WEEK truncates to Monday",
+    "Also accepted in PARTITION BY: each row joins the period its date is in, at UTC (since 0.26.0)"
   ],
   "seeAlso": ["YEAR", "MONTH", "DAY"],
   "aliases": ["DATETRUNC"]

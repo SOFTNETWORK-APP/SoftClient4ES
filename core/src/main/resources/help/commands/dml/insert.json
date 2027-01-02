@@ -3,18 +3,20 @@
   "category": "DML",
   "shortDescription": "Insert new rows into a table",
   "syntax": [
-    "INSERT INTO table_name [(column1, column2, ...)]",
+    "INSERT INTO table_name (column1, column2, ...)",
     "VALUES (value1, value2, ...) [, (value1, value2, ...), ...]",
+    "[ON CONFLICT [(column, ...)] DO UPDATE]",
     "",
     "-- Insert from SELECT:",
     "INSERT INTO table_name [(column1, column2, ...)]",
-    "SELECT ... FROM other_table"
+    "SELECT ... FROM other_table",
+    "[ON CONFLICT [(column, ...)] DO UPDATE]"
   ],
-  "description": "Insert one or more rows into an Elasticsearch index. Uses the Bulk API for efficient batch inserts. If the table has a PRIMARY KEY, duplicate keys will update existing documents (upsert behavior).",
+  "description": "Insert one or more rows into an Elasticsearch index. Uses the Bulk API for efficient batch inserts. If the table has a PRIMARY KEY, a row whose key already exists replaces the stored one; with ON CONFLICT DO UPDATE, the columns the statement gives are changed, and the others keep their value, except a column with a DEFAULT, set back to its default, and a computed column, computed from the columns given.",
   "clauses": [
     {
       "name": "column list",
-      "description": "Optional list of columns to insert. If omitted, all columns must be provided in order.",
+      "description": "The columns to write. Required with VALUES; with a SELECT, its columns are used when the list is omitted.",
       "optional": true
     },
     {
@@ -24,7 +26,7 @@
     },
     {
       "name": "SELECT",
-      "description": "Insert results from a SELECT query",
+      "description": "Insert the rows the SELECT query answers",
       "optional": false
     }
   ],
@@ -62,12 +64,16 @@
   ],
   "notes": [
     "If table has a PRIMARY KEY, it will be used as document _id",
-    "Duplicate _id will update existing document (upsert behavior)",
+    "ON CONFLICT without columns uses the PRIMARY KEY; a table without one needs them",
+    "INSERT and ON CONFLICT DO UPDATE give a key the same _id (since 0.26.0)",
+    "A NULL given to a PRIMARY KEY column is refused with a 400 naming the column (since 0.26.0)",
     "Batch inserts use the Bulk API for better performance",
     "DEFAULT values are applied by the ingest pipeline",
     "NULL values are inserted as missing fields"
   ],
-  "limitations": [],
+  "limitations": [
+    "A table created with PARTITION BY is an index template: INSERT INTO and COPY INTO answer a 404 when they name it. Write to its partitions (logs-2025-12) with another client"
+  ],
   "seeAlso": ["UPDATE", "DELETE", "COPY INTO"],
   "minVersion": null,
   "aliases": []

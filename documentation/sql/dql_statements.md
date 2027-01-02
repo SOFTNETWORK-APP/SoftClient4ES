@@ -287,7 +287,7 @@ CREATE TABLE "dest" ("c" INTEGER);
 DROP TABLE IF EXISTS `#Tableau_sid_1_Connect_Chec`;
 ALTER TABLE "dest" ALTER COLUMN "c" SET DATA TYPE BIGINT;
 DROP MATERIALIZED VIEW "mv1";
-CREATE TABLE dest (c INTEGER) OPTIONS (`number_of_shards` = 1);
+CREATE TABLE dest (c INTEGER) OPTIONS (settings = (`number_of_shards` = 1));
 ```
 
 Three details worth knowing:
@@ -416,7 +416,15 @@ The `WHERE` clause supports:
 - `BETWEEN`
 - `IS NULL`, `IS NOT NULL`
 - `LIKE`, `RLIKE` (regex)
+- `MATCH (column, ...) AGAINST ('text')` (full-text search)
 - conditions on nested fields (`profile.city`, `profile.followers`)
+
+`=`, `<>`, `IN` and `NOT IN` on a `VARCHAR` compare the whole value, as on a `KEYWORD` (*since
+`0.26.0`*; they compared its words: `label = 'nord'` found `Paris Nord`, and `label = 'Paris Nord'`
+found nothing). To find the rows whose text holds a word, write
+[`MATCH (label) AGAINST ('nord')`](functions_string.md#full-text-search-function). `LIKE`, `RLIKE`,
+`<`, `>` and `BETWEEN` still compare the words of a `VARCHAR`: see
+[Known limitations](known_limitations.md#types-and-values).
 
 > **A function in a `WHERE` predicate, and documents that do not carry the field.** A predicate that
 > applies a function to a column (`WHERE UPPER(status) = 'A'`, `WHERE ABS(amount) > 10`) is executed
@@ -436,15 +444,18 @@ The `WHERE` clause supports:
 > `LIKE` over a function produced an uncompilable script, `NOT LIKE` failed inside the engine, and
 > `IN` / `BETWEEN` over a function were sent to Elasticsearch with an empty field name and rejected.
 >
-> A predicate with **no** function is not scripted — it becomes a term/range query — and `NOT` over
+> A predicate with **no** function is not scripted — it becomes a term/range query, except that `=`,
+> `<>`, `IN` and `NOT IN` on a `VARCHAR` without a `KEYWORD` sub-field also read the value in
+> `_source` (see [its cost](ddl_statements.md#fields-for-multi-fields)) — and `NOT` over
 > it is Elasticsearch's `must_not` beside the column's `exists`, so it leaves out the documents that
 > lack the field, as SQL reads `NOT` over a `NULL`: `WHERE status <> 'A'`, `NOT IN`,
 > `NOT BETWEEN`, `NOT LIKE` and a negated `MATCH` answer the same rows as the scripted route. Use
 > `IS NULL` to keep the documents without a value.
 >
 > A **projected** function keeps its `NULL`: `SELECT UPPER(status) AS u` returns `u = NULL` for a
-> document with no `status`, and a `GROUP BY UPPER(status)` has no bucket for it. The collapse to
-> "no match" applies to a **condition**, never to a value.
+> document with no `status`, and a `GROUP BY UPPER(status)` counts it in its `NULL` group (*since
+> `0.26.0`*: it was in no group). The collapse to "no match" applies to a **condition**, never to a
+> value.
 >
 > 🔴 **`ORDER BY` over a function of a column some documents do not carry answers an error.** The
 > engine emits a null-preserving sort script; Elasticsearch then fails every shard that holds such
@@ -513,8 +524,12 @@ FROM dql_users
 WHERE age BETWEEN 20 AND 50
   AND name IN ('Alice', 'Bob', 'Chloe')
   AND name IS NOT NULL
-  AND (name LIKE 'A%' OR name RLIKE '.*o.*');
+  AND (name.raw LIKE 'A%' OR name.raw RLIKE '.*o.*');
 ```
+
+`name` is a `VARCHAR` with a `KEYWORD` sub-field, `raw`. `LIKE` and `RLIKE` are written over the
+sub-field, which holds the whole value: over `name` they compare its words in lower case, and
+`name LIKE 'A%'` finds nothing (`name LIKE 'a%'` finds Alice).
 
 ### Temporal literals against `date` columns
 
@@ -617,7 +632,7 @@ A window `PARTITION BY` over a column declared `ARRAY<X>`, or over a field of a 
 (`items.sku`, `object` or `nested` alike), is refused with a 400 that names the column:
 Elasticsearch puts a document in the partition of each of its values, where SQL partitions it by
 the whole list, so no answer would be SQL's. Partition by a scalar column, or group the elements
-with `GROUP BY` (earlier versions answered NULL windows, or counted each element apart).
+with `GROUP BY` (*since `0.26.0`*: it answered NULL windows, or counted each element apart).
 
 ## ORDER BY
 
@@ -656,8 +671,10 @@ Mapped to Elasticsearch's `sort.missing` parameter:
 When `NULLS FIRST` / `NULLS LAST` is omitted, nulls come **last**, under `ASC` and under `DESC`.
 
 On a `GROUP BY` the clause orders the groups the same way: the group of the rows with no value for a
-key, and an aggregate with no value (`ORDER BY MIN(bonus) DESC NULLS FIRST`). It is refused beside a
-window function, and over an expression that is neither a `GROUP BY` key nor an aggregate.
+key, and an aggregate with no value (`ORDER BY MIN(bonus) DESC NULLS FIRST`) (*since `0.26.0`*: it
+was refused). It is still refused beside a window function, in a materialized view, when a `GROUP BY`
+key is over an `UNNEST` element, and over an expression that is neither a `GROUP BY` key nor an
+aggregate.
 
 Different null orderings can be combined within a single query:
 
@@ -1216,11 +1233,11 @@ Standard SQL three-valued logic applies. If the inner query returns **any** `NUL
 (SELECT …)` is UNKNOWN for every row and the statement returns nothing. That is correct SQL and a
 frequent surprise — add `WHERE <col> IS NOT NULL` to the inner query when the column is nullable.
 
-> **One carve-out, and it fails the other way.** The engine detects the `NULL` by re-running the
-> inner query with an `IS NULL` filter. When the inner query carries a `GROUP BY`, that probe is a
-> grouped query too, and Elasticsearch's `terms` aggregation **drops the missing-value group** — so
-> a `NULL` in a `GROUP BY` body is invisible and `NOT IN` returns rows the rule above says it
-> should not. Filter the `NULL` out explicitly in that body rather than relying on the detection.
+> **A `GROUP BY` body follows the same rule** (*since `0.26.0`*): the rows whose key is `NULL` form a
+> group, so `x NOT IN (SELECT k … GROUP BY k)` returns nothing when one of them has no `k`. Before
+> `0.26.0` that `NULL` was not seen and the statement returned rows. One exception is left, close to
+> `search.max_buckets`: see
+> [The bound on an uncorrelated subquery](known_limitations.md#the-bound-on-an-uncorrelated-subquery).
 
 ### Correlated subqueries
 
@@ -1388,7 +1405,7 @@ against ONE document — so:
   `::`, `CONVERT` or `DATE_TRUNC` of the column itself (`CAST(items.product AS VARCHAR)`,
   `SAFE_CAST(items.quantity AS SHORT)`, `items.quantity::DOUBLE`, `items.date::DATE`) — is
   **answered**: each element's value is converted as DuckDB does (text, `TINYINT` … `BIGINT`,
-  `DOUBLE` / `REAL`, `DATE`, `TIMESTAMP`; `TRY_CAST` answers NULL where `CAST` fails). A date to a
+  `DOUBLE` / `REAL`, `DATE`, `TIMESTAMP`; `TRY_CAST` to a number answers NULL where `CAST` fails). A date to a
   number, a number to a `DATE` or `TIMESTAMP`, a text to a `DATE` / `TIMESTAMP`, a `BOOLEAN` or `TIME` target,
   a chain of functions, a conversion beside a window function and an `ORDER BY` over a conversion are
   refused. Any other function over an UNNEST column (`UPPER(items.product)`,
@@ -1472,8 +1489,9 @@ a `JOIN UNNEST`; conditions over different paths are each tested on their own pa
 is tested on the element too. A condition no single nested query can test — one that reads two
 nested paths, or a nested column beside a column of the document, or a path nested below another —
 is refused by name before any request. Before `0.24.0`, such a condition matched no document, and a
-`WHERE NESTED(…)` written without a `JOIN UNNEST` matched every document. In a materialized view's
-`WHERE`, write the `NESTED(…)` condition: the implicit form matches nothing there.
+`WHERE NESTED(…)` written without a `JOIN UNNEST` matched every document. A materialized view's `WHERE`
+reads such a condition as the query does (*since `0.26.0`* with community-extensions `0.3.5`; the view
+stored no row).
 
 ---
 
@@ -1573,7 +1591,7 @@ ORDER BY COUNT(*) DESC;
 - Since **0.24.0**, a key over a date column, or over a function of any column, groups by the key's
   own value from a single index, an index pattern or a list of indices:
   - `DATE_TRUNC(created_at, MONTH)` is one Elasticsearch `date_histogram` level with that calendar
-    interval;
+    interval (*since `0.26.0`* for `MINUTE` on Elasticsearch 8 and 9, which answered month groups);
   - a bare date column (`GROUP BY created_at`) is a `terms` level on the field: one group per
     stored value;
   - any other function of a column (`YEAR(created_at)`, `LAST_DAY(created_at)`,
@@ -1731,8 +1749,8 @@ SELECT city, COUNT(*) AS cnt FROM dql_users GROUP BY city HAVING city NOT IN ('P
   engine evaluates.
 - **An integer key compared with a number that has a fractional part** is answered as SQL answers
   it: no integer equals that number. `HAVING year = 2025.5` and `HAVING year IN (2024.5, 2025.5)`
-  keep no group, `HAVING year <> 2025.5` and `HAVING year NOT IN (2025.5)` keep every group (the
-  condition drops out), and a list holding whole numbers too keeps them alone (`HAVING year IN
+  keep no group, `HAVING year <> 2025.5` and `HAVING year NOT IN (2025.5)` keep every group but the
+  `NULL` one, and a list holding whole numbers too keeps them alone (`HAVING year IN
   (2024.5, 2025)` keeps `2025`) — whether the key is named by its column, its SELECT alias or its
   GROUP BY position. Sent as it is, Elasticsearch would round the number down and keep the group
   `2025`. A comparison the key filter cannot express (`HAVING year < 2025.5`) is refused as for any
@@ -1902,7 +1920,10 @@ GROUP BY profile.city;
   Elasticsearch `terms` size. On a multi-column `GROUP BY` it still answers at most `LIMIT`
   groups: each level is sent with that size, and the rows are cut to the `LIMIT` once they are put
   together (`GROUP BY a, b LIMIT 2` answers two rows, not two per value of `a`).
-- The `LIMIT` counts the groups the `HAVING` keeps, and the groups of the `ORDER BY` as written.
+- The `LIMIT` counts the groups the `HAVING` keeps, and the groups of the `ORDER BY` as written
+  (*since `0.26.0`*: a key beside an aggregate, a second aggregate and the aggregate order of a
+  `DATE_TRUNC` key were not followed, so other groups could come first, and a `HAVING` could answer
+  fewer groups than the `LIMIT`, or none).
   Elasticsearch applies a `HAVING` after it has cut a level to its size, and orders a group whose
   aggregate has no value as if it had an extreme one. When its answer shows that one of the first
   groups may be missing, it is asked again: for as many groups, those with no value after the
@@ -2032,12 +2053,22 @@ every row of it (*since `0.26.0`*: `OVER ()` is a window; it used to be read as 
 `FIRST_VALUE`, `LAST_VALUE`, `ARRAY_AGG` and the ranking functions keep their `ORDER BY` (and
 `ARRAY_AGG` its `LIMIT`).
 
+`PARTITION BY` takes columns, and functions of a column that the `SELECT` list returns
+(`SELECT UPPER(k) AS u, COUNT(*) OVER (PARTITION BY UPPER(k)) AS c`; *since `0.26.0`*: before, the
+function and its window read NULL): without that item Elasticsearch
+refuses the statement with a `400`. `PARTITION BY DATE_TRUNC(d, MONTH)`
+needs no such item and joins each row to the month its date is in, at UTC (*since `0.26.0`*: only a row dated
+exactly at the start of its month was answered). The rows with no value of the column are one partition,
+the `NULL` one, as in SQL (*since `0.26.0`*; before, their windows read NULL). Some partitions still read NULL, and
+some keys are refused: see [Known limitations](known_limitations.md#windows-partitions-that-read-null).
+
 In the statement's own `ORDER BY`, a window over the whole result (`ORDER BY COUNT(*) OVER ()`, or the
 alias or position of a selected one) is the same on every row and is ignored. Any other window varies
 by row (a partitioned aggregate or `FIRST_VALUE`, `LAST_VALUE`, `ARRAY_AGG`, a ranking) and cannot be
 a sort key: written in `ORDER BY` (`ORDER BY SUM(n) OVER (PARTITION BY g)`), or named by the position
 of a selected one (`ORDER BY 2`), it is refused with a `400` before any request; sorting on the alias
-of a selected one is refused by Elasticsearch, also with a `400`.
+of a selected one is refused by Elasticsearch, also with a `400`. Beside a `GROUP BY`, a ranking of the
+groups is a sort key (see [ranking windows](#row_number--rank--dense_rank-ranking-windows)).
 
 Where the order of the rows cannot be seen, such a key (the window itself or its position) is ignored
 instead, as long as there is no `LIMIT`: in the `SELECT` of `INSERT INTO … AS SELECT` and of
@@ -2071,7 +2102,9 @@ is optional — when absent, the entire result set is treated as one partition.
 
 Beside a `GROUP BY` they rank the **groups**
 (`SELECT city, COUNT(*) AS c, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM t GROUP BY city`), by
-the `GROUP BY` keys and by aggregates, returned by the `SELECT` or not. A rank counts every group,
+the `GROUP BY` keys and by aggregates, returned by the `SELECT` or not (*since `0.26.0`*: the rank was
+NULL on every row). Another key, and a rank inside an expression (`RANK() OVER (…) + 1`), are refused
+with a `400`. A rank counts every group,
 whatever the `LIMIT`, and the statement's `ORDER BY` may name it. With a `LIMIT`, only the first groups
 are read when they carry their ranks: no `PARTITION BY`, and an `ORDER BY` that starts with the rank
 (ascending) or with the keys of the `OVER` (`ORDER BY r LIMIT 10`), or none; and, over several `GROUP BY`
@@ -2139,7 +2172,9 @@ Notes:
 - `ARRAY_AGG(x)` is typed `ARRAY<x's type>` (*since `0.25.0`*; it was typed as `x`): `DESCRIBE`,
   the result schema and a `CREATE TABLE … AS SELECT` column (`_meta` `ARRAY<KEYWORD>`, mapped
   `keyword`) all read the list. Beside a scalar column in a set operation it is refused.
-- Frame clauses (`ROWS BETWEEN ...`) are not exposed; the engine uses a default frame per function semantics.
+- These functions take no frame clause (`ROWS BETWEEN ...` is a syntax error here) and read the whole
+  partition: `LAST_VALUE` answers the partition's last value on every row, where SQL's default frame
+  stops at the current row.
 
 ---
 
@@ -2240,8 +2275,8 @@ FROM dql_users;
 
 | Function                     | Description                                         |
 |------------------------------|-----------------------------------------------------|
-| `REGEXP_LIKE(str, pattern)`  | True if regex matches                               |
-| `MATCH(str) AGAINST (query)` | Full-text match (backed by ES query_string / match) |
+| `str RLIKE 'pattern'`        | True if the whole value matches, in a `WHERE`       |
+| `MATCH(str) AGAINST (query)` | Full-text match, in a `WHERE`                       |
 
 **Example:**
 
@@ -2251,8 +2286,7 @@ SELECT id,
        SUBSTRING(name.raw, 1, 2) AS name_sub,
        LOWER(name.raw) AS name_lower,
        LTRIM(name.raw) AS name_ltrim,
-       POSITION('o' IN name.raw) AS pos_o,
-       REGEXP_LIKE(name.raw, '.*o.*') AS has_o
+       POSITION('o' IN name.raw) AS pos_o
 FROM dql_users
 ORDER BY id ASC;
 ```
@@ -2512,7 +2546,8 @@ CAST(value AS TYPE)
 
 ##### TRY_CAST
 
-Returns NULL instead of failing on invalid conversion.
+Returns NULL instead of failing on invalid conversion, except to `DATE`, `TIME` or `TIMESTAMP`, where a
+text that does not convert fails the query.
 
 ```sql
 TRY_CAST('123' AS INT)
@@ -2624,7 +2659,7 @@ Even though the DQL engine is powerful, some SQL features are not (yet) supporte
 - **Since engine `0.24.0`**, non-recursive CTEs (`WITH name AS (SELECT …)`) are supported at the top of a `SELECT`, each one able to reference the CTEs declared before it — see [Common table expressions](#common-table-expressions). Still not supported: `WITH RECURSIVE`, CTE column lists (`WITH a (x, y) AS …`), a CTE body that names the CTE itself, and a `WITH` clause anywhere other than the top of a `SELECT` (not in a subquery body, CTAS, `INSERT … SELECT` or a materialized view).
 - No `GROUPING SETS`, `CUBE`, `ROLLUP`
 - No `DISTINCT ON`
-- No explicit window frame clauses (`ROWS BETWEEN ...`)
+- No running total and no explicit window frame (`SUM(n) OVER (ORDER BY id)`, `ROWS BETWEEN ...`): both are refused, see [Window Functions](#window-functions)
 
 These constraints keep the translation to Elasticsearch efficient and predictable.
 
@@ -2717,7 +2752,7 @@ default_pipeline: 'users_ddl_default_pipeline'
 
 🗺️ Mappings:
 dynamic: false
-_meta: (primary_key = ('id'), partition_by = (column = 'birthdate', granularity = 'M'), columns = (...), type = 'regular', materialized_views = ())
+_meta: (primary_key = ('id'), partition_by = (column = 'birthdate', granularity = 'M'), columns = (...), type = 'regular')
 
 
 📝 DDL:
@@ -2739,8 +2774,8 @@ CREATE OR REPLACE TABLE users (
 	PRIMARY KEY (id)
 )
 PARTITION BY birthdate (MONTH),
-OPTIONS = (
-	mappings = (dynamic = false, _meta = (primary_key = ["id"], partition_by = (column = "birthdate", granularity = "M"), columns = (...), type = "regular", materialized_views = [])),
+OPTIONS (
+	mappings = (dynamic = false, _meta = (primary_key = ["id"], partition_by = (column = "birthdate", granularity = "M"), columns = (...), type = "regular")),
 	settings = (default_pipeline = "users_ddl_default_pipeline")
 )
 ```
@@ -2773,11 +2808,17 @@ CREATE OR REPLACE TABLE users (
 	PRIMARY KEY (id)
 )
 PARTITION BY birthdate (MONTH),
-OPTIONS = (
-	mappings = (dynamic = false, _meta = (primary_key = ["id"], partition_by = (column = "birthdate", granularity = "M"), columns = (...), type = "regular", materialized_views = [])),
+OPTIONS (
+	mappings = (dynamic = false, _meta = (primary_key = ["id"], partition_by = (column = "birthdate", granularity = "M"), columns = (...), type = "regular")),
 	settings = (default_pipeline = "users_ddl_default_pipeline")
 )
 ```
+
+`columns = (...)` is shortened here: the statement holds each column's definition there. The printed
+statement is accepted by the parser. It is a `CREATE OR REPLACE`: run on the same cluster, it empties the
+table. For a table without `PARTITION BY`, its `settings` also hold what
+Elasticsearch generates for an index (`uuid`, `creation_date`, `provided_name`, `version`): remove these
+four before you run the statement, since Elasticsearch refuses to create an index with them.
 
 ## DESCRIBE TABLE
 
@@ -2952,7 +2993,7 @@ CREATE OR REPLACE PIPELINE user_pipeline WITH PROCESSORS (
 		field = "_id", 
 		value = "{{id}}", 
 		ignore_failure = false, 
-		ignore_empty_value = false)
+		ignore_empty_value = false
 	)
 )
 ```
@@ -2968,6 +3009,7 @@ SHOW CREATE PIPELINE pipeline_name;
 **Description**
 
 - Returns the full, normalized DDL statement used to create the pipeline, including all processors, options, and flags.
+- The statement is printed on one line. It is laid out below, and its scripts are shortened to `source = "..."`.
 
 **Example**
 
@@ -3016,7 +3058,7 @@ CREATE OR REPLACE PIPELINE user_pipeline WITH PROCESSORS (
 		field = "_id", 
 		value = "{{id}}", 
 		ignore_failure = false, 
-		ignore_empty_value = false)
+		ignore_empty_value = false
 	)
 )
 ```

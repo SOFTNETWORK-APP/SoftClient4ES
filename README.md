@@ -360,6 +360,8 @@ libraryDependencies += "app.softnetwork.elastic" %% "softclient4es-arrow-extensi
 libraryDependencies += "app.softnetwork.elastic" %% "softclient4es-jdbc-driver" % "0.3.6"
 ```
 
+Use these versions together, not with older ones, and rebuild a project compiled against an earlier version of the engine.
+
 ```scala
 import app.softnetwork.elastic.client._
 
@@ -382,13 +384,15 @@ val users: Source[User, NotUsed] = client.scrollAs[User](
 
 ## ✨ Key Features
 
-### 🔀 Zero-Downtime Mapping Migration
+### 🔀 Mapping Migration with Rollback
 
 Automatically migrate index mappings with rollback support:
 
 ```scala
 client.updateMapping("users", newMapping) // Handles backup, reindex, and rollback
 ```
+
+The index keeps its name and its aliases, and is missing for a moment while it is re-created. For zero downtime, migrate to a new index behind an alias.
 
 📖 **[Mapping Migration Guide](documentation/client/mappings.md)**
 
@@ -397,7 +401,7 @@ client.updateMapping("users", newMapping) // Handles backup, reindex, and rollba
 Stream millions of documents with backpressure handling:
 
 ```scala
-client.bulkFromFile("/data/products.parquet", format = Parquet, idKey = Some("id"))
+client.bulkFromFile("/data/products.parquet", format = Parquet, idKey = Some(Set("id")))
 ```
 
 Supported formats: JSON, NDJSON, Parquet, Delta Lake
@@ -418,8 +422,6 @@ client.scroll(SQLQuery("SELECT * FROM logs WHERE level = 'ERROR'"))
 ### 🔗 Akka Persistence Integration
 
 Seamlessly sync event-sourced systems with Elasticsearch.
-
-📖 **[Event Sourcing Guide](documentation/client/persistence.md)**
 
 ---
 

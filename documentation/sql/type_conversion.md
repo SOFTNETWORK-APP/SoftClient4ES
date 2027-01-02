@@ -29,7 +29,7 @@ SELECT CAST('2025-09-11' AS DATE) AS d FROM logs;
 ## Function: TRY_CAST (Alias: SAFE_CAST)
 
 **Description:**  
-Attempts to convert a value to a specified SQL type. Returns `NULL` if the conversion fails instead of raising an error. `SAFE_CAST` is accepted as an alias and normalises to `TRY_CAST`.
+Attempts to convert a value to a specified SQL type. Returns `NULL` if the conversion fails instead of raising an error, except to `DATE`, `TIME` or `TIMESTAMP`, where a text that does not convert fails the query. `SAFE_CAST` is accepted as an alias and normalises to `TRY_CAST`.
 
 **Inputs:**  
 - `value` (ANY type)  
@@ -40,7 +40,7 @@ Attempts to convert a value to a specified SQL type. Returns `NULL` if the conve
 
 **Example:**
 ```sql
-SELECT TRY_CAST('invalid-date' AS DATE) AS d FROM logs;
+SELECT TRY_CAST('not-a-number' AS INT) AS n FROM logs;
 -- Result: NULL
 ```
 
@@ -69,7 +69,7 @@ SELECT '2025-09-11'::DATE AS d, '125'::BIGINT AS b FROM logs;
 ## Behavior Notes
 
 - `CAST` (`CONVERT`) will raise errors on invalid conversions.  
-- `TRY_CAST` (`SAFE_CAST`) returns `NULL` instead of failing.  
+- `TRY_CAST` (`SAFE_CAST`) returns `NULL` instead of failing, except to `DATE`, `TIME` or `TIMESTAMP`, where a text that does not convert fails the query.  
 - `::` is syntactic sugar, easier to read in queries.  
 - Type inference relies on `baseType`, and explicit `CAST`/`TRY_CAST`/`::` updates the type context for following functions, so `'125'::BIGINT + 1` is arithmetic rather than string concatenation.  
 - *Since `0.25.0`.* A `BOOLEAN` cannot be cast to a `DATE`, a `TIME` or a `TIMESTAMP` — in a query,
@@ -84,6 +84,9 @@ SELECT '2025-09-11'::DATE AS d, '125'::BIGINT AS b FROM logs;
   `LENGTH(n)` answer (they failed the query), and over a `CASE` they read the whole `CASE`'s value.
   The same holds in a computed column (`SCRIPT AS`), whose pipeline `ALTER TABLE` re-creates (see
   [Conditional functions](functions_conditional.md)).
+- *Since `0.26.0`.* A date, a time or a timestamp converted to text, by a cast or inside a string
+  function, is SQL's text: `2025-01-06`, `10:30:00`, `2025-01-06 10:30:00` (it was
+  `2025-01-06T10:30Z`). See [String Conversions](functions_type_conversion.md#cast--convert).
 - *Since `0.25.0`.* A text that spells a number past the `DOUBLE` range (`'1e400'`, `'-1e400'`) is
   read in two ways, as `0.24.0`'s literal rule and DuckDB read it. As a quoted literal it reads as no
   number, like `'NaN'` and `'Infinity'`: `COALESCE(x, '1e400')` answers the text and

@@ -303,10 +303,10 @@ SELECT
 FROM users
 WHERE LENGTH(username) < 3;
 
--- Average length
+-- Average length per category
 SELECT 
   category,
-  ROUND(AVG(LENGTH(description)), 2) AS avg_desc_length
+  AVG(LENGTH(description)) AS avg_desc_length
 FROM products
 GROUP BY category;
 ```
@@ -330,8 +330,11 @@ SUBSTR(str, start, length)
 
 **Inputs:**
 - `str` - `VARCHAR`
-- `start` - `INT` (≥ 1, 1-based index)
-- `length` (optional) - `INT`
+- `start` - `INT` literal (≥ 1, 1-based index)
+- `length` (optional) - `INT` literal
+
+A computed `start` or `length` is a parse error, in `LEFT` and `RIGHT` too:
+`SUBSTRING(email FROM POSITION('@' IN email) + 1)` is not accepted.
 
 **Output:**
 - `VARCHAR`
@@ -362,12 +365,6 @@ SELECT SUBSTRING('hello', 1, 1) AS s;
 SELECT SUBSTRING('2025-01-10', 1, 4) AS year;
 -- Result: '2025'
 
--- Extract domain from email
-SELECT 
-  email,
-  SUBSTRING(email FROM POSITION('@' IN email) + 1) AS domain
-FROM users;
-
 -- Extract area code from phone
 SELECT 
   phone,
@@ -395,7 +392,7 @@ LEFT(str FOR length)
 
 **Inputs:**
 - `str` - `VARCHAR`
-- `length` - `INT`
+- `length` - `INT` literal
 
 **Output:**
 - `VARCHAR`
@@ -429,12 +426,6 @@ SELECT
   first_name,
   LEFT(first_name, 1) AS initial
 FROM users;
-
--- First word approximation
-SELECT 
-  title,
-  LEFT(title, POSITION(' ' IN title) - 1) AS first_word
-FROM articles;
 ```
 
 ---
@@ -451,7 +442,7 @@ RIGHT(str FOR length)
 
 **Inputs:**
 - `str` - `VARCHAR`
-- `length` - `INT` (must be ≥ 0)
+- `length` - `INT` literal (must be ≥ 0)
 
 **Output:**
 - `VARCHAR`
@@ -483,10 +474,10 @@ SELECT RIGHT('hello', 1) AS r;
 SELECT RIGHT('hello', 0) AS r;
 -- Result: ''
 
--- Extract file extension
+-- Extract a three-letter file extension and its dot
 SELECT 
   filename,
-  RIGHT(filename, LENGTH(filename) - POSITION('.' IN filename)) AS extension
+  RIGHT(filename, 4) AS extension
 FROM files;
 
 -- Extract last 4 digits
@@ -516,7 +507,8 @@ CONCAT(expr1, expr2, ...)
 ```
 
 **Inputs:**
-- `expr1, expr2, ...` - Values coercible to `VARCHAR`
+- `expr1, expr2, ...` - Values coercible to `VARCHAR`; a date or a timestamp is joined as SQL's text,
+  `2025-01-06` or `2025-01-06 10:30:00` (see [CAST](functions_type_conversion.md#cast--convert))
 
 **Output:**
 - `VARCHAR`
@@ -528,7 +520,7 @@ SELECT CONCAT('Hello', ' ', 'World') AS greeting;
 -- Result: 'Hello World'
 
 -- Concatenate names
-SELECT CONCAT(firstName, ' ', lastName) AS full FROM users;
+SELECT CONCAT(firstName, ' ', lastName) AS full_name FROM users;
 
 -- Multiple values
 SELECT CONCAT('Product: ', name, ' - Price: ', price) AS info
@@ -653,7 +645,7 @@ SELECT REVERSE('hello') AS r;
 -- Palindrome check
 SELECT 
   word,
-  word = REVERSE(word) AS is_palindrome
+  CASE WHEN word = REVERSE(word) THEN 'yes' ELSE 'no' END AS is_palindrome
 FROM words;
 
 -- Reverse for encoding
@@ -682,7 +674,7 @@ STRPOS(str, substr)
 **Inputs:**
 - `substr` - `VARCHAR` (substring to find)
 - `str` - `VARCHAR` (string to search in)
-- `start` (optional) - `INT` (1-based starting position)
+- `start` (optional) - `INT` literal (1-based starting position)
 
 **Output:**
 - `BIGINT` (returns 0 if not found)
@@ -719,12 +711,6 @@ FROM users;
 SELECT * FROM products
 WHERE POSITION('pro' IN LOWER(name)) > 0;
 
--- Extract domain from email
-SELECT 
-  email,
-  SUBSTRING(email FROM POSITION('@' IN email) + 1) AS domain
-FROM users;
-
 -- Find first space
 SELECT 
   full_name,
@@ -745,78 +731,46 @@ FROM logs;
 
 #### REGEXP_LIKE / REGEXP
 
-Returns `TRUE` if the input string matches the regular expression pattern.
+Not available: `REGEXP_LIKE(string, pattern)`, `REGEXP_LIKE(string, pattern, flags)` and
+`REGEXP(string, pattern)` are parsed, but Elasticsearch refuses the script they become, so the query
+fails.
 
-**Syntax:**
-```sql
-REGEXP_LIKE(string, pattern)
-REGEXP_LIKE(string, pattern, match_param)
-REGEXP(string, pattern)
-```
+Use the [`RLIKE` operator](operators.md#operator-rlike) in the `WHERE` clause. The pattern is compared
+with the **whole value**:
 
-**Inputs:**
-- `string` - `VARCHAR` (input string to test)
-- `pattern` - `VARCHAR` (regular expression pattern)
-- `match_param` (optional) - `VARCHAR` (matching behavior control)
-  - `'i'` - Case-insensitive match
-  - `'c'` - Case-sensitive match (default)
-  - `'m'` - Multi-line mode
-  - `'n'` - Allows `.` to match newline characters
-
-**Output:**
-- `BOOLEAN`
+- write `.*` where the value may hold something before or after the match; `^` and `$` are not anchors
+- there are no flags: write both cases (`[Ee]rror`)
+- use a `KEYWORD` column: over a `VARCHAR`, the pattern is compared with each word
 
 **Examples:**
 ```sql
--- Case-sensitive match (default)
-SELECT REGEXP_LIKE('Hello', 'HEL');
--- Result: false
-
--- Case-insensitive match
-SELECT REGEXP_LIKE('Hello', 'HEL', 'i');
--- Result: true
-
--- Multi-line mode
-SELECT REGEXP_LIKE('abc\nxyz', '^xyz', 'm');
--- Result: true
-
--- Using REGEXP alias
-SELECT REGEXP('test@example.com', '^[a-z]+@[a-z]+\\.com$', 'i');
--- Result: true
-
--- Match email pattern
+-- Match email pattern: an @ is a special character of these patterns, escape it
 SELECT * FROM users
-WHERE REGEXP_LIKE(email, '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Z]{2,}$', 'i');
+WHERE email RLIKE '[^@ ]+\\@[^@ ]+\\.[a-z]{2,}';
 
 -- Match phone pattern
 SELECT * FROM contacts
-WHERE REGEXP_LIKE(phone, '^\\d{3}-\\d{3}-\\d{4}$');
+WHERE phone RLIKE '[0-9]{3}-[0-9]{3}-[0-9]{4}';
 
 -- Match alphanumeric
 SELECT * FROM products
-WHERE REGEXP_LIKE(sku, '^[A-Z]{3}[0-9]{4}$');
+WHERE sku RLIKE '[A-Z]{3}[0-9]{4}';
 
 -- Match URL pattern
 SELECT * FROM links
-WHERE REGEXP_LIKE(url, '^https?://[a-z0-9.-]+\\.[a-z]{2,}', 'i');
+WHERE url RLIKE 'https?://[a-z0-9.]+\\.[a-z]{2,}.*';
 
--- Find specific words
-SELECT * FROM articles
-WHERE REGEXP_LIKE(content, '\\b(elasticsearch|kibana|logstash)\\b', 'i');
+-- Validate format: the rows whose zip code is not one
+SELECT customer_id, zip_code FROM customers
+WHERE zip_code NOT RLIKE '[0-9]{5}(-[0-9]{4})?';
 
--- Validate format
-SELECT 
-  customer_id,
-  REGEXP_LIKE(zip_code, '^\\d{5}(-\\d{4})?$') AS valid_zip
-FROM customers;
-
--- Pattern matching with alternation
+-- Pattern matching with alternation, in either case
 SELECT * FROM logs
-WHERE REGEXP_LIKE(message, 'error|warning|critical', 'i');
+WHERE message RLIKE '.*([Ee]rror|[Ww]arning|[Cc]ritical).*';
 
 -- Match beginning and end
 SELECT * FROM products
-WHERE REGEXP_LIKE(name, '^iPhone.*Pro$', 'i');
+WHERE name RLIKE 'iPhone.*Pro';
 ```
 
 ---
@@ -834,11 +788,13 @@ MATCH(field1, field2, ...) AGAINST (query_text)
 
 **Inputs:**
 - `field1, field2, ...` - Column names to search in (one or more fields)
-- `query_text` - `VARCHAR` (text to search for)
+- `query_text` - `VARCHAR` literal (text to search for)
 
 **Output:**
-- `BOOLEAN` (when used in WHERE clause)
-- `DOUBLE` (relevance score when used in SELECT)
+- A condition of the `WHERE` clause, `TRUE` when one of the fields holds one of the words
+
+`MATCH` is not accepted as a `SELECT` item or in `ORDER BY`, and the relevance score Elasticsearch gives a
+row cannot be read or sorted by: order the rows by a column.
 
 **Examples:**
 
@@ -868,37 +824,20 @@ SELECT * FROM documents
 WHERE MATCH(title, abstract, content, keywords) AGAINST ('machine learning');
 ```
 
-**With Relevance Score:**
-```sql
--- Get relevance score in results
-SELECT 
-  title,
-  author,
-  MATCH(title, content) AGAINST ('elasticsearch') AS relevance_score
-FROM articles
-WHERE MATCH(title, content) AGAINST ('elasticsearch')
-ORDER BY relevance_score DESC;
-
--- Score from multiple fields
-SELECT 
-  product_id,
-  name,
-  MATCH(name, description) AGAINST ('laptop') AS score
-FROM products
-WHERE MATCH(name, description) AGAINST ('laptop')
-ORDER BY score DESC
-LIMIT 20;
-```
-
 **Multi-Term Search:**
 ```sql
--- Search for multiple terms (any can match)
+-- Search for multiple terms (any can match, in any order: there is no phrase search)
 SELECT * FROM articles
 WHERE MATCH(content) AGAINST ('elasticsearch kibana logstash');
 
 -- Multiple terms across multiple fields
 SELECT * FROM products
 WHERE MATCH(name, description) AGAINST ('wireless bluetooth speaker');
+
+-- Every term required: one MATCH per term
+SELECT * FROM articles
+WHERE MATCH(content) AGAINST ('machine')
+  AND MATCH(content) AGAINST ('learning');
 
 -- Natural language query
 SELECT * FROM documents
@@ -909,89 +848,48 @@ WHERE MATCH(content) AGAINST ('how to use elasticsearch for search');
 
 **1. E-commerce Product Search:**
 ```sql
--- Search products across multiple fields
+-- Search products across multiple fields, the cheapest first
 SELECT 
   product_id,
   name,
-  price,
-  MATCH(name, description, category) AGAINST ('wireless headphones') AS relevance
+  price
 FROM products
 WHERE MATCH(name, description, category) AGAINST ('wireless headphones')
   AND price BETWEEN 50 AND 200
   AND in_stock = true
-ORDER BY relevance DESC
+ORDER BY price
 LIMIT 20;
 ```
 
 **2. Blog Article Search:**
 ```sql
--- Search articles with scoring
+-- Search articles of the last year, the latest first
 SELECT 
   article_id,
   title,
   author,
-  published_date,
-  MATCH(title, content, tags) AGAINST ('elasticsearch tutorial') AS score
+  published_date
 FROM articles
 WHERE MATCH(title, content, tags) AGAINST ('elasticsearch tutorial')
   AND status = 'published'
   AND published_date >= DATE_SUB(CURRENT_DATE, INTERVAL 1 YEAR)
-ORDER BY score DESC, published_date DESC
+ORDER BY published_date DESC
 LIMIT 10;
 ```
 
-**3. Documentation Search:**
-```sql
--- Search documentation
-SELECT 
-  doc_id,
-  title,
-  section,
-  MATCH(title, content) AGAINST ('query syntax') AS relevance
-FROM documentation
-WHERE MATCH(title, content) AGAINST ('query syntax')
-ORDER BY relevance DESC;
-```
-
-**4. User Search:**
+**3. User Search:**
 ```sql
 -- Search users by name, email, bio
 SELECT 
   user_id,
   username,
-  email,
-  MATCH(username, email, bio) AGAINST ('john developer') AS score
+  email
 FROM users
 WHERE MATCH(username, email, bio) AGAINST ('john developer')
-ORDER BY score DESC
 LIMIT 10;
 ```
 
-**5. Multi-Field with Weighted Scoring:**
-```sql
--- Boost title matches more than content matches
-SELECT 
-  article_id,
-  title,
-  (MATCH(title) AGAINST ('elasticsearch') * 3 + 
-   MATCH(content) AGAINST ('elasticsearch') * 1) AS weighted_score
-FROM articles
-WHERE MATCH(title, content) AGAINST ('elasticsearch')
-ORDER BY weighted_score DESC;
-
--- Different weights for different fields
-SELECT 
-  product_id,
-  name,
-  (MATCH(name) AGAINST ('laptop gaming') * 5 +
-   MATCH(description) AGAINST ('laptop gaming') * 2 +
-   MATCH(tags) AGAINST ('laptop gaming') * 1) AS total_score
-FROM products
-WHERE MATCH(name, description, tags) AGAINST ('laptop gaming')
-ORDER BY total_score DESC;
-```
-
-**6. Search with Filters:**
+**4. Search with Filters:**
 ```sql
 -- Full-text search combined with exact filters
 SELECT * FROM products
@@ -1000,51 +898,33 @@ WHERE MATCH(name, description) AGAINST ('laptop gaming')
   AND price <= 2000
   AND rating >= 4.0
   AND in_stock = true
-ORDER BY MATCH(name, description) AGAINST ('laptop gaming') DESC;
+ORDER BY rating DESC;
 ```
 
-**7. Search Across All Text Fields:**
+**5. Search with Pagination:**
 ```sql
--- Comprehensive search
-SELECT 
-  id,
-  title,
-  MATCH(title, subtitle, description, content, tags, author, category) 
-    AGAINST ('data science python') AS score
-FROM articles
-WHERE MATCH(title, subtitle, description, content, tags, author, category) 
-    AGAINST ('data science python')
-  AND published = true
-ORDER BY score DESC
-LIMIT 50;
-```
-
-**8. Search with Pagination:**
-```sql
--- Paginated search results
+-- First page
 SELECT 
   product_id,
   name,
-  description,
-  MATCH(name, description) AGAINST ('smartphone') AS relevance
+  description
 FROM products
 WHERE MATCH(name, description) AGAINST ('smartphone')
-ORDER BY relevance DESC
-LIMIT 20 OFFSET 0;  -- First page
+ORDER BY product_id
+LIMIT 20 OFFSET 0;
 
 -- Second page
 SELECT 
   product_id,
   name,
-  description,
-  MATCH(name, description) AGAINST ('smartphone') AS relevance
+  description
 FROM products
 WHERE MATCH(name, description) AGAINST ('smartphone')
-ORDER BY relevance DESC
-LIMIT 20 OFFSET 20;  -- Second page
+ORDER BY product_id
+LIMIT 20 OFFSET 20;
 ```
 
-**9. Search with Multiple Conditions:**
+**6. Search with Multiple Conditions:**
 ```sql
 -- Combine multiple searches
 SELECT * FROM articles
@@ -1052,19 +932,9 @@ WHERE (MATCH(title) AGAINST ('elasticsearch')
    OR MATCH(content) AGAINST ('elasticsearch'))
   AND author = 'John Doe'
   AND published_date >= '2024-01-01';
-
--- Search in different field combinations
-SELECT 
-  doc_id,
-  title,
-  MATCH(title, tags) AGAINST ('tutorial') AS title_tag_score,
-  MATCH(content) AGAINST ('tutorial') AS content_score
-FROM documentation
-WHERE MATCH(title, tags, content) AGAINST ('tutorial')
-ORDER BY (title_tag_score * 2 + content_score) DESC;
 ```
 
-**10. Search with Aggregations:**
+**7. Search with Aggregations:**
 ```sql
 -- Count results by category
 SELECT 
@@ -1074,33 +944,9 @@ FROM products
 WHERE MATCH(name, description) AGAINST ('wireless')
 GROUP BY category
 ORDER BY result_count DESC;
-
--- Average relevance score by category
-SELECT 
-  category,
-  AVG(MATCH(name, description) AGAINST ('laptop')) AS avg_relevance,
-  COUNT(*) AS product_count
-FROM products
-WHERE MATCH(name, description) AGAINST ('laptop')
-GROUP BY category
-ORDER BY avg_relevance DESC;
 ```
 
-**11. Search with Date Ranges:**
-```sql
--- Recent articles matching search
-SELECT 
-  article_id,
-  title,
-  published_date,
-  MATCH(title, content) AGAINST ('machine learning') AS score
-FROM articles
-WHERE MATCH(title, content) AGAINST ('machine learning')
-  AND published_date >= DATE_SUB(CURRENT_DATE, INTERVAL 3 MONTH)
-ORDER BY score DESC, published_date DESC;
-```
-
-**12. Case-Insensitive Search (Automatic):**
+**8. Case-Insensitive Search (Automatic over a `VARCHAR`):**
 ```sql
 -- Full-text search is automatically case-insensitive
 SELECT * FROM products
@@ -1110,28 +956,15 @@ SELECT * FROM articles
 WHERE MATCH(title) AGAINST ('ELASTICSEARCH');  -- Matches 'elasticsearch', 'Elasticsearch', etc.
 ```
 
-**13. Phrase Search:**
-```sql
--- Search for phrases
-SELECT * FROM articles
-WHERE MATCH(content) AGAINST ('machine learning algorithms');
-
--- Multi-word product search
-SELECT * FROM products
-WHERE MATCH(name, description) AGAINST ('wireless bluetooth headphones');
-```
-
-**14. Search with NULL Handling:**
+**9. Search with NULL Handling:**
 ```sql
 -- MATCH handles NULL fields gracefully
 SELECT 
   product_id,
   name,
-  description,
-  MATCH(name, description, notes) AGAINST ('laptop') AS score
+  description
 FROM products
-WHERE MATCH(name, description, notes) AGAINST ('laptop')
-ORDER BY score DESC;
+WHERE MATCH(name, description, notes) AGAINST ('laptop');
 -- Works even if 'notes' is NULL for some records
 ```
 
@@ -1147,13 +980,7 @@ WHERE MATCH(title, content) AGAINST ('search query')
 -- Good: Limit results for better performance
 SELECT * FROM products
 WHERE MATCH(name, description) AGAINST ('laptop')
-ORDER BY MATCH(name, description) AGAINST ('laptop') DESC
 LIMIT 100;
-
--- Good: Use specific fields when possible
-SELECT * FROM articles
-WHERE MATCH(title) AGAINST ('elasticsearch')  -- Search only in title
-ORDER BY MATCH(title) AGAINST ('elasticsearch') DESC;
 
 -- Avoid: Don't use MATCH on non-text fields
 -- Bad: WHERE MATCH(product_id) AGAINST ('12345')
@@ -1165,18 +992,30 @@ ORDER BY MATCH(title) AGAINST ('elasticsearch') DESC;
 -- Good: MATCH(title, content, tags) AGAINST ('query')
 ```
 
+**Comparison with `=`:**
+
+On a `VARCHAR`, `=` compares the whole value (*since `0.26.0`*; it compared its words). `MATCH` is the way
+to find a word in the text:
+
+```sql
+-- The rows whose title is exactly 'elasticsearch'
+SELECT * FROM articles WHERE title = 'elasticsearch';
+
+-- The rows whose title holds the word, 'Getting started with Elasticsearch' included
+SELECT * FROM articles WHERE MATCH(title) AGAINST ('elasticsearch');
+```
+
 **Comparison with LIKE:**
 
 ```sql
--- LIKE (slower, no relevance scoring, exact substring)
+-- LIKE (slower, exact substring, over KEYWORD columns)
 SELECT * FROM articles
 WHERE title LIKE '%elasticsearch%' 
    OR content LIKE '%elasticsearch%';
 
--- MATCH AGAINST (faster, relevance scoring, full-text)
+-- MATCH AGAINST (faster, full-text)
 SELECT * FROM articles
-WHERE MATCH(title, content) AGAINST ('elasticsearch')
-ORDER BY MATCH(title, content) AGAINST ('elasticsearch') DESC;
+WHERE MATCH(title, content) AGAINST ('elasticsearch');
 ```
 
 **Common Use Cases:**
@@ -1190,54 +1029,33 @@ WHERE MATCH(name) AGAINST ('laptop');
 SELECT * FROM articles
 WHERE MATCH(title, content, tags) AGAINST ('elasticsearch tutorial');
 
--- 3. Ranked results
-SELECT 
-  title,
-  MATCH(title, content) AGAINST ('data science') AS relevance
-FROM articles
-WHERE MATCH(title, content) AGAINST ('data science')
-ORDER BY relevance DESC
-LIMIT 10;
-
--- 4. Search with filters
+-- 3. Search with filters
 SELECT * FROM products
 WHERE MATCH(name, description) AGAINST ('smartphone')
   AND price BETWEEN 200 AND 800
   AND brand = 'Samsung';
-
--- 5. Weighted multi-field search
-SELECT 
-  id,
-  title,
-  (MATCH(title) AGAINST ('python') * 3 +
-   MATCH(content) AGAINST ('python')) AS score
-FROM articles
-WHERE MATCH(title, content) AGAINST ('python')
-ORDER BY score DESC;
 ```
 
 ---
 
 ### MATCH AGAINST vs Other String Functions
 
-| Feature                   | MATCH AGAINST    | LIKE       | REGEXP_LIKE  |
+| Feature                   | MATCH AGAINST    | LIKE       | RLIKE        |
 |---------------------------|------------------|------------|--------------|
 | Full-text search          | ✅ Yes            | ❌ No       | ❌ No         |
-| Relevance scoring         | ✅ Yes            | ❌ No       | ❌ No         |
 | Multiple fields           | ✅ Yes            | ❌ No       | ❌ No         |
-| Stemming/Lemmatization    | ✅ Yes            | ❌ No       | ❌ No         |
+| Stemming/Lemmatization    | ⚠️ By analyzer   | ❌ No       | ❌ No         |
 | Performance on large text | ✅ Fast           | ❌ Slow     | ❌ Slow       |
 | Exact substring           | ⚠️ Use for words | ✅ Yes      | ✅ Yes        |
-| Case sensitivity          | ❌ Insensitive    | ⚠️ Depends | ⚠️ Optional  |
+| Case sensitivity          | ❌ Insensitive    | ⚠️ Depends | ⚠️ Depends   |
 | Natural language          | ✅ Yes            | ❌ No       | ❌ No         |
 
 **When to use MATCH AGAINST:**
 - Full-text search across documents
-- Need relevance scoring
 - Search multiple fields simultaneously
 - Natural language queries
 - Large text content
-- Need stemming/language analysis
+- Language analysis, by the analyzer of the column
 - Search engine-like functionality
 
 **When to use LIKE:**
@@ -1247,7 +1065,7 @@ ORDER BY score DESC;
 - Short strings
 - Exact character sequences
 
-**When to use REGEXP_LIKE:**
+**When to use RLIKE:**
 - Complex pattern matching
 - Need regex capabilities
 - Format validation
@@ -1264,17 +1082,10 @@ MATCH(field) AGAINST ('query')
 -- Multiple fields
 MATCH(field1, field2, field3) AGAINST ('query')
 
--- With scoring
-SELECT field, MATCH(field) AGAINST ('query') AS score
-FROM table
-WHERE MATCH(field) AGAINST ('query')
-ORDER BY score DESC;
-
 -- Combined with filters
 SELECT * FROM table
 WHERE MATCH(field1, field2) AGAINST ('query')
-  AND other_field = 'value'
-ORDER BY MATCH(field1, field2) AGAINST ('query') DESC;
+  AND other_field = 'value';
 ```
 
 ---

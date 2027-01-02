@@ -14,7 +14,7 @@
     "  [WITH (option = value, ...)]",
     "  AS select_statement"
   ],
-  "description": "Materialize the result of a SELECT into its own Elasticsearch index, kept up to date by a chain of transforms. A view over a single table generates one transform (source to view); a view with a JOIN also generates changelog transforms, an enrich policy, an ingest pipeline and an enrichment transform. Requires the Materialized Views extension (softclient4es-extensions) on the engine that executes the statement: the core parser accepts the statement, but an engine with no materialized-view extension registered rejects it at execution time with `Unsupported table DDL statement`.",
+  "description": "Materialize the result of a SELECT into its own Elasticsearch index, kept up to date by a chain of transforms. A view over a single table generates one transform (source to view), two when it computes a column; a view with a JOIN also generates changelog transforms, an enrich policy, an ingest pipeline and an enrichment transform. Requires the Materialized Views extension (softclient4es-extensions) on the engine that executes the statement: the core parser accepts the statement, but an engine with no materialized-view extension registered rejects it at execution time with `Unsupported table DDL statement`.",
   "clauses": [
     {
       "name": "IF NOT EXISTS",
@@ -23,7 +23,7 @@
     },
     {
       "name": "OR REPLACE",
-      "description": "Drop the existing view and its artifacts, then recreate them. Mutually exclusive with IF NOT EXISTS.",
+      "description": "Drop the existing view and its artifacts, then recreate them. With the same SELECT it does nothing, even when REFRESH EVERY or WITH differ: drop the view to change them. A new definition that is refused leaves the existing view in place. Mutually exclusive with IF NOT EXISTS.",
       "optional": true
     },
     {
@@ -38,7 +38,7 @@
     },
     {
       "name": "AS select_statement",
-      "description": "The SELECT that defines the view. WHERE, GROUP BY, aggregations and one JOIN are supported.",
+      "description": "The SELECT that defines the view. WHERE, GROUP BY, aggregations and JOINs are supported.",
       "optional": false
     }
   ],
@@ -75,11 +75,16 @@
     "IF NOT EXISTS and OR REPLACE cannot be combined",
     "A view name may be bare, \"double-quoted\" or `back-quoted`. A QUALIFIER behaves differently in the two spellings and the parser does not interpret it: a quoted qualifier is recorded but is NOT part of the name, so \"analytics\".\"orders_mv\" creates orders_mv, while the bare analytics.orders_mv is one name and creates the index analytics.orders_mv",
     "With REFRESH EVERY and no explicit delay, the frequency must be at least 2 x (number of transforms) x 10 seconds - 20 seconds for a single-table view, 60 seconds for one JOIN with a WHERE, 80 seconds when computed columns are present",
-    "A JOIN view creates a watcher to re-run its enrich policies. On a cluster whose LICENCE does not include Watcher the view is still created, with a warning, and REFRESH MATERIALIZED VIEW is the manual equivalent - but a cluster with Watcher explicitly DISABLED (xpack.watcher.enabled: false) fails the CREATE and rolls back"
+    "A JOIN view creates a watcher to re-run its enrich policies. On a cluster whose LICENCE does not include Watcher the view is still created, with a warning, and REFRESH MATERIALIZED VIEW is the manual equivalent - but a cluster with Watcher explicitly DISABLED (xpack.watcher.enabled: false) fails the CREATE and rolls back",
+    "Each transform, intermediate index, pipeline and enrich policy of a new view is named <view>_step<N>_<kind>, N being the step SHOW MATERIALIZED VIEW STATUS shows (since community-extensions 0.3.5). A deployed view keeps the names it has",
+    "A view created by an earlier version keeps what it deployed: drop it and create it again to bring it up to date"
   ],
   "limitations": [
     "Only INNER and LEFT JOIN are supported; RIGHT and FULL JOIN are rejected",
-    "UNNEST is not supported in a materialized view definition"
+    "UNNEST is not supported in a materialized view definition",
+    "An aggregate needs a GROUP BY, and a window function is not stored: compute it in a query on the view",
+    "A view does not follow a SQL UPDATE of a source row, never deletes a row, and does not re-check its WHERE as time passes: drop it and create it again to bring it up to date",
+    "A view named like an existing table is refused, and the table is untouched (since community-extensions 0.3.5)"
   ],
   "seeAlso": [
     "DROP MATERIALIZED VIEW",

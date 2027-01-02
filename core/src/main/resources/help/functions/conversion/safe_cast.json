@@ -32,6 +32,7 @@
   ],
   "notes": [
     "Equivalent to TRY_CAST",
+    "To DATE, TIME or TIMESTAMP, a text that does not convert still fails the query: filter on its shape first, WHERE s RLIKE '[0-9]{4}-[0-9]{2}-[0-9]{2}'",
     "Provided for BigQuery compatibility"
   ],
   "seeAlso": ["TRY_CAST", "CAST"],

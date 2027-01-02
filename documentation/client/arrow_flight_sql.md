@@ -97,6 +97,8 @@ table = cursor.fetch_arrow_table()
 # 5 rows (the orphan employee with dept_id = 99 is dropped by the INNER JOIN)
 ```
 
+A JOIN can also fill a table, with `CREATE TABLE … AS SELECT` or `INSERT … SELECT`. `INSERT … SELECT … ON CONFLICT (cols) DO UPDATE`, on the `PRIMARY KEY` of the target, updates the rows a plain `INSERT` wrote (*since Arrow Flight SQL `0.3.6`*; it stored a second row for the key). `ON CONFLICT` on a `CREATE TABLE` is refused.
+
 To JOIN across *separate* ES clusters, deploy the federation server instead — see [Going further](#going-further).
 
 ---

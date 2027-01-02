@@ -112,7 +112,7 @@ JOIN jdbc_join_dept d ON e.dept_id = d.dept_id
 ON CONFLICT (emp_id) DO UPDATE;
 ```
 
-> **Note:** `CREATE TABLE … AS … ON CONFLICT` and `INSERT … ON CONFLICT … DO NOTHING` are rejected at the JDBC boundary — use `INSERT … ON CONFLICT … DO UPDATE` for idempotent upserts.
+> **Note:** `CREATE TABLE … AS … ON CONFLICT` and `INSERT … ON CONFLICT … DO NOTHING` are rejected at the JDBC boundary — use `INSERT … ON CONFLICT … DO UPDATE` for idempotent upserts. When the conflict columns are the `PRIMARY KEY` of the target, the upsert updates the rows a plain `INSERT` wrote (*since JDBC driver `0.3.6`*; it stored a second row for the key).
 
 Bind parameters through a JOIN with a `PreparedStatement`:
 

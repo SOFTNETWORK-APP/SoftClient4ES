@@ -1,12 +1,12 @@
 {
   "name": "REGEXP_LIKE",
   "category": "String",
-  "shortDescription": "Test whether a string matches a regular expression",
+  "shortDescription": "Not available: use the RLIKE operator",
   "syntax": [
     "REGEXP_LIKE(string, pattern)",
     "REGEXP_LIKE(string, pattern, flags)"
   ],
-  "description": "Returns TRUE when the source string matches the given regular expression pattern. An optional flags string controls matching behavior.",
+  "description": "The parser accepts REGEXP_LIKE, but Elasticsearch refuses the script it becomes, so the query fails. Use the RLIKE operator in the WHERE clause.",
   "parameters": [
     {
       "name": "string",
@@ -34,20 +34,19 @@
   "examples": [
     {
       "title": "Match a pattern",
-      "description": "Rows whose code starts with two letters followed by digits",
-      "sql": "SELECT code FROM products WHERE REGEXP_LIKE(code, '^[A-Z]{2}[0-9]+') = true"
+      "description": "Rows whose code is two letters followed by digits",
+      "sql": "SELECT code FROM products WHERE code RLIKE '[A-Z]{2}[0-9]+'"
     },
     {
-      "title": "Case-insensitive match",
-      "description": "Match regardless of letter case using the 'i' flag",
-      "sql": "SELECT name FROM contacts WHERE REGEXP_LIKE(name, 'smith', 'i') = true"
+      "title": "Match a part of the value, in either case",
+      "description": "Names that hold Smith or smith",
+      "sql": "SELECT name FROM contacts WHERE name RLIKE '.*[Ss]mith.*'"
     }
   ],
   "notes": [
-    "Uses Java regular expression syntax",
-    "Flags: 'i' = case-insensitive, 'n' = dotall, 'c' = case-sensitive (default)",
-    "REGEXP is an accepted alias for REGEXP_LIKE",
-    "A function call is not a WHERE predicate on its own: compare it explicitly, as in REGEXP_LIKE(a, 'x') = true"
+    "RLIKE compares the pattern with the whole value: write .* where the value may hold something before or after the match; ^ and $ are not anchors",
+    "RLIKE has no flags: write both cases, as in [Ss]mith",
+    "Use a KEYWORD column: over a VARCHAR, RLIKE compares the pattern with each word"
   ],
   "seeAlso": ["REPLACE", "POSITION"],
   "aliases": ["REGEXP"]
