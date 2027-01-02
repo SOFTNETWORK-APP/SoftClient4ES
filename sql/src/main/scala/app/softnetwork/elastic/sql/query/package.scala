@@ -5947,6 +5947,29 @@ package object query {
       if (declared.isEmpty) customPipeline else pipelineWith(declared)
     }
 
+    /** The pipeline this UPDATE runs over the table `schema`: [[customPipelineFor]], whose
+      * expressions read the stored row, then what computes again the computed columns the SET
+      * changes (`Table.recomputing`) -- this pipeline takes the place of the table's own, which
+      * computes them at insertion. [[customPipelineFor]] itself when the SET changes none.
+      *
+      * @param live
+      *   the pipelines the rows of the table are inserted through (`Table.insertPipelines`), as
+      *   Elasticsearch returned them
+      * @return
+      *   the pipeline, and the computed columns it leaves as they are, each with the reason
+      */
+    private[elastic] def computingPipelineFor(
+      schema: Schema,
+      live: Seq[IngestPipeline]
+    ): (IngestPipeline, Seq[String]) = {
+      val assigned = customPipelineFor(schema)
+      val (processors, left) = schema.recomputing(assigned.processors, live)
+      (
+        if (processors eq assigned.processors) assigned else assigned.copy(processors = processors),
+        left
+      )
+    }
+
     /** @param declared
       *   the SET columns `schema` declares: their type, and whether a text written into them is
       *   stored as it is written (`Column.keepsWrittenText`, A-10 / A-11: its own date `format`, a
@@ -5958,6 +5981,13 @@ package object query {
         IngestPipelineType.Custom,
         values.map { case (k, v) =>
           v match {
+            // a `set` processor needs a value, and a NULL column is an absent field
+            case Null =>
+              RemoveProcessor(
+                pipelineType = IngestPipelineType.Custom,
+                column = k,
+                ignoreMissing = Some(true)
+              )
             case value: Value[_] =>
               SetProcessor(
                 pipelineType = IngestPipelineType.Custom,

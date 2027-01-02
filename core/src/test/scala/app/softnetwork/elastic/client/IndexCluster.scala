@@ -497,13 +497,21 @@ class IndexCluster(
     ElasticResult.success(live.get(name))
   }
 
+  /** How many of the next pipelines are refused. */
+  var refusedPipelines: Int = 0
+
   override private[client] def executeCreatePipeline(
     name: String,
     definition: String
   ): ElasticResult[Boolean] = {
     calls += normalise(s"createPipeline($name, $definition)")
-    live(name) = definition
-    ElasticResult.success(true)
+    if (refusedPipelines > 0) {
+      refusedPipelines -= 1
+      ElasticFailure(ElasticError(s"pipeline $name refused", statusCode = Some(503)))
+    } else {
+      live(name) = definition
+      ElasticResult.success(true)
+    }
   }
 
   override private[client] def executeDeletePipeline(

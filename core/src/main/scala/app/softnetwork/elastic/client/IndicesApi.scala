@@ -39,9 +39,12 @@ import app.softnetwork.elastic.sql.schema.{
   CompositeKey,
   GenericProcessor,
   IngestPipeline,
+  IngestPipelineType,
   Schema,
   SchemaCacheTtl,
-  TableAlias
+  TableAlias,
+  TableType,
+  VerbatimProcessor
 }
 import app.softnetwork.elastic.sql.serialization._
 import com.fasterxml.jackson.databind.JsonNode
@@ -1440,18 +1443,49 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       updateByQuery = true
     )
 
-  /** The schema whose declared types an UPDATE's SET pipeline reads (story TF-1c, D-TF-35;
-    * `Update.customPipelineFor`): the one its WHERE was resolved against, so no read is added.
-    * Without a WHERE it is read through that same resolution -- the schema cache and its TTL --
-    * ONLY when a SET column writes a text (`Update.textSetColumns`), the one case a declared type
-    * changes what is written; every other statement reads none. A schema that cannot be read leaves
-    * the pipeline as it was: the statement is never refused for it.
+  /** The schema an UPDATE's pipeline reads ([[computingPipeline]]): the declared types of the
+    * columns it writes, and the computed columns it changes. The one its WHERE was resolved
+    * against, so no read is added; without a WHERE it is read through that same resolution -- the
+    * schema cache and its TTL. A schema that cannot be read leaves the pipeline to the SET alone:
+    * the statement is never refused for it, and the WARN says what it leaves.
     */
-  private def setSchema(update: Update, whereSchema: Option[Schema]): Option[Schema] =
-    if (update.where.isDefined) whereSchema
-    else if (update.textSetColumns.isEmpty) None
-    else
-      resolveDmlWithSchema(updateSearch(update, None), "updateByQuery").toOption.flatMap(_.schema)
+  private def setSchema(update: Update, whereSchema: Option[Schema]): Option[Schema] = {
+    val schema =
+      if (update.where.isDefined) whereSchema
+      else
+        resolveDmlWithSchema(updateSearch(update, None), "updateByQuery").toOption.flatMap(_.schema)
+    // `_field_caps` names no computed column
+    if (schema.forall(_.tableType == TableType.FieldCapabilities))
+      logger.warn(
+        s"⚠️ The mapping of '${update.table}' cannot be read: its computed columns, if it has " +
+        "any, are not computed again by this UPDATE"
+      )
+    schema
+  }
+
+  /** The pipeline `update` runs over the table `schema` (`Update.computingPipelineFor`).
+    *
+    * The computed columns it changes are computed by the processors an INSERT runs: one GET per
+    * pipeline the table's rows are inserted through, and none when the SET changes no computed
+    * column. A pipeline that cannot be read, like a mapping, leaves them as they are: the statement
+    * is never refused for it, and the WARN names them.
+    */
+  private def computingPipeline(update: Update, schema: Schema): IngestPipeline = {
+    val names = schema.pipelinesFor(update.values.keys)
+    val read = names.flatMap { name =>
+      getPipeline(name).toOption.flatten.flatMap { json =>
+        scala.util.Try(IngestPipeline.verbatim(name, json, IngestPipelineType.Default)).toOption
+      }
+    }
+    // what one of them computes is not known: the rows of its index would take the others'
+    val live = if (read.size == names.size) read else Nil
+    val (pipeline, left) = update.computingPipelineFor(schema, live)
+    if (left.nonEmpty)
+      logger.warn(
+        s"⚠️ This UPDATE of '${update.table}' does not compute again ${left.mkString(", ")}"
+      )
+    pipeline
+  }
 
   private def validateDeleteIndex(index: String): Either[ElasticError, Unit] =
     validateIndexName(index)
@@ -1639,7 +1673,7 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       // 4. Extract SQL pipeline (optional)
       sqlPipeline <- Right(parsed match {
         case Left(u: Update) if u.values.nonEmpty =>
-          Some(setSchema(u, whereSchema).fold(u.customPipeline)(u.customPipelineFor))
+          Some(setSchema(u, whereSchema).fold(u.customPipeline)(computingPipeline(u, _)))
         case _ => None
       })
 
@@ -2598,31 +2632,7 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
       // Only SQL pipeline → temporary pipeline
       case (None, Some(sqlPipe)) =>
         val tmpId = s"_tmp_update_${System.nanoTime()}"
-        val json =
-          if (ElasticsearchVersion.isEs6(elasticVersion)) {
-            sqlPipe
-              .copy(
-                processors = sqlPipe.processors.map { processor =>
-                  GenericProcessor(
-                    processorType = processor.processorType,
-                    properties =
-                      processor.properties.filterNot(_._1 == "description").filterNot(_._1 == "if")
-                  )
-                }
-              )
-              .json
-          } else {
-            sqlPipe
-              .copy(
-                processors = sqlPipe.processors.map { processor =>
-                  GenericProcessor(
-                    processorType = processor.processorType,
-                    properties = processor.properties.filterNot(_._1 == "if")
-                  )
-                }
-              )
-              .json
-          }
+        val json = temporaryPipeline(sqlPipe, elasticVersion)
         logger.info(s"Creating temporary pipeline for updateByQuery: $json")
         createPipeline(tmpId, json) match {
           case ElasticSuccess(_) => ElasticSuccess((Some(tmpId), true))
@@ -2631,39 +2641,35 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
 
       // Merge user + SQL pipeline → temporary pipeline
       case (Some(u), Some(sqlPipe)) =>
-        val merged = u.merge(sqlPipe)
         val tmpId = s"_tmp_update_${System.nanoTime()}"
-        val json =
-          if (ElasticsearchVersion.isEs6(elasticVersion)) {
-            merged
-              .copy(
-                processors = merged.processors.map { processor =>
-                  GenericProcessor(
-                    processorType = processor.processorType,
-                    properties =
-                      processor.properties.filterNot(_._1 == "description").filterNot(_._1 == "if")
-                  )
-                }
-              )
-              .json
-          } else {
-            merged
-              .copy(
-                processors = merged.processors.map { processor =>
-                  GenericProcessor(
-                    processorType = processor.processorType,
-                    properties = processor.properties.filterNot(_._1 == "if")
-                  )
-                }
-              )
-              .json
-          }
+        val json = temporaryPipeline(u.merge(sqlPipe), elasticVersion)
         logger.info(s"Creating merged temporary pipeline for updateByQuery: $json")
         createPipeline(tmpId, json) match {
           case ElasticSuccess(_) => ElasticSuccess((Some(tmpId), true))
           case ElasticFailure(e) => ElasticFailure(e)
         }
     }
+  }
+
+  /** `pipeline` as the temporary pipeline of an UPDATE is sent to Elasticsearch `elasticVersion`. A
+    * processor read from the cluster ([[VerbatimProcessor]]) is sent as it was returned: its `if`
+    * holds the `DEFAULT` of a column to a missing value.
+    */
+  private def temporaryPipeline(pipeline: IngestPipeline, elasticVersion: String): String = {
+    val dropped =
+      if (ElasticsearchVersion.isEs6(elasticVersion)) Set("description", "if") else Set("if")
+    pipeline
+      .copy(
+        processors = pipeline.processors.map {
+          case stored: VerbatimProcessor => stored
+          case processor =>
+            GenericProcessor(
+              processorType = processor.processorType,
+              properties = processor.properties.filterNot(p => dropped(p._1))
+            )
+        }
+      )
+      .json
   }
 
   /** Parse an SQL INSERT query.
