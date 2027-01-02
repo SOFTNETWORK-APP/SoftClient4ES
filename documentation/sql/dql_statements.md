@@ -641,7 +641,8 @@ with `GROUP BY` (*since `0.26.0`*: it answered NULL windows, or counted each ele
 - Supports multiple sort keys
 - Supports `ASC` and `DESC`
 - Supports `NULLS FIRST` / `NULLS LAST` per sort key (see below)
-- Supports expressions and nested fields (e.g., `profile.city`)
+- Supports expressions and nested fields (e.g., `profile.city`), but not a name the `SELECT` gives to a column, outside a
+  `GROUP BY`: see [Known limitations](known_limitations.md#order-by-a-column-the-select-renames-or-computes)
 - When used inside a window function (`OVER`), `ORDER BY` defines the logical ordering of the window
 
 **Example**

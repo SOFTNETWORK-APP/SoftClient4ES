@@ -936,7 +936,7 @@ Type changes fall into two categories:
 	The change is **not allowed** and the `ALTER TABLE` statement fails.  
 	These changes are classified as `Impossible`.
 
-`DROP COLUMN` and `RENAME COLUMN` reindex the table in the same way, and so does an option, a mapping or a setting the gateway does not know how to change in place (`default_pipeline` and `final_pipeline` included).
+`ADD COLUMN`, `DROP COLUMN` and `RENAME COLUMN` reindex the table in the same way, and so does an option, a mapping or a setting the gateway does not know how to change in place (`default_pipeline` and `final_pipeline` included).
 
 Apart from a migration that would lose documents (above), this is the only case where an `ALTER TABLE` operation can be rejected for safety reasons.  
 All other ALTER operations (adding/dropping columns, renaming, modifying options, modifying nested fields, etc.) are allowed.

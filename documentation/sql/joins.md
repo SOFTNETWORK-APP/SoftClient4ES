@@ -213,6 +213,10 @@ FROM jdbc_join_emp e
 JOIN jdbc_join_dept d ON e.dept_id = d.dept_id;
 ```
 
+> **The `SELECT` names the columns.** In an `INSERT` whose `SELECT` holds a `JOIN`, the column list after the table is not
+> read: each value goes to the column its `SELECT` item is named after, and no error says so. Give every computed item the
+> name of its target: `INSERT INTO rollup (dept_name, headcount) SELECT d.dept_name, COUNT(*) AS headcount FROM …`.
+
 ### CREATE TABLE … AS SELECT … JOIN (CTAS)
 
 ```sql

@@ -571,6 +571,18 @@ those rows). See [operators](operators.md#operator--mod).
 and Elasticsearch rejects a sort script that can return null. Order by a stored column instead, or
 make the expression a computed column and sort on that.
 
+## `ORDER BY` a column the `SELECT` renames or computes
+
+In a query over one table without a `GROUP BY`, `ORDER BY` takes the columns of the table. Elasticsearch
+refuses, with a 400 (*No mapping found for [a] in order to sort on*), a sort on a name the `SELECT` gives:
+a renamed column (`SELECT amount AS a … ORDER BY a`), or a computed one (`SELECT UPPER(city) AS u … ORDER BY
+u`). It refuses the column's own name too, once the `SELECT` renames it (`SELECT amount AS a … ORDER BY
+amount`). Leave the column you sort on under its own name, or sort around a [derived table](dql_statements.md#derived-tables):
+
+```sql
+SELECT d.a FROM (SELECT amount AS a FROM sales) AS d ORDER BY d.a;
+```
+
 ## `ORDER BY` the alias of arithmetic over aggregates
 
 `SELECT city, SUM(n) + 1 AS s FROM t GROUP BY city ORDER BY s` is refused by Elasticsearch with a `400`:
@@ -687,7 +699,9 @@ not give yet:
   `SELECT CURRENT_DATE AS t, COUNT(*) AS c FROM t`. Over a JOIN it is answered.
 - **Beside a `GROUP BY`, an aggregate window reads the group's own aggregate**: in
   `SELECT city, COUNT(*) OVER () AS n FROM t GROUP BY city`, `n` is the group's number of rows, where SQL
-  answers the number of groups. Only the [rankings](dql_statements.md#row_number--rank--dense_rank-ranking-windows)
+  answers the number of groups. With a `PARTITION BY`, the window answers its value over the rows of the
+  table. Give every window of such a statement the same `PARTITION BY`: two different ones add rows whose
+  keys are `NULL`. Only the [rankings](dql_statements.md#row_number--rank--dense_rank-ranking-windows)
   are computed over the groups.
 - **A scripted `MIN` alone** (`MIN(n + 1)`) runs its script twice per document on Elasticsearch 8: a
   cost, not a wrong answer.

@@ -66,7 +66,6 @@ INSERT operations:
 	- ARRAY<STRUCT>
 	- DEFAULT values
 	- SCRIPT AS generated columns
-	- NOT NULL constraints
 
 ---
 
@@ -97,7 +96,7 @@ INSERT INTO dql_users (id, name, birthdate, profile) VALUES
 
 - `profile` → Elasticsearch `object`
 - `name.raw` → multi-field
-- DEFAULT, SCRIPT, NOT NULL → applied via pipeline
+- DEFAULT, SCRIPT → applied via pipeline
 - PK → `_id` generated automatically
 
 ---
@@ -106,6 +105,7 @@ INSERT INTO dql_users (id, name, birthdate, profile) VALUES
 
 - Fields not provided in the `VALUES` clause are simply omitted from the document (Elasticsearch does not store `NULL`).
 - A `NULL` given to a PRIMARY KEY column is refused with a 400 naming the column, before any row is written (*since `0.26.0`*; a 500 before).
+- `NOT NULL` is recorded in the definition of the table and is not checked: a row without the column is stored.
 - Unknown fields are rejected if the index mapping is strict.
 - All values are validated against the Elasticsearch mapping (type, format, date patterns, etc.).
 - Nested structures (`STRUCT`, `ARRAY<STRUCT>`) must match the expected JSON shape.
@@ -287,7 +287,7 @@ WHERE condition;
 - The computed columns (`SCRIPT AS`) are not computed again (see
   [Known limitations](known_limitations.md#upserts-and-updates-over-default-and-computed-columns)).
 - `SET field = NULL` removes the field from the document (Elasticsearch does not store SQL NULL).
-- Only top-level scalar fields or entire nested objects can be replaced.
+- Scalar fields, a field of a `STRUCT` (`SET profile.verified = true`) and entire nested objects can be replaced.
 - Updating a specific element inside an `ARRAY<STRUCT>` is not supported.
 - The `WHERE` compares a `VARCHAR` as the `WHERE` of a `DELETE` does (see below).
 - Fields not present in the mapping cannot be added unless dynamic mapping is enabled.

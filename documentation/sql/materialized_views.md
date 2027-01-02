@@ -150,12 +150,12 @@ applying the `WHERE`, `GROUP BY` and aggregations of the definition. A `SELECT` 
 column (`UPPER(name) AS name_upper`) adds a transform and an ingest pipeline before it.
 
 ```sql
-CREATE MATERIALIZED VIEW active_orders_mv
+CREATE MATERIALIZED VIEW large_orders_mv
 REFRESH EVERY 30 SECONDS
 AS
 SELECT id, amount, status, created_at
 FROM orders
-WHERE status = 'active';
+WHERE amount > 1000;
 ```
 
 This creates:
@@ -163,7 +163,7 @@ This creates:
 - **No watcher** — nothing needs re-executing on a schedule, so a single-table view never touches
   Watcher at all and needs no automatic refresh (see
   [Watcher Dependency and Elasticsearch Licensing](#watcher-dependency-and-elasticsearch-licensing))
-- The view index `active_orders_mv`
+- The view index `large_orders_mv`
 
 A single-table view whose `SELECT` has no `WHERE`, no `GROUP BY` and no aggregation is also accepted
 when it computes no column (see [Limitations](#limitations)) — it materialises the projected columns of
