@@ -848,6 +848,12 @@ and an index whose setting is lower fails at the first fetch with Elasticsearch'
   naming `search.max_buckets` is logged. Raise `search.max_buckets` to keep it. A `NOT IN` over
   such a `GROUP BY` body does not see its `NULL` either. A statement that is asked again because its
   page could not tell its first groups, or that must read every group, follows the next point instead.
+- ⚠️ **Past 65,536 groups, a `GROUP BY` without a `LIMIT` is cut without an error** (engine `0.26.0`).
+  `SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id` over 65,600 customers answers
+  65,536 of them. A derived table, a `WHERE` subquery or a `JOIN` that reads such a `GROUP BY` reads the
+  same groups, so its rows may be missing too. When a key may have that many values, count them first
+  (`SELECT COUNT(DISTINCT customer_id) FROM orders`, approximate), then group by parts with a `WHERE`
+  on the key (`WHERE customer_id < 50000`, then the rest). The next release corrects it.
 - **Past 65,536 groups in all, a `GROUP BY` with a `LIMIT` is answered, answered with a warning, or
   refused.** Elasticsearch answers no more groups than that, counted over all the levels of a
   multi-column `GROUP BY` (its `search.max_buckets`). The statement is answered as usual when the

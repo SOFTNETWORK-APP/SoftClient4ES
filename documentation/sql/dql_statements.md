@@ -1949,8 +1949,9 @@ GROUP BY profile.city;
   statement asks for: a level is sent with n + m buckets, and the groups are skipped once the rows
   are put together. It is refused beside a window function other than a ranking, and over a
   `GROUP BY` key of an `UNNEST` element, where the groups cannot be skipped in that order.
-- With no `LIMIT`, every level is sized at Elasticsearch's `search.max_buckets` ceiling (65,536):
-  a grouping wider than that fails loudly rather than truncating silently.
+- With no `LIMIT`, every level is sized at Elasticsearch's `search.max_buckets` ceiling (65,536).
+  ⚠️ In engine `0.26.0`, a grouping wider than that on one key is **cut, without an error**: see
+  [what to do](known_limitations.md#group-by-the-null-group-and-keys-over-unnest).
 
 ---
 
