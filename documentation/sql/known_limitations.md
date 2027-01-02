@@ -591,6 +591,21 @@ returns on 7+. See [DATE_FORMAT](functions_date_time.md#date_format) and
 answers a `script_exception`. A boolean **column** cast to a number (`CAST(active AS INT)`) runs on
 6.8, and so does `CASE WHEN active THEN 1 ELSE 0 END`. Elasticsearch 8 answers `1`.
 
+## `COALESCE` over a function answers `NULL`
+
+⚠️ **Engine `0.26.0` and earlier.** Where `name` is `NULL`, `COALESCE(UPPER(name), 'none')` answers `NULL`,
+not `'none'`, without an error: a `WHERE` does not find the row, a `GROUP BY` leaves it out, a computed
+column stores nothing. So it is over `LENGTH` and `TRIM`; over `ABS` or `ROUND` the query fails. `COALESCE`
+over a column, a `CAST` or a part of a date (`YEAR`) is right. Put the default inside the function, or
+write a `CASE`:
+
+```sql
+SELECT UPPER(COALESCE(name, 'none')) AS n FROM customers;
+SELECT CASE WHEN name IS NULL THEN 'none' ELSE UPPER(name) END AS n FROM customers;
+```
+
+The next release corrects this.
+
 ## Arithmetic is not accepted inside a function, a `CAST` or a `CASE` branch
 
 An arithmetic expression cannot be the **operand** of a function call, of a `CAST` or of a `CASE`
