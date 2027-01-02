@@ -35,6 +35,7 @@ import app.softnetwork.elastic.client.result.{
 }
 import app.softnetwork.elastic.client.bulk.BulkResult
 import app.softnetwork.elastic.sql
+import app.softnetwork.elastic.sql.UnreadablePattern
 import app.softnetwork.elastic.sql.parser.Parser
 import app.softnetwork.elastic.client.extensions.CoreDqlExtension
 import app.softnetwork.elastic.sql.query.{
@@ -3206,8 +3207,9 @@ trait GatewayApi extends IndicesApi with ElasticClientHelpers {
     // BOTH halves are needed for the contract "a refusal is answered by `run`, on every route" to
     // hold: `catch` covers a translation that runs SYNCHRONOUSLY (every in-tree route -- the
     // executors, and `CoreDqlExtension`), `recover` covers one an extension defers into its own
-    // Future. Anything OTHER than an `ElasticError` keeps its current route -- a `NonFatal`
-    // totality boundary for the whole translation layer is #250's shape and a separate change.
+    // Future. Anything OTHER than an `ElasticError`, or the `UnreadablePattern` the sql module
+    // refuses a statement by, keeps its current route -- a `NonFatal` totality boundary for the
+    // whole translation layer is #250's shape and a separate change.
     def refused(refusal: ElasticError): ElasticResult[QueryResult] = {
       logger.error(s"❌ ${refusal.message}")
       val operation = statement match {
@@ -3217,8 +3219,17 @@ trait GatewayApi extends IndicesApi with ElasticClientHelpers {
       ElasticFailure(refusal.copy(operation = operation))
     }
 
-    try dispatch(statement).recover { case refusal: ElasticError => refused(refusal) } catch {
-      case refusal: ElasticError => Future.successful(refused(refusal))
+    val refusal: PartialFunction[Throwable, ElasticResult[QueryResult]] = {
+      case e: ElasticError => refused(e)
+      case e: UnreadablePattern =>
+        refused(ElasticError(message = e.getMessage, cause = Some(e), statusCode = statusOf(e)))
+    }
+
+    try dispatch(statement)
+      .map(ScriptRegexFailure.explained(statement, _)(statusOf))
+      .recover(refusal)
+    catch {
+      case t: Throwable if refusal.isDefinedAt(t) => Future.successful(refusal(t))
     }
   }
 

@@ -5966,13 +5966,15 @@ package object query {
               )
             case script =>
               val column = declared.get(k)
-              ScriptProcessor.fromScript(
-                k,
-                script,
-                column.map(_.dataType),
-                pipelineType = IngestPipelineType.Custom,
-                keepsWrittenText = column.exists(_.keepsWrittenText)
-              )
+              ScriptProcessor
+                .fromScript(
+                  k,
+                  script,
+                  column.map(_.dataType),
+                  pipelineType = IngestPipelineType.Custom,
+                  keepsWrittenText = column.exists(_.keepsWrittenText)
+                )
+                .failingOnRegex
           }
         }.toSeq
       )

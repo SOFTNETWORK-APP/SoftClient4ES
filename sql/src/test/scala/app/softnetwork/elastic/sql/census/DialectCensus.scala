@@ -1367,7 +1367,7 @@ object DialectCensus {
       s"PostgreSQL 16: regexp_like(string, pattern, flags) - $PgStr ; MySQL 8.4: " +
       s"REGEXP_LIKE(expr, pat, match_type) - $MyStr",
       PainlessField,
-      "optional third argument carries match flags (i/c/n/m)"
+      "optional third argument carries match flags (i/c/n/s/m)"
     ),
     e(
       "fn.string.regexp-like.regexp-alias",
@@ -1379,7 +1379,7 @@ object DialectCensus {
       "SELECT REGEXP(name, 'Jo.*') AS b FROM emp",
       "2..3",
       EsSpecific,
-      "ES painless Pattern.matcher; the function-call spelling REGEXP(str, pat) exists in no " +
+      "ES painless regular expression literal; the function-call spelling REGEXP(str, pat) exists in no " +
       "PD-3 trio engine (MySQL's REGEXP is an infix operator, not a call) (T1)",
       PainlessField
     )

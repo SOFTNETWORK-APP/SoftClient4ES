@@ -56,6 +56,26 @@ class ReindexFailureSpec extends AnyFlatSpec with Matchers {
     )
   }
 
+  behavior of "ReindexFailure.updateError"
+
+  it should "say the same of an update by query" in {
+    val error = ReindexFailure.updateError("t", Seq(parse))
+    error.message shouldBe
+    "Update of 't' failed: 1 document(s) refused: document_parsing_exception: [1:5] failed to parse field [d] of type [date] in document with id '9' (caused by illegal_argument_exception: failed to parse date field [x])"
+    error.statusCode shouldBe Some(400)
+    error.index shouldBe Some("t")
+    error.operation shouldBe Some("updateByQuery")
+    // the rows before the one in conflict are written: SET n = n + 1 would count twice
+    ReindexFailure
+      .updateError(
+        "t",
+        Seq(Item("version_conflict_engine_exception", "[9]: conflict", None, Some(409)))
+      )
+      .message should endWith(
+      "run the UPDATE again only if that gives them the same ones (SET a = 1, not SET n = n + 1)"
+    )
+  }
+
   behavior of "ReindexFailure.itemsOf"
 
   it should "read a refused document and a search failure, and nothing from a body without failures" in {

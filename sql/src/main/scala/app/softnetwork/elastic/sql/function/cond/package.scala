@@ -476,6 +476,14 @@ package object cond {
         case _ => folded(callArgs.map(_.trim).zip(answeredArms), context)
       }
 
+    /** 🔴 The arms, each tested for NULL before it is answered. One that renders an unenclosed
+      * conditional (`c ? a : b`) is tested enclosed, as ONE value (`SQLTypeUtils.asOneValue`): `c ?
+      * a : b != null ? … : k` tests `b` alone -- Painless's conditional binds last. So
+      * `COALESCE(CASE WHEN c THEN a ELSE b END, k)` answered `a`, NULL, where `c` held and `a` was
+      * NULL, and a function guarded against NULL (`(p == null) ? null : p.toUpperCase()`) answered
+      * NULL instead of `k`. Every other rendering keeps its bytes. In every scope: the processor
+      * tested `b` alone too.
+      */
     private[this] def folded(
       args: List[(String, PainlessScript)],
       context: Option[PainlessContext]
@@ -496,23 +504,17 @@ package object cond {
       val kept = if (cut >= 0) args.take(cut + 1) else args
       kept.init.foldRight(arm(kept.last._1, kept.last._2, last = true, context)) {
         case ((rendered, value), rest) =>
-          val tested = nullTested(rendered, value)
-          s"($tested != null ? ${arm(rendered, value, last = false, context)} : $rest)"
+          val guarded = SQLTypeUtils.openConditional(rendered)
+          val tested = if (guarded) SQLTypeUtils.asOneValue(rendered) else rendered
+          val answered = arm(rendered, value, last = false, context)
+          // `(p == null) ? null : Long.valueOf(…)` is an Object, beside a last arm that may be a
+          // primitive: "Cannot cast from [double] to [java.lang.Object]"
+          val boxed =
+            if (guarded && baseType.isNumber && answered == rendered) s"(def)($rendered)"
+            else answered
+          s"($tested != null ? $boxed : $rest)"
       }
     }
-
-    /** 🔴 An arm as its NULL test reads it (SCHEMA-5b R-113): a `CASE` arm renders an unenclosed
-      * conditional (`c ? a : b`), and `c ? a : b != null ? … : k` tests `b` alone -- Painless's
-      * conditional binds last -- so `COALESCE(CASE WHEN c THEN a ELSE b END, k)` answered `a`,
-      * NULL, where `c` held and `a` was NULL, instead of `k`, and a NULL `ELSE` compared `null !=
-      * null`. The arm is tested enclosed, as ONE value (`SQLTypeUtils.asOneValue`); every other
-      * rendering keeps its bytes. In every scope: the processor tested `b` alone too.
-      */
-    private[this] def nullTested(rendered: String, value: PainlessScript): String =
-      SQLTypeUtils.conditionalNode(value) match {
-        case _: Case => SQLTypeUtils.asOneValue(rendered)
-        case _       => rendered
-      }
 
     /** An arm as COALESCE answers it: in a query, the type COALESCE reports, converted once from
       * what the arm renders (`SQLTypeUtils.convertArm`, the conversion of a CASE's results). A
@@ -547,7 +549,7 @@ package object cond {
                 value,
                 rendered,
                 baseType,
-                last && SQLTypeUtils.mayRenderNull(value, context),
+                last && SQLTypeUtils.mayRenderNull(value, rendered, baseType, context),
                 context
               )
           }
@@ -1142,7 +1144,7 @@ package object cond {
                   first,
                   arg0,
                   baseType,
-                  SQLTypeUtils.mayRenderNull(first, context),
+                  SQLTypeUtils.mayRenderNull(first, rendered0, baseType, context),
                   context
                 )
               else arg0,
@@ -2444,16 +2446,27 @@ package object cond {
           indexed.map { case ((rendered, argument), index) =>
             typedArgument(rendered, argument, index, context)
           }
+        // a function of a number guards its own argument, `(p == null) ? null : …`: read twice by the
+        // fold, or given to `Math.max`, that text does not compile. It is read once, under a name,
+        // and may be NULL
+        def read(text: String, argument: PainlessScript): (String, Boolean) = {
+          val nullable = nullableArgument(argument, context)
+          context match {
+            case Some(ctx)
+                if SQLTypeUtils.convertsArms(context) && text.contains("? null :") &&
+                  !(nullable && NumericReducer.oneValue(text.trim)) =>
+              (ctx.bindLocal(text.trim, "lv"), true)
+            case _ => (text, nullable)
+          }
+        }
         typedResult(
           typedArgs match {
             case Nil =>
               throw new IllegalArgumentException(s"$operator requires at least one argument")
             case x :: Nil => x
             case _ =>
-              fold(
-                typedArgs.zip(arguments.map(a => nullableArgument(a._2, context))),
-                overWholeNumbers(typedArgs, arguments.map(_._2), context)
-              )._1
+              val named = typedArgs.zip(arguments).map { case (text, (_, a)) => read(text, a) }
+              fold(named, overWholeNumbers(named.map(_._1), arguments.map(_._2), context))._1
           },
           context
         )

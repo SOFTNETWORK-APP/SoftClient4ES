@@ -18,6 +18,7 @@ package app.softnetwork.elastic.sql.parser
 
 import app.softnetwork.elastic.sql.function.geo.Meters
 import app.softnetwork.elastic.sql.{
+  BooleanValue,
   DoubleFromTo,
   DoubleValues,
   GeoDistance,
@@ -28,6 +29,7 @@ import app.softnetwork.elastic.sql.{
   LongFromTo,
   LongValue,
   LongValues,
+  RegexLiteral,
   StringValues,
   Token
 }
@@ -156,8 +158,27 @@ trait WhereParser {
     }
 
   lazy val rlike: PackratParser[GenericExpression] =
-    any_identifier ~ not.? ~ RLIKE.regex ~ literal ^^ { case i ~ n ~ _ ~ v =>
-      GenericExpression(i, RLIKE, v, n)
+    any_identifier ~ not.? ~ RLIKE.regex ~ literal >> { case i ~ n ~ _ ~ v =>
+      // over a function the pattern runs in a script, as its literal
+      val refusal =
+        if (i.functions.isEmpty) RegexLiteral.dangling(v.value)
+        else RegexLiteral.whole(v.value).left.toOption
+      refusal match {
+        case Some(reason) => err(s"RLIKE cannot read the pattern ${v.sql}: $reason")
+        case None         => success(GenericExpression(i, RLIKE, v, n))
+      }
+    }
+
+  /** `REGEXP_LIKE(a, 'x')` as a condition of its own. It reads as `REGEXP_LIKE(a, 'x') = true`, the
+    * comparison [[equality]] builds, so its NULL and its `NOT` are that comparison's.
+    *
+    * In [[criteria]], after [[equality]], which takes the call a value is compared with, and before
+    * [[comparison]]: the alternatives that come last name what a condition that does not parse
+    * expected.
+    */
+  private lazy val regexpCondition: PackratParser[GenericExpression] =
+    not.? ~ regexp ^^ { case n ~ call =>
+      GenericExpression(Identifier(call), EQ, BooleanValue(true), n)
     }
 
   lazy val ge: PackratParser[ComparisonOperator] = GE.sql ^^ (_ => GE)
@@ -353,6 +374,7 @@ trait WhereParser {
     equality |
     like |
     rlike |
+    regexpCondition |
     comparison |
     inLiteral |
     inLongs |
@@ -533,7 +555,10 @@ trait WhereParser {
           if (acc.isEmpty) Failure("criteria expected", rest) else Success(acc.reverse, rest)
         case Success(EndPredicate, next)   => scan(next, depth - 1, EndPredicate :: acc)
         case Success(StartPredicate, next) => scan(next, depth + 1, StartPredicate :: acc)
-        case Success(t, next)              => scan(next, depth, t :: acc)
+        // The condition of a CASE ends there: what follows is its value, and a value that reads as
+        // a condition (`THEN REGEXP_LIKE(a, 'x')`, `THEN ISNULL(a)`) is not one.
+        case Success(ThenCase, next) => Success((ThenCase :: acc).reverse, next)
+        case Success(t, next)        => scan(next, depth, t :: acc)
         // An item's own `err` (a relation predicate's, #250 / story 21.4) propagates unchanged.
         case e: Error => e
         case f: Failure =>

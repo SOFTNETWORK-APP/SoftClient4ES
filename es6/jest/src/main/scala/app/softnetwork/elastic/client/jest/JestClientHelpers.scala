@@ -16,7 +16,7 @@
 
 package app.softnetwork.elastic.client.jest
 
-import app.softnetwork.elastic.client.{ElasticClientHelpers, ShardFailures}
+import app.softnetwork.elastic.client.{mapper, ElasticClientHelpers, ShardFailures}
 import app.softnetwork.elastic.client.result.{ElasticError, ElasticResult}
 import io.searchbox.action.{AbstractAction, Action}
 import io.searchbox.client.JestResult
@@ -56,6 +56,33 @@ trait JestClientHelpers extends ElasticClientHelpers { _: JestClientCompanion =>
       case ex: JestClientHelpers.SearchPageFailure => ex.error.statusCode
       case other                                   => super.statusOf(other)
     }
+
+  /** What a result that did not succeed says: the text its action gives it, and, where that text is
+    * the HTTP phrase alone (pipelines, templates, watchers), the reasons Elasticsearch gives.
+    */
+  private[client] def errorMessageOf(result: JestResult): String = {
+    val said = Option(result.getErrorMessage).filter(_.nonEmpty).getOrElse("Unknown error")
+    // the text of an action may be the JSON of the error, its reasons escaped
+    def isSaid(reason: String): Boolean =
+      said.contains(reason) ||
+      said.contains(mapper.writeValueAsString(reason).drop(1).dropRight(1))
+    def reasons(cause: com.fasterxml.jackson.databind.JsonNode, depth: Int): List[String] =
+      if (!cause.isObject || depth == 0) Nil
+      else {
+        val parts =
+          List(cause.path("type"), cause.path("reason")).filter(_.isTextual).map(_.asText())
+        val given = if (parts.lastOption.exists(isSaid)) "" else parts.mkString(": ")
+        given :: reasons(cause.path("caused_by"), depth - 1)
+      }
+    val given = Option(result.getJsonString)
+      .flatMap(json => tryAction(mapper.readTree(json)).toOption)
+      .filter(_ != null)
+      .toList
+      .flatMap(body => reasons(body.path("error"), depth = 10))
+      .filter(_.nonEmpty)
+      .distinct
+    (said :: given).mkString(", caused by ")
+  }
 
   /** The failure of a page whose `JestResult` did not succeed. It stays an `IOException`, so the
     * retry policy is unchanged, and it keeps the HTTP status when Elasticsearch answered a 4xx or a
@@ -187,9 +214,7 @@ trait JestClientHelpers extends ElasticClientHelpers { _: JestClientCompanion =>
         }
       } else {
         // ✅ Failure: extract the error
-        val errorMessage = Option(result.getErrorMessage)
-          .filter(_.nonEmpty)
-          .getOrElse("Unknown error")
+        val errorMessage = errorMessageOf(result)
 
         val statusCode = result.getResponseCode match {
           case 0    => None // No HTTP response
@@ -423,9 +448,7 @@ trait JestClientHelpers extends ElasticClientHelpers { _: JestClientCompanion =>
               }
             } else {
               // ✅ Failure: extract the error
-              val errorMessage = Option(result.getErrorMessage)
-                .filter(_.nonEmpty)
-                .getOrElse("Unknown error")
+              val errorMessage = errorMessageOf(result)
               val statusCode = result.getResponseCode match {
                 case 0    => None // No HTTP response
                 case code => Some(code)

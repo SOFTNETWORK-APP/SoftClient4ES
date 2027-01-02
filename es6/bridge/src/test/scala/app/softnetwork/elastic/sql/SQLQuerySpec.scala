@@ -3122,7 +3122,7 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       |    "reg": {
       |      "script": {
       |        "lang": "painless",
-      |        "source": "def param1 = (doc['identifier2'].size() == 0 ? null : doc['identifier2'].value); (param1 == null) ? null : java.util.regex.Pattern.compile(\"soft\", java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.MULTILINE).matcher(param1).find()"
+      |        "source": "def param1 = (doc['identifier2'].size() == 0 ? null : doc['identifier2'].value); (param1 == null) ? null : (def)(param1 =~ /soft/ium)"
       |      }
       |    }
       |  },
@@ -3175,8 +3175,7 @@ class SQLQuerySpec extends AnyFlatSpec with Matchers {
       .replaceAll("new", "new ")
       .replaceAll(""",\\"le""", """, \\"le""")
       .replaceAll(":arg", " : arg")
-      .replaceAll(",java", ", java")
-      .replaceAll("\\|java", " | java")
+      .replace("(param1=~ / soft / ium)", "(param1 =~ /soft/ium)")
       .replace("\\\"\\\":", "\\\"\\\" : ")
   }
 

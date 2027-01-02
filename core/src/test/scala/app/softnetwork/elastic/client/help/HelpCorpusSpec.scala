@@ -409,9 +409,9 @@ class HelpCorpusSpec extends AnyFlatSpec with Matchers {
     * literal; substituting a literal can therefore never catch a "must be a column" restriction
     * either. And every template is probed in PROJECTION position (`SELECT <line> FROM t`), so a
     * predicate-shaped function is certified there while its documented `WHERE` usage may still be
-    * rejected - measured in this very corpus, where both `REGEXP_LIKE` examples needed `= true`
-    * appended to survive a bare `WHERE`. The templates are right; the engine gaps are recorded
-    * against the examples, and in the documents' own `notes`, instead.
+    * rejected: a function other than `ISNULL`, `ISNOTNULL` and `REGEXP_LIKE` is no condition of its
+    * own. The templates are right; the engine gaps are recorded against the examples, and in the
+    * documents' own `notes`, instead.
     */
   /** Replace a placeholder on WORD BOUNDARIES where the name is word-shaped.
     *
@@ -440,6 +440,8 @@ class HelpCorpusSpec extends AnyFlatSpec with Matchers {
       // is worse: `WITHIN GROUP (ORDER BY 1)` is an ORDINAL since #298, so the template would be
       // certified by a positional reference to the aggregate itself.
       case "column" => Some("a")
+      // `REGEXP_LIKE`'s letters are a closed set, and a letter it does not read is refused
+      case "flags" => Some("'i'")
       case _ =>
         tpe.toUpperCase match {
           case "NUMERIC" | "INT" => Some("1")

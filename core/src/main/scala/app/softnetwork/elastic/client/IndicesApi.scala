@@ -1661,13 +1661,9 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
         case None => Right(None)
       }
 
-      // 6. Resolve final pipeline (merge if needed)
+      // 6. Ensure index exists, before a pipeline is written for it
       elasticVersion <- this.version.toEither
 
-      resolved <- resolveFinalPipeline(userPipeline, sqlPipeline, elasticVersion).toEither
-      (finalPipelineId, mustDelete) = resolved
-
-      // 7. Ensure index exists
       _ <- indexExists(index, pattern = false) match {
         case ElasticSuccess(true) => Right(())
         case ElasticSuccess(false) =>
@@ -1682,21 +1678,49 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
         case ElasticFailure(err) => Left(err)
       }
 
+      // 7. Resolve final pipeline (merge if needed)
+      resolved <- resolveFinalPipeline(userPipeline, sqlPipeline, elasticVersion).toEither
+      (finalPipelineId, mustDelete) = resolved
+      temporary = finalPipelineId.filter(_ => mustDelete)
+
       // 8. Open index if needed
-      tuple <- openIfNeeded(index)
-      (_, restore) = tuple
+      opened = openIfNeeded(index)
+      _ = if (opened.isLeft) temporary.foreach(deletePipeline(_, ifExists = true))
+      tuple <- opened
+      (wasClosed, restore) = tuple
 
       // 9. Execute update-by-query
-      updated <- executeUpdateByQuery(index, jsonQuery, finalPipelineId, refresh).toEither
+      outcome = executeUpdateByQuery(index, jsonQuery, finalPipelineId, refresh).toEither
 
-      // 10. Cleanup temporary pipeline
-      _ <-
-        if (mustDelete && finalPipelineId.isDefined)
-          deletePipeline(finalPipelineId.get, ifExists = true).toEither
-        else Right(())
+      // an update whose answer did not come in time goes on in Elasticsearch: its pipeline and the
+      // index opened for it are left to it, or the rows it has not reached would never be written
+      ended = outcome.fold(
+        _.statusCode.exists(status => status != 408 && status <= 500),
+        _ => true
+      )
+      _ = if (!ended && (temporary.isDefined || wasClosed)) {
+        val kept = temporary.map(id => s"the pipeline '$id' is kept").toList ++
+          (if (wasClosed) List("the index stays open") else Nil)
+        val after = (if (temporary.isDefined) List("delete the pipeline") else Nil) ++
+          (if (wasClosed) List("close the index") else Nil)
+        logger.warn(
+          s"The UPDATE of '$index' may still run in Elasticsearch, so ${kept.mkString(" and ")}. " +
+          s"Once GET _tasks?actions=*byquery lists nothing, ${after.mkString(" and ")}"
+        )
+      }
+
+      // 10. Cleanup temporary pipeline, a failed update's too
+      cleaned =
+        if (ended) temporary.map(deletePipeline(_, ifExists = true).toEither).getOrElse(Right(true))
+        else Right(true)
 
       // 11. Restore index state
-      _ <- restore().toEither
+      restored = if (ended) restore().toEither else Right(())
+
+      // the failure of the update, before that of what follows it
+      updated <- outcome
+      _       <- cleaned
+      _       <- restored
 
     } yield updated
   }
