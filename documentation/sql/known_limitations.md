@@ -62,6 +62,36 @@ Some BI tools auto-generate nested SQL (subqueries / derived tables) even when y
 **Apache Superset** (dedicated dialect), **DBeaver**, and **Grafana** (via Arrow Flight SQL) are **Tested**.
 **Tableau** is **Compatible** — the connection path works, but it is not yet in our formal regression suite.
 
+## `CREATE OR REPLACE TABLE … AS SELECT` with a `JOIN` can destroy a table
+
+⚠️ **Engine `0.26.0` and earlier, on every client.** It concerns a `SELECT` that holds a `JOIN`, a derived
+table, a correlated subquery, or a set operation other than `UNION ALL`:
+
+- **A table name is cut at its first dot.** `CREATE OR REPLACE TABLE logs.daily AS SELECT … JOIN …` drops
+  the table `logs` if there is one, creates it again with the new rows, and answers a success. `logs.daily`
+  is not created. Written `"logs"."daily"`, the statement fails and leaves `logs` empty. `INSERT INTO
+  logs.daily SELECT … JOIN …` writes its rows into `logs`.
+- **The existing table is dropped before the new definition is checked.** The statement then fails, and
+  the table is gone, when a computed column has no name (`COUNT(*)` without `AS`), or when the name of the
+  table holds a hyphen.
+
+Write the result to a new table, with a name that holds no dot, no hyphen and no quote, then replace from
+that table. A statement without a `JOIN` keeps the existing table until the new one is ready
+([Replacing a table](ddl_statements.md#replacing-a-table)):
+
+```sql
+CREATE TABLE staged AS
+SELECT d.dept_name, COUNT(*) AS headcount
+FROM employees e JOIN departments d ON e.department_id = d.id
+GROUP BY d.dept_name;
+
+CREATE OR REPLACE TABLE logs.daily AS SELECT dept_name, headcount FROM staged;
+
+DROP TABLE staged;
+```
+
+The next release corrects both.
+
 ## Works in this release
 
 - **Cross-index JOINs**: `INNER` / `LEFT` / `RIGHT` / `FULL` / `CROSS`, plus `JOIN UNNEST` on nested arrays — something Elasticsearch cannot do natively. (See the [JOIN matrix walkthrough](joins.md) for the per-tier rows and worked examples.)
