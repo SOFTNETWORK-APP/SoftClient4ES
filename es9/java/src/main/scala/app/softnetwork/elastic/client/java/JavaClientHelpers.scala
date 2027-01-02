@@ -173,7 +173,14 @@ trait JavaClientHelpers extends ElasticClientHelpers with JavaClientConversion {
           )
         )
       case Failure(ex: java.io.IOException) =>
-        logger.error(s"IO exception during operation '$operation'$indexStr: ${ex.getMessage}", ex)
+        ex match {
+          case refusal: org.elasticsearch.client.ResponseException =>
+            // Elasticsearch answered: no trace
+            logger.warn(s"$operation was refused$indexStr: ${refusal.getMessage}")
+          case _ =>
+            logger
+              .error(s"IO exception during operation '$operation'$indexStr: ${ex.getMessage}", ex)
+        }
         ElasticResult.failure(
           ElasticError(
             message = s"IO error during $operation: ${ex.getMessage}",
@@ -253,18 +260,28 @@ trait JavaClientHelpers extends ElasticClientHelpers with JavaClientConversion {
     endpoint: String,
     body: String
   )(acknowledged: JsonNode => Boolean): ElasticResult[Boolean] =
-    executeJavaBooleanAction(operation, Some(index), retryable = false) {
+    executeJavaLowLevelAction[Boolean](operation, Some(index), retryable = false) {
       val request = new org.elasticsearch.client.Request("PUT", endpoint)
       request.setJsonEntity(body)
+      request
+    }(acknowledged)
+
+  /** `request` by the low-level client, its JSON answer given to `read` as it is: a typed one
+    * refuses an answer that holds a value it types otherwise.
+    */
+  private[client] def executeJavaLowLevelAction[T](
+    operation: String,
+    index: Option[String] = None,
+    retryable: Boolean = true
+  )(request: => org.elasticsearch.client.Request)(read: JsonNode => T): ElasticResult[T] =
+    executeJavaAction[org.elasticsearch.client.Response, T](operation, index, retryable)(
       apply()._transport() match {
         case transport: co.elastic.clients.transport.rest_client.RestClientTransport =>
           transport.restClient().performRequest(request)
         case other =>
           throw new IllegalStateException(s"no low-level client in ${other.getClass.getName}")
       }
-    }(response =>
-      acknowledged(JacksonConfig.objectMapper.readTree(response.getEntity.getContent))
-    ) match {
+    )(response => read(JacksonConfig.objectMapper.readTree(response.getEntity.getContent))) match {
       // a refusal comes as the low-level client's exception: its status is read from it
       case ElasticFailure(error) =>
         ElasticFailure(

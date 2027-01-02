@@ -21,7 +21,7 @@ import akka.stream.scaladsl.Sink
 import app.softnetwork.elastic.client.result._
 import app.softnetwork.elastic.client.spi.ElasticClientFactory
 import app.softnetwork.elastic.scalatest.ElasticDockerTestKit
-import app.softnetwork.elastic.sql.schema.TableAlias
+import app.softnetwork.elastic.sql.schema.{copyableSettings, TableAlias}
 import app.softnetwork.persistence.generateUUID
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.{MissingNode, ObjectNode}
@@ -45,6 +45,9 @@ import scala.util.Try
 /** `CREATE OR REPLACE TABLE` on a real index: a statement that fails, whenever it fails, leaves the
   * table it would replace as it was; one that succeeds puts a plain, writable, complete index in
   * its place.
+  *
+  * And what the options of a `CREATE TABLE` say: a pipeline that is not the table's, or that
+  * another table runs, is never written in; an option no table reads is named by the answer.
   *
   * The expected rows are SQL's, written by hand; `t` holds the row `t1` before each refusal. What
   * is read raw (`GET`, `_count`) says what Elasticsearch holds, whatever the client remembers.
@@ -283,7 +286,13 @@ trait CreateOrReplaceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with
     "cort_alt",
     "cort_lost",
     "cort_lost_1",
-    "cort_lost_2"
+    "cort_lost_2",
+    "cort_ev",
+    "cort_ev2",
+    "cort_ev3",
+    "cort_opt",
+    "cort_opt_ctl",
+    "cort_opt_set"
   )
 
   override def beforeAll(): Unit = {
@@ -660,6 +669,413 @@ trait CreateOrReplaceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with
     codec shouldBe ""
     columns shouldBe Seq("id", "v", "w")
     kept()
+  }
+
+  // ---- the pipeline a statement names -----------------------------------------------------------
+
+  private val mine = "cort_mine"
+
+  private def pipelineNamed(name: String): JsonNode =
+    raw("GET", s"/_ingest/pipeline/$name")._2.path(name)
+
+  /** The pipeline `cort_mine`, the user's, as Elasticsearch stores it, for `test`. Beside it, an
+    * index and an index template with a documented setting the typed clients of Elasticsearch 8 and
+    * 9 cannot read (`index.store.preload` without `index.store.type`): one of them made the read of
+    * every index, or of every template, fail.
+    */
+  private def withMine(test: JsonNode => Unit): Unit = {
+    val tables = Seq("cort_ev", "cort_ev2", "cort_ev3")
+    val composable = ElasticsearchVersion.supportsComposableTemplates(elasticVersion)
+    val template = s"/${if (composable) "_index_template" else "_template"}/cort_vec"
+    val preload = """{"settings":{"index.store.preload":["vex","veq"]}}"""
+    def clear(): Unit = {
+      tables.foreach(drop)
+      raw("DELETE", "/cort_vec")
+      raw("DELETE", template)
+      (mine +: "cort_fresh" +: tables.map(_ + "_ddl_default_pipeline"))
+        .foreach(name => raw("DELETE", s"/_ingest/pipeline/$name"))
+    }
+    clear()
+    raw(
+      "PUT",
+      s"/_ingest/pipeline/$mine",
+      """{"description":"mine","processors":[{"set":{"field":"tag","value":"x"}}]}"""
+    )._1 shouldBe 200
+    raw("PUT", "/cort_vec", preload)._1 shouldBe 200
+    raw(
+      "PUT",
+      template,
+      if (composable) s"""{"index_patterns":["cort_vec_*"],"template":$preload}"""
+      else s"""{"index_patterns":["cort_vec_*"],${preload.drop(1)}"""
+    )._1 shouldBe 200
+    try test(pipelineNamed(mine))
+    finally clear()
+  }
+
+  private def naming(
+    table: String,
+    pipeline: String,
+    columns: String = "id INT",
+    replacing: Boolean = false
+  ): String =
+    s"CREATE ${if (replacing) "OR REPLACE " else ""}TABLE $table ($columns, PRIMARY KEY (id)) " +
+    s"OPTIONS (settings = (default_pipeline = '$pipeline'))"
+
+  /** The `_id` of each document of `index`, and its `columns`. */
+  private def stored(index: String, columns: String*): Seq[Seq[String]] = {
+    raw("POST", s"/$index/_refresh")
+    raw("GET", s"/$index/_search")._2
+      .path("hits")
+      .path("hits")
+      .elements()
+      .asScala
+      .map(hit => hit.path("_id").asText() +: columns.map(hit.path("_source").path(_).asText()))
+      .toList
+      .sortBy(_.mkString("|"))
+  }
+
+  /** 0.26.0 answered a success, `cort_mine` holding the table's processors, not the user's. */
+  "A CREATE TABLE that names a pipeline of the user's" should "be refused, nothing written" in {
+    withMine { before =>
+      val error = refusal(naming("cort_ev", mine))
+      error.statusCode shouldBe Some(400)
+      error.message should startWith(
+        s"CREATE TABLE cort_ev: the pipeline '$mine' exists and is not the table's"
+      )
+      error.message should include("ALTER PIPELINE cort_ev_ddl_default_pipeline ADD PROCESSOR")
+      error.message should include(s"run DROP PIPELINE $mine first")
+      pipelineNamed(mine) shouldBe before
+      raw("GET", "/cort_ev")._1 shouldBe 404
+      pipelineNamed("cort_ev_ddl_default_pipeline").isMissingNode shouldBe true
+
+      withClue("the way out it gives: ") {
+        ok("CREATE TABLE cort_ev (id INT, PRIMARY KEY (id))") shouldBe DdlResult(true)
+        ok(
+          "ALTER PIPELINE cort_ev_ddl_default_pipeline ADD PROCESSOR " +
+          "SET (field = 'tag', value = 'x')"
+        )
+        ok("INSERT INTO cort_ev (id) VALUES (1)")
+        stored("cort_ev", "id", "tag") shouldBe Seq(Seq("1", "1", "x"))
+      }
+
+      withClue("over a table that runs another one: ") {
+        val uuid = uuidOf("cort_ev")
+        refusal(naming("cort_ev", mine, replacing = true)).message should include(s"'$mine' exists")
+        uuidOf("cort_ev") shouldBe uuid
+        stored("cort_ev", "id", "tag") shouldBe Seq(Seq("1", "1", "x"))
+        pipelineNamed(mine) shouldBe before
+        leftovers() shouldBe empty
+      }
+    }
+  }
+
+  /** 0.26.0 rebuilt the index, answered a success and did not apply the setting. */
+  "An ALTER TABLE that names a pipeline of the user's" should "be refused, nothing changed" in {
+    withMine { before =>
+      ok("CREATE TABLE cort_ev (id INT, PRIMARY KEY (id))")
+      ok("INSERT INTO cort_ev (id) VALUES (1)")
+      val uuid = uuidOf("cort_ev")
+      val own = pipelineNamed("cort_ev_ddl_default_pipeline")
+      failures(
+        Seq(
+          s"SET SETTING default_pipeline = '$mine'",
+          s"(ADD COLUMN w INT DEFAULT 1, SET SETTING default_pipeline = '$mine')",
+          s"SET SETTING final_pipeline = '$mine'"
+        ).map { change =>
+          change -> { () =>
+            val error = refusal(s"ALTER TABLE cort_ev $change")
+            error.statusCode shouldBe Some(400)
+            error.message should include(
+              "Use ALTER PIPELINE cort_ev_ddl_default_pipeline ADD PROCESSOR"
+            )
+            uuidOf("cort_ev") shouldBe uuid
+            stored("cort_ev", "id") shouldBe Seq(Seq("1", "1"))
+            pipelineNamed(mine) shouldBe before
+            pipelineNamed("cort_ev_ddl_default_pipeline") shouldBe own
+            leftovers() shouldBe empty
+            ()
+          }
+        }
+      )
+    }
+  }
+
+  "A CREATE TABLE that names a pipeline it may write" should "run" in {
+    withMine { _ =>
+      val columns = "id INT, v INT DEFAULT 3, w INT SCRIPT AS (v + 1)"
+      withClue("one nobody has: ") {
+        ok(naming("cort_ev", "cort_fresh")) shouldBe DdlResult(true)
+        ok("INSERT INTO cort_ev (id) VALUES (1)")
+        stored("cort_ev", "id") shouldBe Seq(Seq("1", "1"))
+      }
+      withClue("the one of the table it replaces: ") {
+        ok(naming("cort_ev", "cort_fresh", columns, replacing = true)) shouldBe DdlResult(true)
+        ok("INSERT INTO cort_ev (id) VALUES (2)")
+        stored("cort_ev", "id", "v", "w") shouldBe Seq(Seq("2", "2", "3", "4"))
+      }
+      withClue("one two tables share: ") {
+        val shared = pipelineNamed("cort_fresh").path("processors")
+        ok(naming("cort_ev2", "cort_fresh", columns)) shouldBe DdlResult(true)
+        pipelineNamed("cort_fresh").path("processors") shouldBe shared
+        ok("INSERT INTO cort_ev2 (id) VALUES (3)")
+        stored("cort_ev2", "id", "v", "w") shouldBe Seq(Seq("3", "3", "3", "4"))
+      }
+      withClue("the one of the table it reads, which it does not take: ") {
+        ok("CREATE TABLE cort_ev3 AS SELECT id, v FROM cort_ev") shouldBe DmlResult(inserted = 1L)
+        settingsOf("cort_ev3").path("default_pipeline").asText() shouldBe
+        "cort_ev3_ddl_default_pipeline"
+        stored("cort_ev3", "id", "v") shouldBe Seq(Seq("2", "2", "3"))
+      }
+      withClue("the one SHOW CREATE TABLE writes: ") {
+        Seq("cort_ev2", "cort_ev3").foreach { table =>
+          val schema = client.loadSchema(table).get
+          // without what Elasticsearch generates, which it refuses in a creation
+          val sql = schema.copy(settings = copyableSettings(schema.settings)).sql
+          withClue(s"over $table [$sql]: ") { ok(sql) shouldBe DdlResult(true) }
+          ok(s"DROP TABLE $table")
+          withClue(s"$table dropped [$sql]: ") { ok(sql) shouldBe DdlResult(true) }
+        }
+      }
+      // no PRIMARY KEY: each table keeps its `_id` in a column of its own name
+      withClue("the one SHOW CREATE TABLE writes, the table renamed: ") {
+        ok("DROP TABLE cort_ev3")
+        ok("CREATE OR REPLACE TABLE cort_ev2 (id INT, v INT DEFAULT 3)")
+        val others = pipelineNamed("cort_ev2_ddl_default_pipeline")
+        val schema = client.loadSchema("cort_ev2").get
+        ok(schema.copy(name = "cort_ev3", settings = copyableSettings(schema.settings)).sql) match {
+          case DdlResult(true, Seq(warning)) =>
+            warning should include("runs a pipeline of its own, 'cort_ev3_ddl_default_pipeline'")
+          case answer => fail(s"expected one warning, got $answer")
+        }
+        pipelineNamed("cort_ev2_ddl_default_pipeline") shouldBe others
+        Seq("cort_ev2", "cort_ev3").foreach { table =>
+          ok(s"INSERT INTO $table (id) VALUES (9)")
+          count(table) shouldBe 1L
+          cells(s"SELECT id, v FROM $table", "id", "v") shouldBe Seq(Seq("9", "3"))
+        }
+      }
+    }
+  }
+
+  /** 0.26.0 answered a success for each. */
+  "A table dropped" should "be created again on the pipeline it left" in {
+    withMine { _ =>
+      ok(naming("cort_ev", "cort_fresh")) shouldBe DdlResult(true)
+      withClue("with a column more: ") {
+        ok("DROP TABLE cort_ev")
+        ok(naming("cort_ev", "cort_fresh", "id INT, v INT DEFAULT 3")) shouldBe DdlResult(true)
+        ok("INSERT INTO cort_ev (id) VALUES (1)")
+        stored("cort_ev", "id", "v") shouldBe Seq(Seq("1", "1", "3"))
+      }
+      withClue("with a default less: ") {
+        ok("DROP TABLE cort_ev")
+        ok(naming("cort_ev", "cort_fresh", "id INT, v INT")) shouldBe DdlResult(true)
+        ok("INSERT INTO cort_ev (id) VALUES (2)")
+        stored("cort_ev", "id", "v") shouldBe Seq(Seq("2", "2", ""))
+      }
+      withClue("one that says no table, as before 0.27.0: ") {
+        val written = pipelineNamed("cort_fresh")
+        val before = json.createObjectNode()
+        before.put(
+          "description",
+          written.path("description").asText().replace(" -- written for table cort_ev", "")
+        )
+        before.set[JsonNode]("processors", written.path("processors"))
+        ok("DROP TABLE cort_ev")
+        raw("PUT", "/_ingest/pipeline/cort_fresh", before.toString)._1 shouldBe 200
+        val columns = "k INT, w INT"
+        def again(): String =
+          s"CREATE TABLE cort_ev ($columns, PRIMARY KEY (k)) " +
+          "OPTIONS (settings = (default_pipeline = 'cort_fresh'))"
+        refusal(again()).message should include("run DROP PIPELINE cort_fresh first")
+        ok("DROP PIPELINE cort_fresh")
+        ok(again()) shouldBe DdlResult(true)
+        ok("INSERT INTO cort_ev (k, w) VALUES (7, 8)")
+        stored("cort_ev", "k", "w") shouldBe Seq(Seq("7", "7", "8"))
+      }
+    }
+  }
+
+  /** 0.26.0 replaced the table: the next row of `cort_ev2` had neither `a` nor `b`, but a `c`. */
+  "A table that shares its pipeline" should "not be replaced by one that changes it" in {
+    withMine { _ =>
+      val columns = "id INT, a INT DEFAULT 1, b INT DEFAULT 2"
+      val other = naming("cort_ev", "cort_fresh", "id INT, c INT DEFAULT 9", replacing = true)
+      ok(naming("cort_ev", "cort_fresh", columns)) shouldBe DdlResult(true)
+      ok(naming("cort_ev2", "cort_fresh", columns)) shouldBe DdlResult(true)
+      val shared = pipelineNamed("cort_fresh")
+      val uuid = uuidOf("cort_ev")
+      refusal(other).message should include("'cort_fresh' exists and 'cort_ev2' runs it")
+      uuidOf("cort_ev") shouldBe uuid
+      pipelineNamed("cort_fresh") shouldBe shared
+      leftovers() shouldBe empty
+      ok("INSERT INTO cort_ev2 (id) VALUES (5)")
+      stored("cort_ev2", "id", "a", "b", "c") shouldBe Seq(Seq("5", "5", "1", "2", ""))
+
+      withClue("an ALTER TABLE that changes it says so: ") {
+        ok("ALTER TABLE cort_ev ADD COLUMN c INT DEFAULT 9") shouldBe DdlResult(
+          true,
+          Seq(
+            "The pipeline 'cort_fresh' was changed, and 'cort_ev2' runs it: the rows written " +
+            "there go through the changed processors too"
+          )
+        )
+        ok("INSERT INTO cort_ev2 (id) VALUES (6)")
+        stored("cort_ev2", "id", "a", "b", "c") shouldBe
+        Seq(Seq("5", "5", "1", "2", ""), Seq("6", "6", "1", "2", "9"))
+      }
+
+      withClue("nor when a hidden index or a template runs it: ") {
+        ok("DROP TABLE cort_ev2")
+        // hidden by its setting alone, or by its name where there is no such setting
+        val hides = ElasticsearchVersion.supportsHiddenIndices(elasticVersion)
+        val hidden = if (hides) "cort_hidden" else ".cort_hidden"
+        val runs = """"index.default_pipeline":"cort_fresh""""
+        try {
+          raw(
+            "PUT",
+            s"/$hidden",
+            s"""{"settings":{${if (hides) """"index.hidden":true,""" else ""}$runs}}"""
+          )._1 shouldBe 200
+          refusal(other).message should include(s"'$hidden' runs it")
+          raw("DELETE", s"/$hidden")
+          client
+            .createTemplate(
+              "cort_runs",
+              s"""{"index_patterns":["cort_runs_*"],"order":1,"settings":{$runs}}"""
+            )
+            .get shouldBe true
+          refusal(other).message should include("'cort_runs' runs it")
+        } finally {
+          raw("DELETE", s"/$hidden")
+          Try(client.deleteTemplate("cort_runs", ifExists = true))
+          ()
+        }
+      }
+
+      withClue("once no other runs it: ") {
+        ok(other) shouldBe DdlResult(true)
+        ok("INSERT INTO cort_ev (id) VALUES (8)")
+        stored("cort_ev", "id", "a", "c") shouldBe Seq(Seq("8", "8", "", "9"))
+      }
+
+      withClue("the way out of a refusal, DROP PIPELINE, deletes none an index runs: ") {
+        raw("DELETE", "/_ingest/pipeline/cort_fresh")._1 shouldBe (if (es6) 200 else 400)
+      }
+    }
+  }
+
+  /** 0.26.0 wrote it in the order of the second table: `a` was NULL in the new rows of the first.
+    */
+  "A pipeline two tables share" should "keep the order of its computed columns" in {
+    withMine { _ =>
+      ok(
+        naming(
+          "cort_ev",
+          "cort_fresh",
+          "id INT, n INT, z INT SCRIPT AS (n + 1), a INT SCRIPT AS (z + 1)"
+        )
+      ) shouldBe DdlResult(true)
+      val shared = pipelineNamed("cort_fresh")
+      // the columns by name, as SHOW CREATE TABLE writes them
+      ok(
+        naming(
+          "cort_ev2",
+          "cort_fresh",
+          "a INT SCRIPT AS (z + 1), id INT, n INT, z INT SCRIPT AS (n + 1)"
+        )
+      ) match {
+        case DdlResult(true, Seq(warning)) => warning should include("'cort_ev' runs it")
+        case answer                        => fail(s"expected one warning, got $answer")
+      }
+      pipelineNamed("cort_fresh") shouldBe shared
+      ok("INSERT INTO cort_ev (id, n) VALUES (1, 10)")
+      stored("cort_ev", "id", "n", "z", "a") shouldBe Seq(Seq("1", "1", "10", "11", "12"))
+    }
+  }
+
+  "An ALTER TABLE that names a pipeline that holds the same" should "leave the table its own" in {
+    withMine { _ =>
+      ok("CREATE TABLE cort_ev (id INT, a INT DEFAULT 1, PRIMARY KEY (id))")
+      ok(naming("cort_ev2", "cort_fresh", "id INT, a INT DEFAULT 1"))
+      ok("ALTER TABLE cort_ev SET SETTING default_pipeline = 'cort_fresh'")
+      val own = "cort_ev_ddl_default_pipeline"
+      settingsOf("cort_ev").path("default_pipeline").asText() shouldBe own
+      client.loadSchema("cort_ev").get.defaultPipelineName shouldBe Some(own)
+      val shared = pipelineNamed("cort_fresh")
+      refusal(
+        naming("cort_ev", "cort_fresh", "id INT, b INT DEFAULT 2", replacing = true)
+      ).message should include("'cort_fresh' exists and is not the table's")
+      pipelineNamed("cort_fresh") shouldBe shared
+    }
+  }
+
+  "A partitioned table" should "be created again with the pipeline it names" in {
+    withMine { before =>
+      val table = "cort_part"
+      def partitioned(columns: String, pipeline: String): String =
+        s"CREATE TABLE $table ($columns, d DATE, PRIMARY KEY (id)) PARTITION BY d (MONTH) " +
+        s"OPTIONS (settings = (default_pipeline = '$pipeline'))"
+      try {
+        refusal(partitioned("id INT", mine)).message should include(s"'$mine' exists")
+        pipelineNamed(mine) shouldBe before
+        ok(partitioned("id INT", "cort_fresh")) shouldBe DdlResult(true)
+        ok(partitioned("id INT, v INT DEFAULT 3", "cort_fresh")) shouldBe DdlResult(true)
+        ok(s"SHOW CREATE TABLE $table") match {
+          case SQLResult(sql) =>
+            withClue(s"[$sql] ") {
+              sql should include("DEFAULT 3")
+              ok(sql) shouldBe DdlResult(true)
+            }
+          case other => fail(s"SHOW CREATE TABLE: $other")
+        }
+      } finally {
+        Try(client.deleteTemplate(table, ifExists = true))
+        ()
+      }
+    }
+  }
+
+  /** The table declares no processor for it: the user's runs after the table's own. */
+  "A final pipeline of the user's" should "run on the rows of a new table, unchanged" in {
+    // the setting comes with Elasticsearch 7.5
+    if (ElasticsearchVersion.isAtLeast(elasticVersion, 7, 5)) withMine { before =>
+      ok(
+        "CREATE TABLE cort_ev (id INT, v INT DEFAULT 3, PRIMARY KEY (id)) " +
+        s"OPTIONS (settings = (final_pipeline = '$mine'))"
+      ) shouldBe DdlResult(true)
+      ok("INSERT INTO cort_ev (id) VALUES (1)")
+      stored("cort_ev", "id", "v", "tag") shouldBe Seq(Seq("1", "1", "3", "x"))
+      pipelineNamed(mine) shouldBe before
+    }
+  }
+
+  // ---- an option no table reads -----------------------------------------------------------------
+
+  /** 0.26.0 answered a plain success. */
+  "An option written outside the settings" should "be ignored, and said to be" in {
+    def shards(table: String): (String, String) = {
+      val settings = settingsOf(table)
+      (
+        settings.path("number_of_shards").asText(),
+        settings.path("number_of_replicas").asText()
+      )
+    }
+    val columns = "(id INT, PRIMARY KEY (id))"
+    Seq("cort_opt", "cort_opt_ctl", "cort_opt_set").foreach(drop)
+    val form = "(settings = (number_of_shards = 3, number_of_replicas = 0))"
+    ok(
+      s"CREATE TABLE cort_opt $columns OPTIONS (number_of_shards = 3, number_of_replicas = 0)"
+    ) shouldBe DdlResult(
+      true,
+      Seq(
+        s"Options number_of_shards, number_of_replicas were ignored. Write them as OPTIONS $form"
+      )
+    )
+    ok(s"CREATE TABLE cort_opt_ctl $columns") shouldBe DdlResult(true)
+    shards("cort_opt") shouldBe shards("cort_opt_ctl")
+    ok(s"CREATE TABLE cort_opt_set $columns OPTIONS $form") shouldBe DdlResult(true)
+    shards("cort_opt_set") shouldBe (("3", "0"))
   }
 
   // ---- index templates --------------------------------------------------------------------------

@@ -115,6 +115,10 @@ trait IndicesApi extends ElasticClientHelpers with SchemaCacheTtlApi {
     */
   private val schemaAliasTargets = new ConcurrentHashMap[String, String]()
 
+  /** The index `name` stands for when it is an alias whose schema was loaded, else `name`. */
+  private[client] def aliasedIndex(name: String): String =
+    Option(schemaAliasTargets.get(name)).getOrElse(name)
+
   // ========================================================================
   // PUBLIC METHODS
   // ========================================================================

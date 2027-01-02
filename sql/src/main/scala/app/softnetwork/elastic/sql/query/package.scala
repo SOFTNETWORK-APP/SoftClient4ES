@@ -42,11 +42,11 @@ import app.softnetwork.elastic.sql.operator.{
 }
 import app.softnetwork.elastic.sql.operator.math.ArithmeticExpression
 import app.softnetwork.elastic.sql.schema.{
+  artificialKey,
   declaredSettings,
   keyFamily,
   mixedMappings,
   nestedArrayRefusal,
-  sqlConfig,
   validateScriptReferences,
   Column,
   CompositeKey,
@@ -54,11 +54,13 @@ import app.softnetwork.elastic.sql.schema.{
   IngestPipelineType,
   IngestProcessor,
   IngestProcessorType,
+  MappingsRules,
   PartitionDate,
   RemoveProcessor,
   RenameProcessor,
   ScriptProcessor,
   SetProcessor,
+  SettingsRules,
   Table => Schema,
   TableType
 }
@@ -6358,6 +6360,10 @@ package object query {
   private def hasScript(column: Column): Boolean =
     column.script.isDefined || column.multiFields.exists(hasScript)
 
+  /** The entries of a CREATE TABLE's `OPTIONS (...)`: no table reads an option of another name. */
+  private val tableOptions: Set[String] =
+    Set("mappings", "settings", "aliases", "materialized_views")
+
   case class CreateTable(
     table: String,
     ddl: Either[SearchStatement, List[Column]],
@@ -6428,8 +6434,7 @@ package object query {
       }
     }
 
-    private val artificialPkColumnName: String =
-      s"${table}_${sqlConfig.artificialPrimaryKeyColumnName}"
+    private val artificialPkColumnName: String = artificialKey(table)
 
     lazy val columns: Seq[Column] = {
       val artificialPkColumn = if (primaryKey.isEmpty) {
@@ -6500,6 +6505,63 @@ package object query {
           case _ => Nil
         }
       case None => Nil
+    }
+
+    /** An option no table reads, as entries of the `OPTIONS` that are: their paths and values. */
+    private def readEntries(name: String, value: Value[_]): List[(String, Value[_])] = {
+      def settingsOf(declared: ListMap[String, Value[_]]): List[(String, Value[_])] =
+        declaredSettings(declared).toList.map { case (key, setting) =>
+          (s"settings.$key", setting: Value[_])
+        }
+      (name.toLowerCase(java.util.Locale.ROOT), value) match {
+        case ("settings", ObjectValue(declared))        => settingsOf(declared)
+        case (entry, _) if tableOptions.contains(entry) => List((entry, value))
+        case _ if MappingsRules.isRootParameter(name)   => List((s"mappings.$name", value))
+        case _ => settingsOf(ListMap[String, Value[_]](name -> value))
+      }
+    }
+
+    /** What the answer of the statement says of it: the options no table reads, an index setting
+      * outside `settings` being the usual one, and the form in which they are applied. Not for
+      * `default_pipeline`: a table runs its own, and the setting only names it.
+      */
+    private[elastic] lazy val warnings: Seq[String] = {
+      val pipeline = "settings.default_pipeline"
+      val ignored = options.toList
+        .filterNot { case (name, _) => tableOptions.contains(name) }
+        .map { case (name, value) => (name, readEntries(name, value)) }
+      val written = ignored
+        .map { case (name, entries) => (name, entries.filterNot(_._1 == pipeline)) }
+        .filter(_._2.nonEmpty)
+      val form = written.flatMap(_._2).foldLeft(ObjectValue.empty) { case (all, (path, value)) =>
+        all.set(path, value)
+      }
+      // Elasticsearch refuses a setting it does not have
+      val unknown = written
+        .flatMap(_._2.map(_._1))
+        .filter(_.startsWith("settings."))
+        .map(_.stripPrefix("settings."))
+        .filterNot(SettingsRules.isKnown)
+      val condition = unknown match {
+        case Nil                    => ""
+        case _ if written.size == 1 => " if it is an index setting"
+        case setting :: Nil         => s" if $setting is an index setting"
+        case settings               => s" if ${settings.mkString(", ")} are index settings"
+      }
+      val applied = written.map(_._1) match {
+        case Nil => Nil
+        case name :: Nil =>
+          List(s"Option $name was ignored. Write it as OPTIONS ${form.ddl}$condition")
+        case names =>
+          List(
+            s"Options ${names.mkString(", ")} were ignored. Write them as OPTIONS ${form.ddl}$condition"
+          )
+      }
+      if (ignored.exists(_._2.exists(_._1 == pipeline)))
+        applied :+
+        s"Option default_pipeline was ignored: $table runs its own pipeline. Use ALTER PIPELINE " +
+        s"${defaultPipeline.name} ADD PROCESSOR to add your processors to it"
+      else applied
     }
 
     lazy val tableType: TableType = (mappings.get("_meta") match {

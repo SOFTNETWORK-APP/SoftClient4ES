@@ -2433,8 +2433,11 @@ package object schema {
     pipelineType: IngestPipelineType,
     processors: Seq[IngestProcessor]
   ) extends DdlToken {
-    def sql: String =
-      s"CREATE OR REPLACE PIPELINE $name WITH PROCESSORS (${processors.map(_.sql.trim).mkString(", ")})"
+
+    /** How the statement of this pipeline begins: so does the description elasticsql gives it. */
+    private[schema] def head: String = s"CREATE OR REPLACE PIPELINE $name WITH PROCESSORS ("
+
+    def sql: String = s"$head${processors.map(_.sql.trim).mkString(", ")})"
 
     def node: ObjectNode = {
       val node = mapper.createObjectNode()
@@ -2448,8 +2451,7 @@ package object schema {
       node
     }
 
-    override def ddl: String =
-      s"CREATE OR REPLACE PIPELINE $name WITH PROCESSORS (${processors.map(_.ddl.trim).mkString(", ")})"
+    override def ddl: String = s"$head${processors.map(_.ddl.trim).mkString(", ")})"
 
     def json: String = mapper.writeValueAsString(node)
 
@@ -2712,6 +2714,45 @@ package object schema {
       val previous = Seq(before, kept).map(_.copy(name = name)) :+ this
       PipelineRewrite(diff(compared), written, positions.map(verbatim.processors), stored, previous)
     }
+
+    /** What Elasticsearch `stored`, beside this pipeline, which a statement would write in its
+      * place. `None` when it holds what this one cannot: a key of a processor the typed read leaves
+      * out (`tag`, its `on_failure`, its `params`), a key of its own other than its `description`,
+      * or a processor the typed read refuses.
+      */
+    private[elastic] def over(stored: String): Option[StoredPipeline] =
+      scala.util
+        .Try {
+          val root = mapper.readTree(stored)
+          val read = IngestPipeline(name, stored, Some(pipelineType))
+          val verbatim = IngestPipeline.verbatim(name, stored, pipelineType)
+          val whole =
+            !Seq("on_failure", "version", "_meta").exists(root.has(_)) &&
+            read.processors.zip(verbatim.processors).forall { case (typed, kept) =>
+              kept.properties.keySet.subsetOf(typed.properties.keySet)
+            }
+          if (whole)
+            Some(
+              StoredPipeline(
+                read,
+                description = Option(root.get("description")).map(_.asText()),
+                changes = read.diff(this),
+                ordered = read.processors.size == processors.size &&
+                  read.processors.zip(processors).forall { case (held, declared) =>
+                    held.diff(declared).isEmpty
+                  }
+              )
+            )
+          else None
+        }
+        .toOption
+        .flatten
+
+    /** Does Elasticsearch hold in `stored` the processors of this pipeline, in any order, and
+      * nothing else?
+      */
+    private[elastic] def isStoredAs(stored: String): Boolean =
+      over(stored).exists(_.changes.isEmpty)
   }
 
   object IngestPipeline {
@@ -2749,7 +2790,69 @@ package object schema {
         processors = processors
       )
     }
+
+    private val WrittenFor = " -- written for table "
+
+    /** `sql`, the description elasticsql gives a pipeline, for the one of `table` whose name its
+      * settings give: nothing else says whose it is once the table is dropped.
+      */
+    private[elastic] def describedFor(table: String, sql: String): String =
+      s"$sql$WrittenFor$table"
+
+    /** `description` without what [[describedFor]] adds, and the table it names. */
+    private[elastic] def described(description: String): (String, Option[String]) =
+      description.lastIndexOf(WrittenFor) match {
+        case -1 => (description, None)
+        case at => (description.take(at), Some(description.drop(at + WrittenFor.length)))
+      }
   }
+
+  /** A pipeline `read` from Elasticsearch, beside the one a statement would write in its place
+    * ([[IngestPipeline.over]]).
+    *
+    * @param description
+    *   its own, which [[IngestPipeline.diff]] does not compare
+    * @param changes
+    *   what the other one changes in its processors, whatever their order
+    * @param ordered
+    *   it holds the processors of the other one, in the same order
+    */
+  private[elastic] final case class StoredPipeline(
+    read: IngestPipeline,
+    description: Option[String],
+    changes: List[PipelineDiff],
+    ordered: Boolean
+  ) {
+
+    /** Does the other one hold every processor of this one? */
+    def losesNothing: Boolean = changes.forall {
+      case _: ProcessorAdded => true
+      case _                 => false
+    }
+
+    /** Was it written for the table `table`? Its description says so or, before `0.27.0`, it is the
+      * one elasticsql gives, and a processor is one a `CREATE TABLE` writes for that table alone:
+      * its generated key, or the routing to its partitions.
+      */
+    def isWrittenFor(table: String): Boolean =
+      description.map(IngestPipeline.described).exists {
+        case (_, Some(owner)) => owner == table
+        case (statement, _) =>
+          statement.startsWith(read.head) && read.processors.exists {
+            case key: SetProcessor =>
+              key.column == artificialKey(table) && key.defaultValue.contains("{{_id}}")
+            case partition: DateIndexNameProcessor => partition.prefix == partitionPrefix(table)
+            case _                                 => false
+          }
+      }
+  }
+
+  /** The column that holds the `_id` of a row of the table `table`, declared without a key. */
+  private[elastic] def artificialKey(table: String): String =
+    s"${table}_${sqlConfig.artificialPrimaryKeyColumnName}"
+
+  /** What the name of a partition of the table `table` begins with; the day it starts follows. */
+  private[elastic] def partitionPrefix(table: String): String = s"$table-"
 
   // ========================================================================
   // SCHEMA COMPONENTS
@@ -3526,7 +3629,7 @@ package object schema {
         column = column,
         dateRounding = dateRounding,
         dateFormats = dateFormats,
-        prefix = s"${table.name}-"
+        prefix = partitionPrefix(table.name)
       )
   }
 

@@ -88,6 +88,7 @@ import app.softnetwork.elastic.sql.query.{
 }
 import app.softnetwork.elastic.sql.schema.{
   copyableSettings,
+  partitionPrefix,
   validateScriptReferences,
   ColumnTypeChanged,
   Impossible,
@@ -690,25 +691,31 @@ class TableExecutor(
             // beside the table yet (issue #385 review, B-1). So is the judgement of an AS SELECT's
             // population statement (TF-2d-F6), which the route then runs as judged.
             ctasTargetTable(indexName, create, single, replacing = true) match {
-              case Left(error)                => Future.successful(ElasticFailure(error))
-              case Right((table, population)) =>
+              case Left(error) => Future.successful(ElasticFailure(error))
+              case Right(Target(table, population, kept, warnings)) =>
                 // TF-2c (A-13) -- the rows' key checked before anything is built, as the table is
                 withKeysChecked(indexName, table, population) { checked =>
                   // proceed with replacement
                   logger.info(s"♻️ Replacing index $indexName.")
-                  replaceExistingIndex(indexName, table, partitioned, population, checked)
+                  warned(
+                    create.warnings ++ warnings,
+                    replaceExistingIndex(indexName, table, partitioned, population, checked, kept)
+                  )
                 }
             }
 
           // 4) Index not exists → creation
           case ElasticSuccess(false) =>
             ctasTargetTable(indexName, create, single, replacing = false) match {
-              case Left(error)                => Future.successful(ElasticFailure(error))
-              case Right((table, population)) =>
+              case Left(error) => Future.successful(ElasticFailure(error))
+              case Right(Target(table, population, kept, warnings)) =>
                 // TF-2c (A-13) -- the rows' key checked before any pipeline or index is created
                 withKeysChecked(indexName, table, population) { checked =>
                   // proceed with creation
-                  createNonExistentIndex(indexName, table, partitioned, population, checked)
+                  warned(
+                    create.warnings ++ warnings,
+                    createNonExistentIndex(indexName, table, partitioned, population, checked, kept)
+                  )
                 }
             }
 
@@ -833,6 +840,21 @@ class TableExecutor(
     }
   }
 
+  /** `answer`, with `warnings` when the table was created. They are not logged: some statements are
+    * written by a program, whose user can do nothing about them.
+    */
+  private def warned(
+    warnings: Seq[String],
+    answer: Future[ElasticResult[QueryResult]]
+  )(implicit ec: ExecutionContext): Future[ElasticResult[QueryResult]] =
+    if (warnings.isEmpty) answer
+    else
+      answer.map {
+        case ElasticSuccess(created @ DdlResult(true, _)) =>
+          ElasticSuccess(created.copy(warnings = created.warnings ++ warnings))
+        case other => other
+      }
+
   /* Alter existing index
    */
   private def alterExistingIndex(
@@ -844,6 +866,8 @@ class TableExecutor(
     // load existing index schema
     api.loadSchema(indexName) match {
       case ElasticSuccess(schema) =>
+        // the table's: the one the statement gives and, when that is an alias, its index
+        val names = Seq(indexName, api.aliasedIndex(indexName)).distinct
         logger.info(
           s"🔄 Merging existing index $indexName DDL with new DDL."
         )
@@ -953,6 +977,20 @@ class TableExecutor(
           Future.successful(ElasticResult.success(DdlResult(false)))
         } else {
           logger.info(s"🔄 Updating index $indexName with changes: $diff")
+          val changes = diff
+          def answered(
+            altered: Either[ElasticError, Boolean]
+          ): Future[ElasticResult[QueryResult]] =
+            altered match {
+              case Right(true) =>
+                api.updateSchema(indexName, runningAs(schema, updatedTable))
+                Future.successful(
+                  ElasticSuccess(DdlResult(true, changedForOthers(names, schema, changes)))
+                )
+              case Right(_) => Future.successful(ElasticSuccess(DdlResult(false)))
+              case Left(error) =>
+                Future.successful(ElasticFailure(error.copy(operation = Some("schema"))))
+            }
           diff.safety match {
 
             // ------------------------------------------------------------
@@ -960,49 +998,38 @@ class TableExecutor(
             // ------------------------------------------------------------
             case Safe =>
               logger.info(s"🔧 Applying SAFE ALTER TABLE changes on $indexName.")
-              applyUpdatesInPlace(
-                indexName,
-                updatedTable,
-                diff,
-                defaultPipelineRewrite,
-                finalPipelineRewrite
-              ) match {
-                case Right(result) =>
-                  if (result) api.updateSchema(indexName, updatedTable)
-                  Future.successful(ElasticSuccess(DdlResult(result)))
-                case Left(error) =>
-                  Future.successful(ElasticFailure(error.copy(operation = Some("schema"))))
-              }
+              answered(
+                applyUpdatesInPlace(
+                  indexName,
+                  updatedTable,
+                  diff,
+                  defaultPipelineRewrite,
+                  finalPipelineRewrite
+                )
+              )
 
             // ------------------------------------------------------------
             // UNSAFE → reindex
             // ------------------------------------------------------------
             case UnsafeReindex =>
               logger.warn(s"⚠️ ALTER TABLE requires REINDEX for $indexName.")
-              migrateToNewSchema(
-                indexName,
-                schema,
-                // the settings the statement leaves, but those that cannot be copied and the
-                // pipelines: the migration sets them itself, and gives the index its own back
-                updatedTable.copy(
-                  settings = withoutReadOnlyBlocks(
-                    indexName,
-                    copyableSettings(updatedTable.settings -- IndexMigration.pipelineSettings)
-                  ) ++
-                    schema.settings.filter { case (key, _) =>
-                      IndexMigration.pipelineSettings.contains(key)
-                    }
-                ),
-                diff,
-                defaultPipelineRewrite,
-                finalPipelineRewrite
-              ) match {
-                case Right(result) =>
-                  if (result) api.updateSchema(indexName, updatedTable)
-                  Future.successful(ElasticSuccess(DdlResult(result)))
-                case Left(error) =>
-                  Future.successful(ElasticFailure(error.copy(operation = Some("schema"))))
-              }
+              answered(
+                migrateToNewSchema(
+                  indexName,
+                  schema,
+                  // the settings the statement leaves, but those that cannot be copied and the
+                  // pipelines: the migration sets them itself, and gives the index its own back
+                  updatedTable.copy(
+                    settings = withoutReadOnlyBlocks(
+                      indexName,
+                      copyableSettings(updatedTable.settings -- IndexMigration.pipelineSettings)
+                    ) ++ pipelineSettingsOf(schema)
+                  ),
+                  diff,
+                  defaultPipelineRewrite,
+                  finalPipelineRewrite
+                )
+              )
 
             // ------------------------------------------------------------
             // IMPOSSIBLE
@@ -1028,6 +1055,53 @@ class TableExecutor(
         )
     }
   }
+
+  private def pipelineSettingsOf(table: Table): ListMap[String, sql.Value[_]] =
+    table.settings.filter { case (key, _) => IndexMigration.pipelineSettings.contains(key) }
+
+  /** `altered`, the table an ALTER TABLE declares, with the pipelines its index runs: those of
+    * `loaded`, whatever the statement names.
+    */
+  private def runningAs(loaded: Table, altered: Table): Table =
+    if (pipelineSettingsOf(altered) == pipelineSettingsOf(loaded)) altered
+    else
+      altered.copy(settings =
+        altered.settings -- IndexMigration.pipelineSettings ++ pipelineSettingsOf(loaded)
+      )
+
+  /** What an ALTER TABLE of `loaded`, whose index has these `names`, says of the pipelines its
+    * `changes` changed. Who runs them is asked (two GETs) of a pipeline whose name the settings of
+    * the table gave, never of one core named.
+    */
+  private def changedForOthers(
+    names: Seq[String],
+    loaded: Table,
+    changes: TableDiff
+  ): Seq[String] = {
+    val changed =
+      (if (changes.defaultPipeline.isEmpty) Nil else Seq(loaded.defaultPipeline)) ++
+      (if (changes.finalPipeline.isEmpty) Nil else Seq(loaded.finalPipeline))
+    changed
+      .filterNot(pipeline => names.exists(isOwnName(_, pipeline)))
+      .flatMap(pipeline =>
+        changedFor(pipeline.name, runElsewhere(pipeline.name, loaded, names)).toList
+      )
+  }
+
+  /** What the answer of a statement that changed `pipeline` says of the `others` that run it, or
+    * may.
+    */
+  private def changedFor(pipeline: String, others: Others): Option[String] =
+    if (others.names.nonEmpty)
+      Some(
+        s"The pipeline '$pipeline' was changed, and ${runIt(others.names)}: the rows written " +
+        "there go through the changed processors too"
+      )
+    else
+      others.unread.map(why =>
+        s"The pipeline '$pipeline' was changed, and another table may run it: $why. If one does, " +
+        "the rows written there go through the changed processors too"
+      )
 
   /** TF-2c (A-13) -- `route` -- a CREATE route -- given the documents the AS SELECT writes, read
     * and their PRIMARY KEY checked BEFORE any DDL when the rows of `population`'s SELECT (the
@@ -1098,13 +1172,17 @@ class TableExecutor(
     *     `indexName`: the definition alone is judged, by an empty temporary index
     *     ([[judgedDefinition]]), then the index is deleted and created. An error while the rows of
     *     a partitioned table are written comes after the deletion.
+    *
+    * @param kept
+    *   the pipelines it runs and does not write ([[Target]])
     */
   private def replaceExistingIndex(
     indexName: String,
     table: Table,
     partitioned: Boolean,
     population: Option[Insert],
-    checked: Option[Array[String]]
+    checked: Option[Array[String]],
+    kept: Seq[String]
   )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
 
     logger.info(s"♻️ Replacing existing index $indexName.")
@@ -1112,7 +1190,7 @@ class TableExecutor(
     population match {
       case Some(insert) if !partitioned && table.partitionBy.isEmpty =>
         replaceWithRows(indexName, table, insert, checked)
-      case _ => replaceOnceJudged(indexName, table, partitioned, population, checked)
+      case _ => replaceOnceJudged(indexName, table, partitioned, population, checked, kept)
     }
   }
 
@@ -1129,6 +1207,7 @@ class TableExecutor(
     partitioned: Boolean,
     population: Option[Insert],
     checked: Option[Array[String]],
+    kept: Seq[String],
     reason: Option[String] = None
   )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
     readsRowsOf(population.toList.flatMap(readBy), indexName) match {
@@ -1167,7 +1246,7 @@ class TableExecutor(
     }
 
     // 2. Recreate index using the same logic as createNonExistentIndex
-    createNonExistentIndex(indexName, table, partitioned, population, checked)
+    createNonExistentIndex(indexName, table, partitioned, population, checked, kept)
   }
 
   /** The temporary index a table is built in beside the one it replaces.
@@ -1227,6 +1306,7 @@ class TableExecutor(
             partitioned = false,
             Some(insert),
             checked,
+            kept = Nil,
             Some(reason)
           )
       }
@@ -1799,24 +1879,18 @@ class TableExecutor(
       else named.setDefaultPipelineName(pipeline.name)
     }
 
-  /** Writes `pipelines`; the first failure stops. */
+  /** Writes `pipelines`; the first failure stops.
+    *
+    * @param theTable
+    *   they are those `indexName` runs, not those of a temporary index ([[writePipeline]])
+    */
   private def installPipelines(
     indexName: String,
-    pipelines: Seq[IngestPipeline]
+    pipelines: Seq[IngestPipeline],
+    theTable: Boolean = false
   ): ElasticResult[Boolean] =
     pipelines.iterator
-      .map(pipeline =>
-        createIndexPipeline(
-          indexName,
-          CreatePipeline(
-            pipeline.name,
-            pipeline.pipelineType,
-            ifNotExists = true,
-            orReplace = false,
-            pipeline.processors
-          )
-        )
-      )
+      .map(createIndexPipeline(indexName, _, theTable))
       .collectFirst { case failure @ ElasticFailure(_) => failure }
       .getOrElse(ElasticResult.success(true))
 
@@ -1950,6 +2024,22 @@ class TableExecutor(
     error
   }
 
+  /** What a CREATE TABLE makes, once nothing refuses it ([[ctasTargetTable]]).
+    *
+    * @param population
+    *   the statement that fills it, as judged
+    * @param kept
+    *   the pipelines it runs and does not write: Elasticsearch holds what it declares
+    * @param warnings
+    *   what the answer says of them
+    */
+  private case class Target(
+    table: Table,
+    population: Option[Insert],
+    kept: Seq[String] = Nil,
+    warnings: Seq[String] = Nil
+  )
+
   /** The table a `CREATE TABLE` will create, VALIDATED, and -- `AS SELECT` -- the population
     * statement it will run, JUDGED ([[judgedPopulation]]) — the single place both CREATE routes get
     * their target and their population from, and, with [[withKeysChecked]], the only place either
@@ -1972,7 +2062,7 @@ class TableExecutor(
     create: CreateTable,
     single: Option[SingleSearch],
     replacing: Boolean
-  ): Either[ElasticError, (Table, Option[Insert])] = {
+  ): Either[ElasticError, Target] = {
     // A CTAS that reads its own target. One that REPLACES it may: its rows are built beside the
     // target, which is deleted once they are all there (`replaceWithRows`). It is refused where
     // that does not hold: a new table (there is nothing to read); a partitioned one, whose index is
@@ -1994,7 +2084,7 @@ class TableExecutor(
       single.exists(joinedExpressions(_).exists(readsTarget))
     ) return Left(selfReadRefusal(indexName))
 
-    val (table, population): (Table, Option[Insert]) =
+    val (declared, population): (Table, Option[Insert]) =
       single match {
         case Some(single) =>
           single.from.tables.map(_.name).toSet.headOption match {
@@ -2064,6 +2154,7 @@ class TableExecutor(
         case _ =>
           (create.schema, None)
       }
+    val (table, ownPipeline) = withOwnPipeline(declared)
 
     validateScriptReferences(table) match {
       case Left(reason) =>
@@ -2076,8 +2167,298 @@ class TableExecutor(
         )
       // the partition key a SELECT copies from its source: the rows go to `<t>-<date>`
       case Right(_) if selfRead && table.partitionBy.isDefined => Left(selfReadRefusal(indexName))
-      case Right(_)                                            => Right((table, population))
+      case Right(_) =>
+        declaredPipelines(table).foldLeft[Either[ElasticError, Target]](
+          Right(Target(table, population, warnings = ownPipeline ++ pipelinesOfOthers(table)))
+        ) {
+          case (Right(target), pipeline) =>
+            namedPipeline(table, pipeline, replacing).map { named =>
+              target.copy(
+                kept = if (named.written) target.kept else target.kept :+ pipeline.name,
+                warnings = target.warnings ++ named.warnings
+              )
+            }
+          case (refused, _) => refused
+        }
     }
+  }
+
+  /** What a CREATE TABLE does with a pipeline it names ([[namedPipeline]]).
+    *
+    * @param written
+    *   it writes it; else it runs it as it is
+    * @param warnings
+    *   what its answer says of it
+    */
+  private case class NamedPipeline(written: Boolean, warnings: Seq[String] = Nil)
+
+  /** What a CREATE TABLE of `table` does with the pipeline `declared`, which holds what the table
+    * declares under the name its settings give it, or core's.
+    *
+    *   - It is written when no pipeline has that name, or when it is the table's and nothing else
+    *     runs it. It is the table's when its name is the one core gives (`SHOW CREATE TABLE` names
+    *     it), when the table in place runs it, when it was written for a table of that name, since
+    *     dropped ([[StoredPipeline.isWrittenFor]]), or when nothing it holds is lost. When the
+    *     others that run it cannot all be read, it is written and the answer says so.
+    *   - It is run as it is when it holds the same processors. In another order, it is written
+    *     unless another table runs it, whose computed columns may depend on that order.
+    *   - `Left`, nothing is created: the processors of another table, or of the user, would be
+    *     replaced.
+    *
+    * No request for a pipeline core named, one GET for a name nobody has, four at most.
+    *
+    * @param replacing
+    *   there is an index of the name of the table
+    */
+  private def namedPipeline(
+    table: Table,
+    declared: IngestPipeline,
+    replacing: Boolean
+  ): Either[ElasticError, NamedPipeline] = {
+    val indexName = table.name
+    val name = declared.name
+    val setting = pipelineSetting(declared.pipelineType)
+
+    def refused(state: String, ways: String): Either[ElasticError, NamedPipeline] =
+      Left(
+        pipelineRefusal(
+          s"CREATE TABLE $indexName",
+          name,
+          state,
+          "the processors of the table would replace those it holds, so nothing was created or " +
+          s"replaced. Leave $setting out of the settings$ways"
+        )
+      )
+
+    // a pipeline of the table: written, or what is done when others run it
+    def writtenUnless(
+      shared: String => Either[ElasticError, NamedPipeline]
+    ): Either[ElasticError, NamedPipeline] = {
+      val others = runElsewhere(name, table, Seq(indexName))
+      if (others.names.nonEmpty) shared(runIt(others.names))
+      else Right(NamedPipeline(written = true, changedFor(name, others).toList))
+    }
+
+    def over(json: String): Either[ElasticError, NamedPipeline] = {
+      val stored = declared.over(json)
+      if (stored.exists(_.ordered)) Right(NamedPipeline(written = false))
+      else if (stored.exists(_.changes.isEmpty))
+        writtenUnless(why =>
+          Right(
+            NamedPipeline(
+              written = false,
+              warnings = Seq(
+                s"The pipeline '$name' was not written: it holds the processors of $indexName in " +
+                s"another order, and $why. If a computed column of $indexName reads another one, " +
+                s"leave $setting out of the settings: the table then has a pipeline of its own"
+              )
+            )
+          )
+        )
+      else {
+        val own: ElasticResult[Boolean] =
+          if (stored.exists(s => s.losesNothing || s.isWrittenFor(indexName))) ElasticSuccess(true)
+          else runsPipeline(indexName, declared, replacing)
+        def notItsOwn(state: String): Either[ElasticError, NamedPipeline] =
+          refused(
+            state,
+            ", then use ALTER PIPELINE " +
+            s"${ownPipelineName(indexName, IngestPipelineType.Default)} ADD PROCESSOR to add " +
+            "yours to the table's own, or name a pipeline that does not exist. If " +
+            s"'$name' is left from a dropped table, run DROP PIPELINE $name first"
+          )
+        own match {
+          case ElasticSuccess(true) =>
+            writtenUnless(refused(_, ", or name a pipeline that does not exist"))
+          case ElasticSuccess(_) => notItsOwn("is not the table's")
+          case ElasticFailure(error) =>
+            notItsOwn(
+              s"may not be the table's, whose settings could not be read (${reasonOf(error)})"
+            )
+        }
+      }
+    }
+
+    if (isOwnName(indexName, declared)) Right(NamedPipeline(written = true))
+    else
+      api.pipelineNameRefusal(name) match {
+        case Some(error) => Left(error.copy(operation = Some("schema")))
+        case None =>
+          api.getPipeline(name) match {
+            case ElasticSuccess(Some(json)) => over(json)
+            case ElasticSuccess(_)          => Right(NamedPipeline(written = true))
+            case ElasticFailure(error)      => Left(error.copy(operation = Some("schema")))
+          }
+      }
+  }
+
+  /** The table other than `table` whose pipeline of the type `pipelineType` core names `pipeline`.
+    */
+  private def otherTableOf(
+    pipeline: String,
+    pipelineType: IngestPipelineType,
+    table: Table
+  ): Option[String] = {
+    val suffix = ownPipelineName("", pipelineType)
+    Some(pipeline.stripSuffix(suffix)).filter { other =>
+      other.nonEmpty && other != pipeline && other != table.name
+    }
+  }
+
+  /** `table`, with a default pipeline of its own when its settings name the one core gives ANOTHER
+    * table, as the output of that table's SHOW CREATE TABLE does once the table is renamed; and
+    * what the answer says of it.
+    *
+    * The processors of that pipeline are those the columns declare, and `table` declares its own:
+    * on the other's pipeline, a statement on either table would change the rows of both. Not a
+    * final pipeline: no column declares its processors, so the table would lose them. No request.
+    */
+  private def withOwnPipeline(table: Table): (Table, Seq[String]) = {
+    val others = for {
+      name  <- table.defaultPipelineName
+      other <- otherTableOf(name, IngestPipelineType.Default, table)
+    } yield name -> other
+    others match {
+      case Some((name, other)) =>
+        val own = ownPipelineName(table.name, IngestPipelineType.Default)
+        (
+          table.copy(settings = table.settings - "default_pipeline"),
+          Seq(
+            s"The table ${table.name} runs a pipeline of its own, '$own': '$name' is the name of " +
+            s"the pipeline of a table named $other. The processors added to '$name' are not in " +
+            s"'$own'"
+          )
+        )
+      case _ => (table, Nil)
+    }
+  }
+
+  /** What the answer of a CREATE TABLE says of each pipeline `table` runs whose name is the one
+    * core gives a pipeline of another table: a statement on that table writes it as its own,
+    * whoever runs it. No request.
+    */
+  private def pipelinesOfOthers(table: Table): Seq[String] = {
+    val named = Seq(
+      "default_pipeline" -> table.defaultPipelineName,
+      "final_pipeline"   -> table.finalPipelineName
+    )
+    named.flatMap { case (setting, pipeline) =>
+      for {
+        name         <- pipeline.toList
+        pipelineType <- Seq(IngestPipelineType.Default, IngestPipelineType.Final)
+        other        <- otherTableOf(name, pipelineType, table).toList
+      } yield {
+        s"The pipeline '$name' is the one of a table named $other: a statement that changes it " +
+        s"there changes the rows written to ${table.name} too. Leave $setting out of the " +
+        s"settings: ${table.name} then has a pipeline of its own"
+      }
+    }
+  }
+
+  /** The name core gives a pipeline of the table `indexName` whose settings name none. */
+  private def ownPipelineName(indexName: String, pipelineType: IngestPipelineType): String =
+    Table(name = indexName, columns = Nil).declaredPipeline(pipelineType).name
+
+  private def isOwnName(indexName: String, pipeline: IngestPipeline): Boolean =
+    pipeline.name == ownPipelineName(indexName, pipeline.pipelineType)
+
+  private def pipelineSetting(pipelineType: IngestPipelineType): String =
+    if (pipelineType == IngestPipelineType.Final) "final_pipeline" else "default_pipeline"
+
+  /** Does the table in place, an index or -- partitioned -- an index template, run `pipeline` as
+    * the table declares it? Read live: a schema is remembered for minutes. A template that cannot
+    * be read is not the table's.
+    */
+  private def runsPipeline(
+    indexName: String,
+    pipeline: IngestPipeline,
+    isIndex: Boolean
+  ): ElasticResult[Boolean] = {
+    val setting = Seq(pipelineSetting(pipeline.pipelineType))
+    if (isIndex)
+      api
+        .indexPipelines(indexName)
+        .map(IndexMigration.running(_, pipeline.name, setting).nonEmpty)
+    else
+      ElasticSuccess(
+        api
+          .templatePipelines()
+          .map(IndexMigration.running(_, pipeline.name, setting).contains(indexName))
+          .getOrElse(false)
+      )
+  }
+
+  /** The others that run a pipeline ([[runElsewhere]]).
+    *
+    * @param names
+    *   those found, indices and index templates
+    * @param unread
+    *   what could not be read, where there may be others, and why
+    */
+  private case class Others(names: Seq[String], unread: Option[String])
+
+  /** The indices and the index templates that run `pipeline`, but those of `table`: its index, its
+    * template, its partitions and a temporary index a failure left. Each of the two reads counts
+    * when the other fails.
+    *
+    * Not seen: an index this user may not see, a component template, a legacy template from 7.8 on,
+    * and a client that names the pipeline in its requests.
+    *
+    * @param own
+    *   the names of the index of the table
+    */
+  private def runElsewhere(pipeline: String, table: Table, own: Seq[String]): Others = {
+    val indices = api.indexPipelines("*,.*").map(IndexMigration.running(_, pipeline))
+    val templates = api.templatePipelines().map(IndexMigration.running(_, pipeline))
+    // without them, `<table>-2024-01-01` is a table of its own
+    val partitioned =
+      table.partitionBy.isDefined || templates.getOrElse(Nil).contains(table.name)
+    val partition = partitionPrefix(table.name)
+    def isTable(name: String): Boolean =
+      own.exists(index => name == index || name.startsWith(s"$index~tmp~")) || (
+        partitioned && name.startsWith(partition) &&
+        name.stripPrefix(partition).matches("\\d{4}-\\d{2}-\\d{2}")
+      )
+    val unread =
+      Seq("indices" -> indices.error, "index templates" -> templates.error).collect {
+        case (what, Some(error)) => s"the $what could not be read (${reasonOf(error)})"
+      }
+    Others(
+      (indices.getOrElse(Nil) ++ templates.getOrElse(Nil)).distinct.filterNot(isTable).sorted,
+      if (unread.isEmpty) None else Some(unread.mkString(" and "))
+    )
+  }
+
+  /** Why a read failed: its status, as the message of a client holds the request and the whole
+    * answer, but for a 500, which a client also gives an answer it could not read.
+    */
+  private def reasonOf(error: ElasticError): String =
+    error.statusCode
+      .filter(_ != 500)
+      .fold(GatewayApi.excerpt(error.message))(code => s"HTTP $code")
+
+  /** What a message says of `others`, which run a pipeline. */
+  private def runIt(others: Seq[String]): String =
+    others.toList match {
+      case one :: Nil        => s"'$one' runs it"
+      case one :: two :: Nil => s"'$one' and '$two' run it"
+      case all               => s"'${all.head}' and ${all.size - 1} others run it"
+    }
+
+  private def pipelineRefusal(
+    statement: String,
+    pipeline: String,
+    state: String,
+    why: String
+  ): ElasticError = {
+    val error = ElasticError(
+      // ASCII only: customer-facing, and the lint job sets no `-encoding`.
+      message = s"$statement: the pipeline '$pipeline' exists and $state: $why.",
+      statusCode = Some(400),
+      operation = Some("schema")
+    )
+    logger.error(s"❌ ${error.message}")
+    error
   }
 
   /** TF-2d-F6 -- the population statement of `CREATE TABLE <target> AS <select>`, JUDGED before
@@ -2152,7 +2533,8 @@ class TableExecutor(
     validatedTable: Table,
     partitioned: Boolean,
     population: Option[Insert],
-    checked: Option[Array[String]]
+    checked: Option[Array[String]],
+    kept: Seq[String]
   )(implicit system: ActorSystem): Future[ElasticResult[QueryResult]] = {
     implicit val ec: ExecutionContext = system.dispatcher
     // index does not exist, proceed with creation
@@ -2160,7 +2542,8 @@ class TableExecutor(
     // built and validated by `ctasTargetTable`, before this route -- or `replaceExistingIndex`'s
     // delete -- was entered; its pipelines are created first, if it declares any
     val pipelines = declaredPipelines(validatedTable)
-    installPipelines(indexName, pipelines) match {
+    val written = pipelines.filterNot(pipeline => kept.contains(pipeline.name))
+    installPipelines(indexName, written, theTable = true) match {
       case ElasticFailure(elasticError) =>
         return Future.successful(ElasticFailure(elasticError.copy(operation = Some("schema"))))
       case ElasticSuccess(_) =>
@@ -2208,24 +2591,40 @@ class TableExecutor(
     }
   }
 
+  /** Writes `pipeline`, one the table `indexName` runs -- or, not `theTable`, its temporary index.
+    * One whose name the settings of the table give says whose it is
+    * ([[PipelineApi.createPipelineOf]]).
+    */
+  private def writePipeline(
+    indexName: String,
+    pipeline: IngestPipeline,
+    theTable: Boolean = true
+  ): ElasticResult[Boolean] =
+    if (theTable && !isOwnName(indexName, pipeline)) api.createPipelineOf(indexName, pipeline)
+    else
+      api.pipeline(
+        CreatePipeline(pipeline.name, pipeline.pipelineType, processors = pipeline.processors)
+      )
+
   /* Create ingesting pipeline for index
    */
   private def createIndexPipeline(
     indexName: String,
-    statement: CreatePipeline
+    pipeline: IngestPipeline,
+    theTable: Boolean
   ): ElasticResult[Boolean] = {
     logger.info(
-      s"🔧 Creating ${statement.pipelineType.name} ingesting pipeline ${statement.name} for index $indexName."
+      s"🔧 Creating ${pipeline.pipelineType.name} ingesting pipeline ${pipeline.name} for index $indexName."
     )
-    api.pipeline(statement) match {
+    writePipeline(indexName, pipeline, theTable) match {
       case success @ ElasticSuccess(true) =>
-        logger.info(s"✅ Pipeline ${statement.name} created successfully.")
+        logger.info(s"✅ Pipeline ${pipeline.name} created successfully.")
         success
       case ElasticSuccess(_) =>
         // pipeline creation failed
         val error =
           ElasticError(
-            message = s"Failed to create pipeline ${statement.name}.",
+            message = s"Failed to create pipeline ${pipeline.name}.",
             statusCode = Some(500),
             operation = Some("schema")
           )
@@ -2245,12 +2644,10 @@ class TableExecutor(
       // create index template
       api.createTemplate(indexName, table.indexTemplate) match {
         case success @ ElasticSuccess(true) =>
-          // the table's name now answers a schema lookup through its template: a 404 remembered
-          // for it, or for a pattern or list it matches, must not outlive this statement
-          api match {
-            case search: SearchApi => search.forgetSchemaMissesOf(indexName)
-            case _                 => ()
-          }
+          // the table's name now answers a schema lookup through its template: the schema of the
+          // template it replaces, or a 404 remembered for it, or for a pattern or list it matches,
+          // must not outlive this statement
+          api.invalidateSchema(indexName)
           logger.info(s"✅ Template $indexName created successfully.")
           success
         case ElasticSuccess(_) =>
@@ -2276,7 +2673,8 @@ class TableExecutor(
         aliases = table.indexAliases
       ) match {
         case success @ ElasticSuccess(true) =>
-          // index created successfully
+          // index created successfully: nor must the schema of a template of its name
+          api.invalidateSchema(indexName)
           success
         case ElasticSuccess(_) =>
           // index creation failed
@@ -2311,12 +2709,40 @@ class TableExecutor(
     val table = after
     updatedPipelineName match {
       case Some(pipelineName) =>
-        if (pipelineName != existingPipelineName.getOrElse(""))
+        val renamed = !existingPipelineName.contains(pipelineName)
+        // the table runs another one, and no statement gives it this one: it may name its own, or
+        // one that holds the same
+        def tablesOwn(json: String): Boolean =
+          pipelineName == ownPipelineName(table.name, pipelineType) ||
+          before.declaredPipeline(pipelineType).isStoredAs(json)
+        if (renamed)
           logger.info(
             s"🔄 ${pipelineType.name} ingesting pipeline for index ${table.name} has been updated to $pipelineName."
           )
         // load new pipeline
-        api.getPipeline(pipelineName) match {
+        val live: ElasticResult[Option[String]] =
+          (if (renamed) api.pipelineNameRefusal(pipelineName) else None) match {
+            case Some(error) => ElasticFailure(error)
+            case None        => api.getPipeline(pipelineName)
+          }
+        live match {
+          case ElasticSuccess(Some(json)) if renamed && !tablesOwn(json) =>
+            val setting = pipelineSetting(pipelineType)
+            ElasticFailure(
+              pipelineRefusal(
+                s"ALTER TABLE ${table.name}",
+                pipelineName,
+                "is not the table's",
+                "an ALTER TABLE leaves a table the pipelines it runs, so nothing was changed. " +
+                (existingPipelineName.orElse(before.defaultPipelineName) match {
+                  case Some(own) =>
+                    s"Use ALTER PIPELINE $own ADD PROCESSOR to add yours to its own"
+                  case None =>
+                    s"It runs no ${setting.replace('_', ' ')}: set index.$setting with the " +
+                      "update settings API of Elasticsearch"
+                })
+              )
+            )
           case ElasticSuccess(maybePipeline) if maybePipeline.isDefined =>
             val json = maybePipeline.get
             val pipeline = IngestPipeline(
@@ -2539,17 +2965,7 @@ class TableExecutor(
           if (diff.defaultPipeline.nonEmpty)
             createOrReplaceTablePipelines :+= { () =>
               installRewrite(target.name, rewritten)
-                .getOrElse(
-                  api.pipeline(
-                    CreatePipeline(
-                      name = target.name,
-                      pipelineType = target.pipelineType,
-                      ifNotExists = false,
-                      orReplace = true,
-                      processors = target.processors
-                    )
-                  )
-                )
+                .getOrElse(writePipeline(indexName, target))
                 .toEither
             }
           if (pipelineName != NoPipeline) {
@@ -2586,17 +3002,7 @@ class TableExecutor(
           if (diff.finalPipeline.nonEmpty)
             createOrReplaceTablePipelines :+= { () =>
               installRewrite(target.name, rewritten)
-                .getOrElse(
-                  api.pipeline(
-                    CreatePipeline(
-                      name = target.name,
-                      pipelineType = target.pipelineType,
-                      ifNotExists = false,
-                      orReplace = true,
-                      processors = target.processors
-                    )
-                  )
-                )
+                .getOrElse(writePipeline(indexName, target))
                 .toEither
             }
           if (pipelineName != NoPipeline) {

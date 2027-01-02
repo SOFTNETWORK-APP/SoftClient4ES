@@ -16,32 +16,5 @@
 
 package app.softnetwork.elastic.client.jest.actions
 
-import com.google.gson.Gson
-import io.searchbox.action.AbstractAction
-import io.searchbox.client.JestResult
-import io.searchbox.client.config.ElasticsearchVersion
-
-/** SCHEMA-7 (D7) -- `GET <source>/_field_caps?fields=*`: Jest 6.3.1 has no action for it. A non-2xx
-  * answer is a failed result carrying its status (403 for a user who may not read it).
-  */
-case class FieldCaps(source: String) extends AbstractAction[JestResult] {
-
-  override def getRestMethodName: String = "GET"
-
-  override def getURI(elasticsearchVersion: ElasticsearchVersion): String =
-    s"/$source/_field_caps?fields=*"
-
-  override def createNewElasticSearchResult(
-    json: String,
-    statusCode: Int,
-    reasonPhrase: String,
-    gson: Gson
-  ): JestResult = {
-    val result = new JestResult(gson)
-    result.setResponseCode(statusCode)
-    result.setSucceeded(statusCode >= 200 && statusCode < 300)
-    Option(json).foreach(result.setJsonString)
-    Option(reasonPhrase).foreach(result.setErrorMessage)
-    result
-  }
-}
+/** SCHEMA-7 (D7) -- `GET <source>/_field_caps?fields=*`. */
+case class FieldCaps(source: String) extends GetJson(s"/$source/_field_caps?fields=*")

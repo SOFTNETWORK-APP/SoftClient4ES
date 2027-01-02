@@ -260,6 +260,157 @@ class PipelineRoundTripIdentitySpec extends AnyFlatSpec with Matchers {
     actual.diff(desired).map(_.getClass.getSimpleName) shouldBe List("ProcessorRemoved")
   }
 
+  // -- a stored pipeline beside the one a table declares ([[IngestPipeline.over]]) ---------------
+
+  for ((label, sql) <- corpus) {
+    s"a pipeline declaring $label" should "be stored as it is declared, on every version" in {
+      val desired = declared(sql)
+      desired.isStoredAs(asStoredOnEs68(desired)) shouldBe true
+      desired.isStoredAs(asStoredOnEs79(desired)) shouldBe true
+      // under another name, as two tables share it
+      desired.copy(name = "shared").isStoredAs(asStoredOnEs79(desired)) shouldBe true
+      // in its order
+      desired.over(asStoredOnEs68(desired)).map(_.ordered) shouldBe Some(true)
+      desired.over(asStoredOnEs79(desired)).map(_.ordered) shouldBe Some(true)
+    }
+  }
+
+  /** `sql`'s pipeline as Elasticsearch 7.9+ stores it, `change`d. */
+  private def changed(sql: String)(change: ObjectNode => Unit): String = {
+    val node = mapper.readTree(asStoredOnEs79(declared(sql))).asInstanceOf[ObjectNode]
+    change(node)
+    mapper.writeValueAsString(node)
+  }
+
+  private def processorsOf(node: ObjectNode): ArrayNode =
+    node.get("processors").asInstanceOf[ArrayNode]
+
+  private def firstOf(node: ObjectNode, processorType: String): ObjectNode =
+    processorsOf(node)
+      .elements()
+      .asScala
+      .collectFirst { case p if p.has(processorType) => p.get(processorType) }
+      .getOrElse(fail(s"no $processorType processor"))
+      .asInstanceOf[ObjectNode]
+
+  "a stored pipeline" should "be the declared one in another order, its description apart" in {
+    val stored = changed(everyProcessorKind) { node =>
+      node.put("description", "mine")
+      val processors = processorsOf(node)
+      processors.add(processors.remove(0))
+      ()
+    }
+    declared(everyProcessorKind).isStoredAs(stored) shouldBe true
+    declared(everyProcessorKind).over(stored).map(_.ordered) shouldBe Some(false)
+  }
+
+  it should "lose nothing when the declared one has each of its processors" in {
+    def loses(sql: String)(change: ObjectNode => Unit): Option[Boolean] =
+      declared(sql).over(changed(sql)(change)).map(stored => !stored.losesNothing)
+    loses(everyProcessorKind) { n =>
+      processorsOf(n).remove(0)
+      ()
+    } shouldBe Some(false)
+    loses(everyProcessorKind)(n => { processorsOf(n).removeAll(); () }) shouldBe Some(false)
+    loses(everyProcessorKind) { n =>
+      processorsOf(n).add(mapper.readTree("""{"set":{"field":"tag","value":"x"}}"""))
+      ()
+    } shouldBe Some(true)
+    loses(numericDefault) { n =>
+      firstOf(n, "set").put("value", 1.5)
+      ()
+    } shouldBe Some(true)
+    // a key no statement gives back
+    loses(everyProcessorKind) { n =>
+      firstOf(n, "script").put("tag", "mine")
+      ()
+    } shouldBe None
+  }
+
+  it should "say which table it was written for" in {
+    val keyed = "CREATE TABLE users (id KEYWORD, n INT DEFAULT 1, PRIMARY KEY (id))"
+    def writtenFor(table: String, sql: String, description: String => String): Seq[Boolean] = {
+      val desired = declared(sql).copy(name = "fresh")
+      Seq(asStoredOnEs68(desired), asStoredOnEs79(desired)).map { stored =>
+        val node = mapper.readTree(stored).asInstanceOf[ObjectNode]
+        node.put("description", description(node.get("description").asText()))
+        desired.over(mapper.writeValueAsString(node)).exists(_.isWrittenFor(table))
+      }
+    }
+    def named(sql: String): String = IngestPipeline.describedFor("users", sql)
+    val (yes, no) = (Seq(true, true), Seq(false, false))
+
+    withClue("by its description: ") {
+      writtenFor("users", keyed, named) shouldBe yes
+      writtenFor("sers", keyed, named) shouldBe no
+      writtenFor("others", scriptOnly.replace("users", "others"), named) shouldBe no
+      IngestPipeline.described(named("x")) shouldBe (("x", Some("users")))
+      IngestPipeline.described("x") shouldBe (("x", None))
+    }
+    withClue("by its processors, as before 0.27.0: ") {
+      // its generated key, the routing to its partitions
+      writtenFor("users", scriptOnly, identity) shouldBe yes
+      writtenFor("users", everyProcessorKind, identity) shouldBe yes
+      writtenFor("others", scriptOnly, identity) shouldBe no
+      writtenFor("others", everyProcessorKind, identity) shouldBe no
+      // nothing in it names the table
+      writtenFor("users", keyed, identity) shouldBe no
+      // the user's, which routes to the same partitions
+      writtenFor("users", everyProcessorKind, _ => "mine") shouldBe no
+    }
+  }
+
+  it should "be another one when writing the declared one would lose something" in {
+    val cells: Seq[(String, String)] = Seq(
+      "a processor the table does not declare" ->
+      changed(everyProcessorKind) { n =>
+        processorsOf(n).add(mapper.readTree("""{"set":{"field":"tag","value":"x"}}"""))
+        ()
+      },
+      "a processor less" -> changed(everyProcessorKind) { n =>
+        processorsOf(n).remove(0)
+        ()
+      },
+      "another value" -> changed(numericDefault) { n =>
+        firstOf(n, "set").put("value", 1.5)
+        ()
+      },
+      "a processor with a tag" -> changed(everyProcessorKind) { n =>
+        firstOf(n, "script").put("tag", "mine")
+        ()
+      },
+      "a processor with an on_failure" -> changed(everyProcessorKind) { n =>
+        firstOf(n, "set").putArray("on_failure")
+        ()
+      },
+      "a script with params" -> changed(everyProcessorKind) { n =>
+        firstOf(n, "script").putObject("params").put("p", 1)
+        ()
+      },
+      "an on_failure" -> changed(everyProcessorKind) { n =>
+        n.putArray("on_failure")
+        ()
+      },
+      "a version" -> changed(everyProcessorKind) { n =>
+        n.put("version", 3)
+        ()
+      },
+      "a _meta" -> changed(everyProcessorKind) { n =>
+        n.putObject("_meta").put("owner", "ops")
+        ()
+      },
+      // the typed read refuses it
+      "a script of another language" -> changed(everyProcessorKind) { n =>
+        firstOf(n, "script").put("lang", "expression")
+        ()
+      }
+    )
+    cells.foreach { case (label, stored) =>
+      val sql = if (label == "another value") numericDefault else everyProcessorKind
+      withClue(s"$label: ") { declared(sql).isStoredAs(stored) shouldBe false }
+    }
+  }
+
   // -- which pipeline a diff is against ---------------------------------------------------------
 
   "the pipeline a table declares for a type" should "be the FINAL one for FINAL" in {

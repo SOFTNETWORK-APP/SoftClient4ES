@@ -497,6 +497,38 @@ class IndexCluster(
     ElasticResult.success(live.get(name))
   }
 
+  /** The index templates, as Elasticsearch answers them: it holds none. */
+  protected def templateSettings: JsonNode = mapper.createObjectNode()
+
+  /** The two reads of who runs a pipeline: the index templates, or the two settings that name one
+    * of the index asked for, of every index (`*,.*`). An index with neither is left out.
+    */
+  override private[client] def executeGetJson(
+    operation: String,
+    endpoint: String
+  ): ElasticResult[JsonNode] = {
+    val expression = endpoint.drop(1).takeWhile(_ != '/')
+    val all = expression == "*,.*"
+    if (endpoint.startsWith("/_index_template")) {
+      calls += s"$operation()"
+      ElasticResult.success(templateSettings)
+    } else {
+      calls += normalise(s"$operation($expression)")
+      if (!all && !indices.contains(expression)) notFound(expression)
+      else {
+        val root = mapper.createObjectNode()
+        indices.foreach { case (name, idx) =>
+          val named = idx.settings.deepCopy().retain("default_pipeline", "final_pipeline")
+          if ((all || name == expression) && named.size() > 0) {
+            root.putObject(name).putObject("settings").set[JsonNode]("index", named)
+            ()
+          }
+        }
+        ElasticResult.success(root)
+      }
+    }
+  }
+
   override private[client] def executeCreatePipeline(
     name: String,
     definition: String

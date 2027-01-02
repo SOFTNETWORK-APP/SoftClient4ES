@@ -137,11 +137,26 @@ trait PipelineApi extends ElasticClientHelpers { _: VersionApi =>
     else ElasticSuccess(pipeline)
   }
 
+  /** CREATE PIPELINE for the pipeline of the table `table` whose name its settings give: as any
+    * other, but for its description, which names the table ([[IngestPipeline.describedFor]]).
+    */
+  private[client] def createPipelineOf(
+    table: String,
+    pipeline: IngestPipeline
+  ): ElasticResult[Boolean] =
+    forThisMajor(pipeline) match {
+      case ElasticSuccess(major) =>
+        val document = major.node
+        document.put("description", IngestPipeline.describedFor(table, major.sql))
+        createPipeline(pipeline.name, mapper.writeValueAsString(document))
+      case failure @ ElasticFailure(_) => failure
+    }
+
   /** CREATE OR REPLACE `pipeline` over the pipeline Elasticsearch `stored`: its processors as this
     * major's CREATE PIPELINE sends them, and every other key of the stored document (`on_failure`,
     * `version`, `_meta`, ...) as Elasticsearch returned it. The stored `description` is kept unless
     * it is the one this same rendering gives one of the `previous` pipelines, i.e. elasticsql's
-    * own: then the one CREATE PIPELINE writes replaces it.
+    * own: then the one CREATE PIPELINE writes replaces it, for the table it named, if any.
     */
   private[client] def replacePipeline(
     pipeline: IngestPipeline,
@@ -150,14 +165,19 @@ trait PipelineApi extends ElasticClientHelpers { _: VersionApi =>
   ): ElasticResult[Boolean] =
     forThisMajor(pipeline) match {
       case ElasticSuccess(major) =>
-        val description = Option(mapper.readTree(stored).get("description")).map(_.asText())
-        val replaceDescription = description.exists { d =>
+        val description = Option(mapper.readTree(stored).get("description"))
+          .map(d => IngestPipeline.described(d.asText()))
+        val replaceDescription = description.exists { case (d, _) =>
           previous.exists(p =>
             forThisMajor(p).toOption.flatMap(m => scala.util.Try(m.sql).toOption).contains(d)
           )
         }
         val document = major.node
         if (!replaceDescription) document.remove("description")
+        else
+          description.flatMap(_._2).foreach { table =>
+            document.put("description", IngestPipeline.describedFor(table, major.sql))
+          }
         val fields = mapper.readTree(stored).fields()
         while (fields.hasNext) {
           val field = fields.next()
@@ -254,6 +274,19 @@ trait PipelineApi extends ElasticClientHelpers { _: VersionApi =>
     }
   }
 
+  /** Why [[createPipeline]] refuses the name `pipelineName`, whatever the pipeline holds. Ask it
+    * before a pipeline is read by a name a statement gives: some clients answer `p*` with the first
+    * pipeline it matches.
+    */
+  private[client] def pipelineNameRefusal(pipelineName: String): Option[ElasticError] =
+    validatePipelineName(pipelineName).map(error =>
+      error.copy(
+        operation = Some("createPipeline"),
+        statusCode = Some(400),
+        message = s"Invalid pipeline: ${error.message}"
+      )
+    )
+
   /** Create a new ingest pipeline
     *
     * @param pipelineName
@@ -264,16 +297,9 @@ trait PipelineApi extends ElasticClientHelpers { _: VersionApi =>
     *   ElasticResult[Boolean] indicating success or failure
     */
   def createPipeline(pipelineName: String, pipelineDefinition: String): ElasticResult[Boolean] = {
-    validatePipelineName(pipelineName) match {
-      case Some(error) =>
-        return ElasticFailure(
-          error.copy(
-            operation = Some("createPipeline"),
-            statusCode = Some(400),
-            message = s"Invalid pipeline: ${error.message}"
-          )
-        )
-      case None => // OK
+    pipelineNameRefusal(pipelineName) match {
+      case Some(error) => return ElasticFailure(error)
+      case None        => // OK
     }
 
     validateJsonPipeline(pipelineDefinition) match {
@@ -431,6 +457,46 @@ trait PipelineApi extends ElasticClientHelpers { _: VersionApi =>
     }
   }
 
+  /** The settings that name an ingest pipeline, of the indices the expression `indices` names:
+    * `{"<index>": {"settings": {"index": {"default_pipeline": "p"}}}}`, an index with neither left
+    * out. Closed and hidden ones are read too. Asked by name and read as it is: a client that types
+    * the whole settings refuses them all for one it types otherwise.
+    */
+  private[client] def indexPipelines(indices: String): ElasticResult[JsonNode] = {
+    // an index may be named `sales%eu`; 6.8 reads a `+` as a space
+    val path =
+      new java.net.URI(null, null, null, -1, s"/$indices", null, null).getRawPath
+        .replace("+", "%2B")
+    getObject(
+      "indexPipelines",
+      s"$path/_settings/index.default_pipeline,index.final_pipeline?expand_wildcards=all"
+    )
+  }
+
+  /** The settings of every index template, by name, those this major's CREATE TABLE writes. As
+    * [[indexPipelines]], it types none.
+    */
+  private[client] def templatePipelines(): ElasticResult[JsonNode] =
+    this.version.flatMap { elasticVersion =>
+      getObject(
+        "templatePipelines",
+        if (ElasticsearchVersion.supportsComposableTemplates(elasticVersion))
+          "/_index_template?filter_path=index_templates.name," +
+          "index_templates.index_template.template.settings"
+        else "/_template?filter_path=*.settings"
+      )
+    }
+
+  /** An answer that is no object is a failure: it does not say that nobody runs a pipeline. */
+  private def getObject(operation: String, endpoint: String): ElasticResult[JsonNode] =
+    executeGetJson(operation, endpoint).flatMap { answer =>
+      if (answer != null && answer.isObject) ElasticResult.success(answer)
+      else
+        ElasticResult.failure(
+          ElasticError("the answer is not a JSON object", operation = Some(operation))
+        )
+    }
+
   // ========================================================================
   // METHODS TO IMPLEMENT
   // ========================================================================
@@ -448,4 +514,7 @@ trait PipelineApi extends ElasticClientHelpers { _: VersionApi =>
   private[client] def executeGetPipeline(pipelineName: String): ElasticResult[Option[String]]
 
   private[client] def executeListPipelines(): ElasticResult[Map[String, String]]
+
+  /** `GET <endpoint>`, the JSON Elasticsearch answers, as it is. */
+  private[client] def executeGetJson(operation: String, endpoint: String): ElasticResult[JsonNode]
 }
