@@ -439,8 +439,8 @@ SHOW MATERIALIZED VIEW STATUS orders_with_customers_mv;
 
 | stepNumber | sourceTable | targetTable                              | state   | documentsProcessed | documentsIndexed | lastCheckpoint |
 |------------|-------------|------------------------------------------|---------|--------------------|------------------|----------------|
-| 1          | orders      | orders_with_customers_mv_orders_changelog | started | 1500               | 1500             | 3              |
-| 2          | ...         | ...                                      | started | 1500               | 1500             | 3              |
+| 1          | customers   | orders_with_customers_mv_step1_changelog | started | 200                | 200              | 3              |
+| 2          | orders      | orders_with_customers_mv_step2_enriched  | started | 1500               | 1500             | 3              |
 
 ---
 
@@ -536,11 +536,11 @@ SHOW MATERIALIZED VIEW STATUS orders_with_customers_mv;
 
 -- View associated enrich policies
 SHOW ENRICH POLICIES;
-SHOW ENRICH POLICY orders_with_customers_mv_customers_enrich_policy;
+SHOW ENRICH POLICY orders_with_customers_mv_step1_policy;
 
 -- View associated watchers
 SHOW WATCHERS;
-SHOW WATCHER STATUS orders_with_customers_mv_watcher;
+SHOW WATCHER STATUS auto_refresh_orders_with_customers_mv_enrich_policies;
 ```
 
 ### 5. Query the materialized view
@@ -591,15 +591,22 @@ DROP MATERIALIZED VIEW IF EXISTS orders_with_customers_mv;
 | **A `BOOLEAN` ordered against a number in `WHERE`** | Measured on Elasticsearch `8.x`: `WHERE b > 0` over a `BOOLEAN` column `b` fails as a query too, with HTTP 400 *"Can't parse boolean value [0]"*; a view whose `WHERE` reads it fails at creation with HTTP 500 — *"Failed to deploy materialized view artifacts: Deployment failed and rolled back: …"* — and the deployment is rolled back. |
 | **The clock in `WHERE`**                    | A `WHERE` condition that compares with the clock inside a script — `DATEDIFF(CURRENT_DATE, created_at) > 0` — is refused at creation with HTTP 400, naming the condition, before anything is created: the view would compare every document with the instant it was created. A condition Elasticsearch runs as date math — `created_at < CURRENT_DATE` — is accepted, and the creation answers a warning (*since community-extensions `0.3.5`*): the view re-checks a row only when it changes, so rows are not added or removed as time passes. In both cases, apply the condition when querying the view. |
 | **Every table needs its schema**             | A view one of whose tables has no schema under its index name is refused: *"Materialized view v cannot be typed: no schema was loaded for table t."* |
+| **The name of a view**                      | In lower case, as the name of an index. *Since community-extensions `0.3.5`* a view whose name is already the name of a table is refused with HTTP 400, and the table is untouched; earlier versions deleted the table. |
+| **The names of what a view creates**        | *Since community-extensions `0.3.5`* each step of a new view, or of one created again, is named after the view and the number `SHOW MATERIALIZED VIEW STATUS` shows: `<view>_step<N>_<kind>`, the kind being `changelog`, `enriched`, `computed`, `final`, `pipeline` or `policy`. When the name of the view is too long, or holds a character Elasticsearch does not take there, these names hold its beginning and a short hash of the whole. Leave the names that begin with `<view>_step` to the view: one whose transform or index already exists and is not its own is refused with HTTP 400. A deployed view keeps the names it has. |
+| **A table without an ingest timestamp**      | The first view that reads such a table adds a column to it, `_last_updated TIMESTAMP DEFAULT _ingest.timestamp`, and fills it for the rows already there: the table is reindexed, once. Declare a column with `DEFAULT _ingest.timestamp` when you create the table to avoid it, and pause the writes to the table while the first view is created if it has none. |
 | **UNNEST JOIN**                             | Not supported in materialized views                                  |
 | **`RIGHT JOIN` / `FULL OUTER JOIN`**        | Not supported (see below). Use `LEFT JOIN` with swapped table order. |
 | **Aggregates need a `GROUP BY`**             | A view that selects an aggregate — a window function, a percentile or a standard deviation included — without a `GROUP BY`, or whose `GROUP BY` reaches none of the tables it reads (a `CROSS JOIN`ed table, or an alias of a table joined more than once that the view does not read: only one alias of such a table is read), is refused at creation: a materialized view computes aggregates per `GROUP BY` group, and without one it would store the source rows and none of the aggregates. The refusal names each aggregate the view would not store: compute it with a query instead. A window function is not stored because its value depends on the other rows of its partition, while a view rewrites a row only when that row changes: compute the window in a query on the view (`SELECT id, SUM(amount) OVER (PARTITION BY status) AS total FROM orders_mv`). Known limitation: beside a `GROUP BY`, a window over a metric aggregate — `SUM(amount) OVER (PARTITION BY status) … GROUP BY city` — is not refused, and the view stores the group's own `SUM(amount)`. *Since engine `0.26.0`* a view that selects a column beside an aggregate without a `GROUP BY` is refused earlier, by the SQL engine itself, with HTTP 400 and the engine's message, which names the columns and the first aggregate, even one nested in an expression — for example *"Non-aggregated fields city cannot be selected beside the aggregate COUNT(\*) without GROUP BY: add a GROUP BY, or write the aggregate as a window in a query on the view"*. Known limitation: when no column is selected beside it, an aggregate nested inside a function or an expression, such as `ROUND(AVG(amount), 2)` or `SUM(amount) / COUNT(*)`, is not detected — the refusal does not name it, and does not refuse a view whose only aggregates are nested this way. |
 | **Aggregates of an expression**             | An aggregate whose operand is an expression rather than a column — `MAX(DATE_TRUNC(created_at, MONTH))`, `SUM(CAST(amount AS INT))`, `COUNT(UPPER(name))` — is refused at creation: a materialized view aggregates a column as it is stored, so it would compute `MAX(created_at)`, `SUM(amount)` and `COUNT(*)` in their place. A `CAST` to the column's own declared type (`SUM(CAST(amount AS DOUBLE))` over a `DOUBLE` column, and the `::`, `TRY_CAST` and `CONVERT` spellings) is the column itself, and is accepted, except under a window; a cast to another type is refused. Compute it with a query instead. |
-| **One column per aggregate**                | Two aggregates that would produce the same column name — typically unaliased, `COUNT(x), COUNT(DISTINCT x)` or `SUM(amount), MAX(amount)` — are refused at creation; give each its own alias (`COUNT(x) AS n, COUNT(DISTINCT x) AS n_distinct`). The refusal proposes aliases only for the aggregates the view would store under them, and names the others — for example a window function, a percentile, or an aggregate of a column in a single-table view without a computed column — to be computed with a query. A `COUNT(*)` is one of the aggregates a view stores, so the refusal proposes an alias for it too. |
+| **One column per aggregate**                | Two aggregates that would produce the same column name — typically unaliased, `COUNT(x), COUNT(DISTINCT x)` or `SUM(amount), MAX(amount)` — are refused at creation; give each its own alias (`COUNT(x) AS n, COUNT(DISTINCT x) AS n_distinct`). The refusal proposes aliases only for the aggregates the view would store under them, and names the others — for example a window function, a percentile, or an aggregate of a field of a `STRUCT` column — to be computed with a query. A `COUNT(*)` is one of the aggregates a view stores, so the refusal proposes an alias for it too. |
+| **Aggregates over one table**               | *Since community-extensions `0.3.5`* a view that groups the one table it reads stores the aggregates of its columns: `SELECT city, SUM(amount) AS total FROM orders GROUP BY city`. Earlier versions refuse it (*"Columns without lineage in …"*) unless the view also computes a column. Still refused in such a view, with that message: `COUNT` of a `VARCHAR` / `TEXT` column (Elasticsearch has no field data for it: count a `KEYWORD`), any other aggregate of a text value, `MIN` / `MAX` of a `BOOLEAN` or of a date column declared with a `format` of its own, an aggregate of a `STRUCT` or of one of its fields, and a window over a column beside the `GROUP BY`. |
 | **Quota limits**                            | Community: 1 view · Pro: 50 · Enterprise: unlimited                 |
 | **Watcher dependency (ES license)**         | Automatic enrich policy re-execution relies on Elasticsearch Watcher, which the free Basic license does not include. The view is still created and `REFRESH MATERIALIZED VIEW` still works (see below) |
 | **Eventual consistency**                    | Data is eventually consistent based on refresh frequency and delay   |
 | **Join cardinality**                        | JOINs use enrich policies which match on a single field              |
+| **Changes a view does not follow**          | A view re-reads a row only when the row is written again with a new ingest timestamp, and it never deletes a row. So a SQL `UPDATE` of a source row does not reach the view (an `INSERT` of the row under its primary key does); a row that stops matching the view's `WHERE` stays in it, and in its group's counts; and a row stored before the joined row it needs keeps `NULL` in the joined columns, even after `REFRESH MATERIALIZED VIEW`. To bring the view up to date, drop it and create it again. |
+| **`INNER JOIN` without a match**            | A row of the main table with no matching joined row is stored, with `NULL` in the joined columns, as a `LEFT JOIN` would, and counted by `COUNT(*)`. Add a condition on the joined key to leave it out, `WHERE c.id IS NOT NULL` (*since community-extensions `0.3.5`*). |
+| **Columns of the same name in two joined tables** | A view can store or aggregate the other table's column when both tables have one of that name, for example `SELECT d.v, SUM(f.v) … GROUP BY d.v`. Its `WHERE` reads the right one (*since community-extensions `0.3.5`*). Rename the column in one of the tables, and write the table before each column of the `SELECT` list. |
 
 ### HAVING in a materialized view
 
@@ -720,7 +727,7 @@ Use an external scheduled job (cron, Kubernetes CronJob, Airflow, etc.) to perio
 
 ```sql
 -- Re-execute enrich policies manually
-EXECUTE ENRICH POLICY orders_with_customers_mv_customers_enrich_policy;
+EXECUTE ENRICH POLICY orders_with_customers_mv_step1_policy;
 
 -- Or trigger a full refresh
 REFRESH MATERIALIZED VIEW orders_with_customers_mv;

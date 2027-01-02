@@ -235,7 +235,7 @@ JOIN jdbc_join_dept d ON e.dept_id = d.dept_id;
 
 ### INSERT … ON CONFLICT (col) DO UPDATE (upsert)
 
-Idempotent upsert — a stable SHA-1 `_id` is derived from the conflict column, so re-running merges rather than duplicating (count stays 5, not 10):
+Idempotent upsert — the `_id` of a row depends on the conflict column alone, so re-running merges rather than duplicating (count stays 5, not 10). When the conflict columns are the `PRIMARY KEY` of the target, it is the `_id` of the table's own rows (*since Arrow Flight SQL, ADBC and JDBC `0.3.6`*): the rows a plain `INSERT` wrote are updated. Otherwise it is a SHA-1 of those columns.
 
 ```sql
 INSERT INTO jdbc_row1_insert_join_upsert_target
