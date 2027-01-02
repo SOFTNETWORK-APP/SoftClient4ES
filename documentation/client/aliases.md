@@ -164,7 +164,7 @@ def removeAllAliases(index: String): ElasticResult[Unit] = {
   for {
     aliases <- client.getAliases(index)
     _ <- aliases.foldLeft(ElasticResult.success(())) { (acc, alias) =>
-      acc.flatMap(_ => client.removeAlias(index, alias).map(_ => ()))
+      acc.flatMap(_ => client.removeAlias(index, alias.alias).map(_ => ()))
     }
   } yield ()
 }
@@ -263,22 +263,22 @@ Retrieves all aliases associated with an index.
 **Signature:**
 
 ```scala
-def getAliases(index: String): ElasticResult[Set[String]]
+def getAliases(index: String): ElasticResult[Seq[TableAlias]]
 ```
 
 **Parameters:**
 - `index` - The index name to retrieve aliases for
 
 **Returns:**
-- `ElasticSuccess[Set[String]]` containing all alias names (empty set if no aliases)
+- `ElasticSuccess[Seq[TableAlias]]` with each alias: its name (`alias`), its `filter`, its routing and its write flag (`isWriteIndex`), as Elasticsearch stores them
 - `ElasticFailure` with error details (400 for validation errors)
 
 **Validation:**
 - Index name format validation
 
 **Behavior:**
-- Returns empty set if index has no aliases
-- Returns empty set if index does not exist (with warning log)
+- Returns an empty list if index has no aliases
+- Returns an empty list if index does not exist (with warning log)
 
 **Examples:**
 
@@ -286,14 +286,14 @@ def getAliases(index: String): ElasticResult[Set[String]]
 // Retrieve aliases
 client.getAliases("products-v2") match {
   case ElasticSuccess(aliases) => 
-    println(s"Aliases: ${aliases.mkString(", ")}")
+    println(s"Aliases: ${aliases.map(_.alias).mkString(", ")}")
   case ElasticFailure(error) => 
     println(s"Error: ${error.message}")
 }
 
 // Check if index has specific alias
 def hasAlias(index: String, alias: String): ElasticResult[Boolean] = {
-  client.getAliases(index).map(_.contains(alias))
+  client.getAliases(index).map(_.exists(_.alias == alias))
 }
 
 // List all aliases for multiple indices
@@ -301,7 +301,7 @@ val indices = List("products-v1", "products-v2", "products-v3")
 indices.foreach { index =>
   client.getAliases(index) match {
     case ElasticSuccess(aliases) if aliases.nonEmpty =>
-      println(s"$index: ${aliases.mkString(", ")}")
+      println(s"$index: ${aliases.map(_.alias).mkString(", ")}")
     case ElasticSuccess(_) =>
       println(s"$index: no aliases")
     case ElasticFailure(e) =>
@@ -319,7 +319,7 @@ def findIndicesForAlias(
   }
   
   ElasticResult.sequence(results).map { indexAliases =>
-    indexAliases.filter(_._2.contains(targetAlias)).map(_._1)
+    indexAliases.filter(_._2.exists(_.alias == targetAlias)).map(_._1)
   }
 }
 
@@ -327,7 +327,7 @@ def findIndicesForAlias(
 def auditAliases(indices: List[String]): Map[String, Set[String]] = {
   indices.flatMap { index =>
     client.getAliases(index) match {
-      case ElasticSuccess(aliases) => Some(index -> aliases)
+      case ElasticSuccess(aliases) => Some(index -> aliases.map(_.alias).toSet)
       case ElasticFailure(_) => None
     }
   }.toMap
@@ -339,7 +339,7 @@ def verifyAliases(
   expectedAliases: Set[String]
 ): ElasticResult[Boolean] = {
   client.getAliases(index).map { actual =>
-    actual == expectedAliases
+    actual.map(_.alias).toSet == expectedAliases
   }
 }
 ```
@@ -429,7 +429,7 @@ def blueGreenDeploy(): ElasticResult[Unit] = {
   for {
     // Determine current active index
     aliases <- client.getAliases(blue)
-    (oldIndex, newIndex) = if (aliases.contains(alias)) {
+    (oldIndex, newIndex) = if (aliases.exists(_.alias == alias)) {
       (blue, green)
     } else {
       (green, blue)
@@ -490,7 +490,7 @@ def safeSwap(
     
     // Verify alias now points to new index
     aliases <- client.getAliases(newIndex)
-    _ <- if (aliases.contains(alias)) {
+    _ <- if (aliases.exists(_.alias == alias)) {
       ElasticResult.success(())
     } else {
       ElasticResult.failure("Alias swap verification failed")
@@ -666,7 +666,7 @@ object BlueGreenDeployment {
     for {
       // Find current active
       blueAliases <- client.getAliases(BLUE)
-      (active, inactive) = if (blueAliases.contains(ALIAS)) {
+      (active, inactive) = if (blueAliases.exists(_.alias == ALIAS)) {
         (BLUE, GREEN)
       } else {
         (GREEN, BLUE)
@@ -685,7 +685,7 @@ object BlueGreenDeployment {
   def rollback(): ElasticResult[Unit] = {
     for {
       greenAliases <- client.getAliases(GREEN)
-      (current, previous) = if (greenAliases.contains(ALIAS)) {
+      (current, previous) = if (greenAliases.exists(_.alias == ALIAS)) {
         (GREEN, BLUE)
       } else {
         (BLUE, GREEN)

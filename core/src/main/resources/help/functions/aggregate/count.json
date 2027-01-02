@@ -6,7 +6,7 @@
     "COUNT(*)",
     "COUNT(column)",
     "COUNT(DISTINCT column)",
-    "COUNT(*) OVER (PARTITION BY partition_expr, ...)"
+    "COUNT(*) OVER ([PARTITION BY partition_expr, ...])"
   ],
   "description": "Aggregate function that counts rows or non-null values.",
   "parameters": [
@@ -52,7 +52,8 @@
   ],
   "notes": [
     "COUNT(*) counts all rows including those with NULL values",
-    "COUNT(column) only counts non-null values"
+    "COUNT(column) only counts non-null values",
+    "As a window it answers one value per partition (the whole result's under OVER ()) on every row: no running total. An ORDER BY that would change it, a frame or a LIMIT inside OVER is refused (since 0.26.0)"
   ],
   "seeAlso": ["SUM", "AVG", "MIN", "MAX"],
   "aliases": []

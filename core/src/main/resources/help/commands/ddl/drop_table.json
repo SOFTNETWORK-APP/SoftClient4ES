@@ -28,7 +28,7 @@
   "notes": [
     "This operation is irreversible - all data will be lost",
     "Associated pipelines are also deleted",
-    "For partitioned tables, drops the index template and all partitions"
+    "A table created with PARTITION BY is not dropped: the statement answers a 404, or with IF EXISTS a success that drops nothing. Delete its index template and its partitions with the Elasticsearch API"
   ],
   "limitations": [],
   "seeAlso": ["CREATE TABLE", "TRUNCATE TABLE"],

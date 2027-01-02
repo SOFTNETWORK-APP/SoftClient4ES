@@ -59,7 +59,7 @@ Count rows or non-null expressions. With `DISTINCT` counts distinct values.
 COUNT(*)
 COUNT(expr)
 COUNT(DISTINCT expr)
-COUNT(*) OVER (PARTITION BY partition_expr, ...) --(since v0.14.0)
+COUNT(*) OVER ([PARTITION BY partition_expr, ...]) --(since v0.14.0; OVER () since v0.26.0)
 ```
 
 **Inputs:**
@@ -129,7 +129,7 @@ GROUP BY customer_id;
 SELECT 
   department,
   job_title,
-  COUNT(*) AS count
+  COUNT(*) AS employee_count
 FROM emp
 GROUP BY department, job_title;
 ```
@@ -139,7 +139,7 @@ GROUP BY department, job_title;
 -- Departments with more than 10 employees
 SELECT 
   department,
-  COUNT(*) AS count
+  COUNT(*) AS employee_count
 FROM emp
 GROUP BY department
 HAVING COUNT(*) > 10;
@@ -189,7 +189,7 @@ SELECT
   department,
   COUNT(*) AS total,
   COUNT(performance_review) AS reviewed,
-  ROUND(COUNT(performance_review) * 100.0 / COUNT(*), 2) AS review_completion_rate
+  COUNT(performance_review) * 100.0 / COUNT(*) AS review_completion_rate
 FROM employees
 GROUP BY department;
 ```
@@ -197,11 +197,11 @@ GROUP BY department;
 **3. Active users:**
 ```sql
 SELECT 
-  DATE_TRUNC('month', login_date) AS month,
+  DATE_TRUNC(login_date, MONTH) AS month,
   COUNT(DISTINCT user_id) AS active_users
 FROM user_logins
 WHERE login_date >= DATE_SUB(CURRENT_DATE, INTERVAL 6 MONTH)
-GROUP BY DATE_TRUNC('month', login_date)
+GROUP BY DATE_TRUNC(login_date, MONTH)
 ORDER BY month;
 ```
 
@@ -215,7 +215,7 @@ Sum of values.
 **Syntax:**
 ```sql
 SUM(expr)
-SUM(expr) OVER (PARTITION BY partition_expr, ...) --(since v0.14.0)
+SUM(expr) OVER ([PARTITION BY partition_expr, ...]) --(since v0.14.0; OVER () since v0.26.0)
 ```
 
 **Inputs:**
@@ -269,10 +269,10 @@ GROUP BY product_id;
 
 -- Monthly sales
 SELECT 
-  DATE_TRUNC('month', order_date) AS month,
+  DATE_TRUNC(order_date, MONTH) AS month,
   SUM(total_amount) AS monthly_revenue
 FROM orders
-GROUP BY DATE_TRUNC('month', order_date)
+GROUP BY DATE_TRUNC(order_date, MONTH)
 ORDER BY month;
 ```
 
@@ -319,12 +319,12 @@ GROUP BY department;
 **1. Financial summary:**
 ```sql
 SELECT 
-  DATE_TRUNC('quarter', order_date) AS quarter,
+  DATE_TRUNC(order_date, QUARTER) AS quarter,
   SUM(total_amount) AS revenue,
   SUM(cost) AS expenses,
   SUM(total_amount - cost) AS profit
 FROM orders
-GROUP BY DATE_TRUNC('quarter', order_date)
+GROUP BY DATE_TRUNC(order_date, QUARTER)
 ORDER BY quarter;
 ```
 
@@ -363,7 +363,7 @@ Average of values.
 **Syntax:**
 ```sql
 AVG(expr)
-AVG(expr) OVER (PARTITION BY partition_expr, ...) --(since v0.14.0)
+AVG(expr) OVER ([PARTITION BY partition_expr, ...]) --(since v0.14.0; OVER () since v0.26.0)
 ```
 
 **Inputs:**
@@ -414,26 +414,30 @@ GROUP BY product_id;
 
 -- Average daily sales
 SELECT 
-  DATE_TRUNC('day', order_date) AS day,
+  DATE_TRUNC(order_date, DAY) AS day,
   AVG(total_amount) AS avg_daily_order
 FROM orders
-GROUP BY DATE_TRUNC('day', order_date)
+GROUP BY DATE_TRUNC(order_date, DAY)
 ORDER BY day;
 ```
 
 **AVG with Rounding:**
+
+`ROUND(AVG(salary), 2)` is refused beside a `GROUP BY`. Compute the average in a
+[derived table](dql_statements.md#derived-tables), then round it:
+
 ```sql
 -- Round average to 2 decimals
 SELECT 
-  department,
-  ROUND(AVG(salary), 2) AS avg_salary
-FROM emp
-GROUP BY department;
+  d.department,
+  ROUND(d.avg_salary, 2) AS avg_salary
+FROM (SELECT department, AVG(salary) AS avg_salary FROM emp GROUP BY department) AS d;
 
 -- Format as currency
 SELECT 
-  CONCAT('$', ROUND(AVG(salary), 2)) AS avg_salary_formatted
-FROM emp;
+  d.department,
+  CONCAT('$', ROUND(d.avg_salary, 2)) AS avg_salary_formatted
+FROM (SELECT department, AVG(salary) AS avg_salary FROM emp GROUP BY department) AS d;
 ```
 
 **AVG vs Manual Calculation:**
@@ -501,7 +505,7 @@ Minimum value in group.
 **Syntax:**
 ```sql
 MIN(expr)
-MIN(expr) OVER (PARTITION BY partition_expr, ...) --(since v0.14.0)
+MIN(expr) OVER ([PARTITION BY partition_expr, ...]) --(since v0.14.0; OVER () since v0.26.0)
 ```
 
 **Inputs:**
@@ -630,7 +634,7 @@ Maximum value in group.
 **Syntax:**
 ```sql
 MAX(expr)
-MAX(expr) OVER (PARTITION BY partition_expr, ...) --(since v0.14.0)
+MAX(expr) OVER ([PARTITION BY partition_expr, ...]) --(since v0.14.0; OVER () since v0.26.0)
 ```
 
 **Inputs:**
@@ -738,13 +742,13 @@ HAVING DATEDIFF(CURRENT_DATE, MAX(login_date)) > 30;
 **3. Peak values:**
 ```sql
 SELECT 
-  DATE_TRUNC('day', timestamp) AS day,
+  DATE_TRUNC(timestamp, DAY) AS day,
   MAX(cpu_usage) AS peak_cpu,
   MAX(memory_usage) AS peak_memory,
   MAX(active_connections) AS peak_connections
 FROM system_metrics
 WHERE timestamp >= DATE_SUB(CURRENT_DATE, INTERVAL 7 DAY)
-GROUP BY DATE_TRUNC('day', timestamp)
+GROUP BY DATE_TRUNC(timestamp, DAY)
 ORDER BY day;
 ```
 
@@ -866,7 +870,7 @@ SELECT
     ORDER BY timestamp ASC
   ) AS baseline_cpu
 FROM server_metrics
-WHERE DATE(timestamp) = CURRENT_DATE;
+WHERE CAST(timestamp AS DATE) = CURRENT_DATE;
 ```
 
 **Comparison with MIN:**
@@ -912,7 +916,8 @@ LAST_VALUE(expr) OVER (
 - Same type as input expression
 
 **Behavior:**
-- Returns the last value based on `ORDER BY` within each partition
+- Returns the last value of the whole partition, in the order of its `ORDER BY`, on every row. SQL's
+  default frame stops at the current row; no frame can be written here
 - If `OVER` is not provided, only the expr column name is used for sorting
 - Optimized to Elasticsearch `top_hits` by reversing sort order
 
@@ -1081,7 +1086,8 @@ ARRAY_AGG(expr) OVER (
 - If `OVER` is not provided, only the expr column name is used for sorting
 - Optimized to Elasticsearch `top_hits` aggregation
 - Post-processing converts hits to array of scalars
-- Without `LIMIT n`, it asks Elasticsearch for as many values as the source returns per partition:
+- Without `LIMIT n`, it answers every value (*since `0.26.0`*: it answered 2 or 3): it asks Elasticsearch
+  for as many values as the source returns per partition:
   its `index.max_inner_result_window` setting, 100 by default (over an index pattern, a list of
   indices or an alias over several indices, the lowest of their settings). A partition or group
   holding more values fails the statement rather than answer a cut list:
@@ -1089,7 +1095,7 @@ ARRAY_AGG(expr) OVER (
   (index.max_inner_result_window). Write LIMIT n inside its OVER clause to answer its first n
   values.` Raise the index's `index.max_inner_result_window`, or write `LIMIT n`
 - The statement's own `LIMIT` limits the rows, never the list: `SELECT … ARRAY_AGG(id) … LIMIT 2`
-  answers two rows, each holding every value of its partition (earlier versions also cut each list
+  answers two rows, each holding every value of its partition (*since `0.26.0`*: it also cut each list
   to 2 values, and a statement `LIMIT` above 100 failed the statement)
 - `LIMIT n` runs from 1 to the same setting (100 by default). Above it, the statement is refused
   before it runs (`ARRAY_AGG(id) OVER (… LIMIT 200) asks for more than 100 values per partition,
@@ -1257,7 +1263,7 @@ STDDEV(expr)  | STDDEV_SAMP(expr)  | STDDEV_POP(expr)
 VARIANCE(expr) | VAR_SAMP(expr)     | VAR_POP(expr)
 
 -- windowed form
-STDDEV(expr) OVER (PARTITION BY partition_expr, ...)
+STDDEV(expr) OVER ([PARTITION BY partition_expr, ...])
 ```
 
 **Inputs:**
@@ -1366,9 +1372,9 @@ partition, ordered by the `OVER (... ORDER BY ...)` clause:
 - `RANK()` — ties share a rank and the next rank **skips** (1, 2, 2, 4, ...).
 - `DENSE_RANK()` — ties share a rank and the next rank does **not** skip (1, 2, 2, 3, ...).
 
-Beside a `GROUP BY` the rows ranked are the **groups**: `OVER` may then be ordered and partitioned
-by the `GROUP BY` keys and by aggregates only (`RANK() OVER (ORDER BY COUNT(*) DESC)`), a rank counts
-every group whatever the statement's `LIMIT`, and a `LIMIT` inside `OVER` is refused. More than 65,536
+Beside a `GROUP BY` the rows ranked are the **groups** (*since `0.26.0`*: the rank was NULL): `OVER`
+may then be ordered and partitioned by the `GROUP BY` keys and by aggregates only
+(`RANK() OVER (ORDER BY COUNT(*) DESC)`), a rank counts every group whatever the statement's `LIMIT`, and a `LIMIT` inside `OVER` is refused. More than 65,536
 groups are ranked only where [the first ones carry their ranks](dql_statements.md#row_number--rank--dense_rank-ranking-windows),
 as with `ORDER BY r LIMIT 10` and no `PARTITION BY`.
 

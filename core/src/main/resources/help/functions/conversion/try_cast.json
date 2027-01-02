@@ -30,9 +30,9 @@
       "sql": "SELECT TRY_CAST(user_input AS INT) as parsed_number FROM submissions"
     },
     {
-      "title": "Handle invalid data",
-      "description": "Filter invalid values",
-      "sql": "SELECT * FROM data WHERE ISNOTNULL(TRY_CAST(value AS INT))"
+      "title": "Find invalid data",
+      "description": "Rows whose value is missing or does not convert (-1 is a number the column does not hold)",
+      "sql": "SELECT * FROM data WHERE COALESCE(TRY_CAST(value AS INT), -1) = -1"
     },
     {
       "title": "With COALESCE",
@@ -42,8 +42,10 @@
   ],
   "notes": [
     "Returns NULL instead of error on conversion failure",
+    "To DATE, TIME or TIMESTAMP, a text that does not convert still fails the query: filter on its shape first, WHERE s RLIKE '[0-9]{4}-[0-9]{2}-[0-9]{2}'",
     "Useful for data cleaning and validation",
-    "IS NOT NULL is not accepted over a function call in WHERE: use ISNOTNULL(TRY_CAST(...))"
+    "IS NULL and IS NOT NULL are not accepted over a function call: compare COALESCE(TRY_CAST(x AS INT), -1) with a default the column cannot hold",
+    "ISNULL(TRY_CAST(x AS INT)) and ISNOTNULL(TRY_CAST(x AS INT)) test the column x, not the conversion"
   ],
   "seeAlso": ["CAST", "COALESCE"],
   "aliases": ["SAFE_CAST"]

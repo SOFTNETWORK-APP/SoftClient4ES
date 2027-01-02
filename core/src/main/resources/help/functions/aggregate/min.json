@@ -4,7 +4,7 @@
   "shortDescription": "Find the minimum value",
   "syntax": [
     "MIN(column)",
-    "MIN(column) OVER (PARTITION BY partition_expr, ...)"
+    "MIN(column) OVER ([PARTITION BY partition_expr, ...])"
   ],
   "description": "Aggregate function that returns the minimum value in a column.",
   "parameters": [
@@ -36,7 +36,8 @@
   ],
   "notes": [
     "Works with numeric, date, and string types",
-    "NULL values are ignored"
+    "NULL values are ignored",
+    "As a window it answers one value per partition (the whole result's under OVER ()) on every row: no running total. An ORDER BY that would change it, a frame or a LIMIT inside OVER is refused (since 0.26.0)"
   ],
   "seeAlso": ["MAX", "AVG", "SUM"],
   "aliases": []

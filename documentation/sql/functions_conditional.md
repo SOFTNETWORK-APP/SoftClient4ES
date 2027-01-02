@@ -66,7 +66,9 @@ the type of its first argument. An argument whose type is not known — a column
   as written), beside a `TIMESTAMP` as written. In `CREATE TABLE` and `ALTER TABLE` this also holds
   under a cast: `CAST(CASE WHEN … THEN d ELSE '2024-01-15 10:30:00' END AS VARCHAR)` stores
   `'2024-01-15'` (it stored the text as written); its `AS DATE` and `AS TIMESTAMP` twins are refused
-  by Elasticsearch when the pipeline is created, as before.
+  by Elasticsearch when the pipeline is created, as before. *Since `0.26.0`*, a computed column that is
+  itself a `TIMESTAMP` stores the instant such a text spells, where Elasticsearch refused the document
+  (see [Computed columns](ddl_statements.md#computed-columns-script-as-and-stored)).
 - *Since `0.25.0`.* **A `CASE` that compares a `BOOLEAN` with a number in a computed column**
   compares the boolean as `1` / `0`, as a query does (see
   [Comparing values of different types](operators.md#comparing-values-of-different-types)). The pipeline compared the boolean
@@ -155,10 +157,10 @@ the type of its first argument. An argument whose type is not known — a column
   '2024-01-15'), k), k)`, `COALESCE(NULLIF(k, F), F)`, with more arguments after or before
   (`COALESCE(NULLIF(F, k), k, g)`, `COALESCE(g, NULLIF(F, k), k)`) and under a string function.
   Those over the three `CASE` operands answered the right dates before, in another text: a date
-  now answers `'2024-01-15'` where it answered `'2024-01-15T00:00Z'`, and the literal of a
-  timestamp `CASE` answers `'2024-01-15T10:30Z'` where it answered `'2024-01-15 10:30:00'`; the
-  others failed. Where `k` spells `F`'s date or instant in another text
-  (`k = '2024-01-15T00:00:00Z'` beside a date), the answer is `F`'s text, the same date. A `NULLIF`
+  now answers `'2024-01-15'` where it answered `'2024-01-15T00:00Z'`, and a timestamp `CASE` answers
+  `'2024-01-15 10:30:00'` (`'2024-01-15T10:30Z'` in `0.25.0`); the others failed. Where `k` spells
+  `F`'s date or instant in another text (`k = '2024-01-15T00:00:00Z'` beside a date), the answer is
+  `F`'s text, the same date. A `NULLIF`
   that is not followed by its second argument, or whose argument is a column or a literal, keeps
   its refusal (`COALESCE(NULLIF(F, k), g)`, `COALESCE(NULLIF(d, k), k)`).
 - *Since `0.25.0`.* **`COALESCE` over a `GREATEST` or `LEAST` holding a literal answers**: such an
@@ -224,6 +226,11 @@ END
 **Inputs:**  
 - One or more `WHEN condition THEN result` pairs. Optional `ELSE result`.
 
+**NULL:**
+- `WHEN x IS NULL` and `WHEN x IS NOT NULL` follow SQL (*since `0.26.0`*: `IS NULL` was false on every
+  row). A computed column (`SCRIPT AS`) created before `0.26.0` follows it once an `ALTER TABLE`, any
+  one, has rewritten its script; the documents indexed before keep their value until they are reindexed.
+
 **Output:**  
 - Type coerced from result expressions (THEN/ELSE).
 - Used as an operand, a `CASE` is one value: `CASE WHEN n > 0 THEN n ELSE 0 END + 1` adds 1 on every
@@ -263,14 +270,18 @@ FROM products
 SELECT 
   title,
   price,
-  CASE
-    WHEN price > 1000 THEN price * 0.85  -- 15% off
-    WHEN price > 500 THEN price * 0.90   -- 10% off
-    WHEN price > 100 THEN price * 0.95   -- 5% off
-    ELSE price
+  price * CASE
+    WHEN price > 1000 THEN 0.85  -- 15% off
+    WHEN price > 500 THEN 0.90   -- 10% off
+    WHEN price > 100 THEN 0.95   -- 5% off
+    ELSE 1.0
   END AS discounted_price
 FROM products
 ```
+
+Multiply by the `CASE`, as here: an arithmetic expression is not accepted as the result of a branch
+(`THEN price * 0.85`), see
+[Known Limitations](known_limitations.md#arithmetic-is-not-accepted-inside-a-function-a-cast-or-a-case-branch).
 
 **4. Without ELSE (returns NULL if no match):**
 ```sql
@@ -304,6 +315,11 @@ END
 
 **Inputs:**  
 - `expr` (any comparable type) and pairs `WHEN value THEN result`.
+
+**NULL:**
+- A `NULL` matches no value, a `NULL` one included: `CASE n WHEN m THEN 1 ELSE 0 END` answers `0` where
+  `n` and `m` are both `NULL` (*since `0.26.0`*: over numbers and booleans it answered `1`). To test for
+  `NULL`, use the searched form, `CASE WHEN n IS NULL THEN … END`.
 
 **Output:**  
 - Type coerced from result expressions.
@@ -475,7 +491,7 @@ FROM products
 -- Since 0.24.0 the engine returns NULL for a zero divisor of `/` by itself, so write this:
 SELECT 
   total_sales / total_orders AS avg_order_value
-FROM sales_summary
+FROM sales_summary;
 -- NULL on the rows where total_orders = 0
 
 -- `%` is not guarded by itself: NULLIF is the guard
@@ -720,7 +736,7 @@ FROM orders
 ```sql
 SELECT region, GREATEST(COUNT(*), 10) AS at_least_ten
 FROM orders
-GROUP BY region
+GROUP BY region;
 
 -- the regions whose last activity is this year (a group filter)
 SELECT region

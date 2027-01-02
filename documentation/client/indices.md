@@ -235,7 +235,7 @@ UPDATE <index> SET field = value [, field2 = value2 ...] [WHERE <conditions>]
 
 #### ✔️ Supported:
 
-- simple literal values (`string`, `number`, `boolean`, `date`)
+- literal values (`string`, `number`, `boolean`, `date`) and expressions over the document's columns (`price = price * 1.1`)
 - multiple assignments in the SET clause
 - WHERE clause with any supported SQL predicate
 - UPDATE without WHERE (updates all documents)
@@ -246,7 +246,6 @@ UPDATE <index> SET field = value [, field2 = value2 ...] [WHERE <conditions>]
 #### ✖️ Not supported:
 
 - painless scripts
-- complex expressions in SET
 - joins or multi‑table updates
 
 ---
@@ -480,7 +479,8 @@ Primary keys are defined in the index mapping under `_meta.primary_key`:
 Rules:
 
 - PK may be simple or composite.
-- PK determines the Elasticsearch `_id`.
+- PK determines the Elasticsearch `_id`: the same one for an `INSERT` and an `ON CONFLICT DO UPDATE` of a key (*since `0.26.0`*).
+- A `NULL` key is refused with a 400 naming the column (*since `0.26.0`*).
 - All PK columns must be present in the INSERT.
 - For `INSERT … AS SELECT`, the SELECT must produce all PK columns.
 
@@ -511,6 +511,7 @@ Direct insertion of literal values.
 
 Validation:
 
+- The column list is required: `INSERT INTO index_name VALUES (…)` is refused.
 - Column count must match value count.
 - All PK columns must be present if `ON CONFLICT` is used.
 
@@ -522,7 +523,7 @@ Inserts documents produced by a SELECT query.
 
 Behavior:
 
-- Executes a scroll query.
+- Writes the rows the SELECT answers when it is run on its own (*since `0.26.0`*; see [DML Statements](../sql/dml_statements.md#tables-filled-by-an-earlier-version) for what earlier versions stored).
 - Never writes the document id into the target documents (the optional `_id` column — see
   `elastic.include-document-id` — is removed before indexing).
 - Maps SELECT output to INSERT columns **by name**.
@@ -538,7 +539,8 @@ Behavior:
 Example:
 
 ```sql
-SELECT foo AS bar
+INSERT INTO index_name (bar)
+AS SELECT foo AS bar FROM other_index
 ```
 
 → INSERT column `bar` receives the value of `foo`.
@@ -608,6 +610,8 @@ Then:
 - Documents are routed to partitioned indices (e.g., `orders-2024-02-01`).
 - The partition key is extracted from the INSERT or SELECT row.
 
+The name of a table created with `PARTITION BY` is not an index's, and `INSERT INTO` it answers a 404: see [known limitations](../sql/known_limitations.md#a-table-created-with-partition-by-is-not-reached-by-its-name).
+
 ---
 
 #### Error Handling
@@ -626,7 +630,7 @@ Errors include:
 - Unsupported INSERT form
 - Elasticsearch bulk failures
 
-`ON CONFLICT DO NOTHING` never raises a conflict error.
+`ON CONFLICT DO NOTHING` does not keep the stored row: a row whose key exists is replaced, as by a plain `INSERT`.
 
 ---
 
@@ -645,14 +649,6 @@ VALUES ('C010', 'Bob', 'bob@example.com')
 INSERT INTO products (sku, name, price)
 VALUES ('SKU-001', 'Laptop Pro', 1499.99)
 ON CONFLICT DO UPDATE
-```
-
-**Insert‑or‑ignore with DO NOTHING**
-
-```sql
-INSERT INTO products (sku, name, price)
-VALUES ('SKU-001', 'Laptop Pro', 1499.99)
-ON CONFLICT DO NOTHING
 ```
 
 **Insert from SELECT with alias mapping**
@@ -703,7 +699,7 @@ def createIndex(
 - `index` - Name of the index to create
 - `settings` - JSON settings for the index (defaults to `defaultSettings`)
 - `mappings` - Optional JSON mappings for the index
-- `aliases` - Optional list of aliases to assign to the index
+- `aliases` - Optional list of aliases to assign to the index, each stored with its filter, its routing and its write flag, as `addAlias` stores it (*since `0.26.0`*: a filter Elasticsearch refuses fails the creation with a 400)
 
 **Returns:**
 - `ElasticSuccess[Boolean]` with `true` if created, `false` otherwise
@@ -919,7 +915,8 @@ Copies documents from a source index to a target index with optional refresh.
 def reindex(
   sourceIndex: String,
   targetIndex: String,
-  refresh: Boolean = true
+  refresh: Boolean = true,
+  pipeline: Option[String] = None
 ): ElasticResult[(Boolean, Option[Long])]
 ```
 
@@ -927,6 +924,7 @@ def reindex(
 - `sourceIndex` - Name of the source index
 - `targetIndex` - Name of the target index (must already exist)
 - `refresh` - Whether to refresh target index after reindexing (default: `true`)
+- `pipeline` - Name of the ingest pipeline each document goes through (ignored before `0.26.0`)
 
 **Returns:**
 - `ElasticSuccess[(Boolean, Option[Long])]` with success flag and document count

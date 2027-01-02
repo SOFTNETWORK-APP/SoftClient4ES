@@ -37,7 +37,7 @@
     }
   ],
   "notes": [
-    "Uses banker's rounding (round half to even)"
+    "A half is rounded away from zero: ROUND(2.5) is 3, ROUND(-2.5) is -3"
   ],
   "seeAlso": ["FLOOR", "CEIL"],
   "aliases": []

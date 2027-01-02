@@ -24,7 +24,9 @@
     "ORDER BY is REQUIRED inside OVER (ANSI semantics)",
     "PARTITION BY is optional — when absent, the entire result set is one partition",
     "No-ties semantics: distinct ordinals even when sort values are equal",
-    "Top-N push-down: LIMIT N inside OVER sets the ES top_hits.size parameter (top-N rows per partition)"
+    "Top-N push-down: LIMIT N inside OVER sets the ES top_hits.size parameter (top-N rows per partition)",
+    "Beside a GROUP BY it ranks the groups (since 0.26.0), by their keys and by aggregates: ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC). The rank counts every group whatever the statement's LIMIT, and no LIMIT is accepted inside OVER",
+    "HAVING cannot read the rank of a group: filter on it in the WHERE of an enclosing SELECT"
   ],
   "seeAlso": ["RANK", "DENSE_RANK"],
   "aliases": []

@@ -84,7 +84,9 @@
     "RANGE type uses range matching for numeric or date fields",
     "Requires Elasticsearch 7.5+"
   ],
-  "limitations": [],
+  "limitations": [
+    "The WHERE compares a VARCHAR column by its words, not by its whole value as a query does: filter on a KEYWORD column"
+  ],
   "seeAlso": ["EXECUTE ENRICH POLICY", "DROP ENRICH POLICY", "SHOW ENRICH POLICIES", "CREATE PIPELINE"],
   "minVersion": "7.5",
   "aliases": []

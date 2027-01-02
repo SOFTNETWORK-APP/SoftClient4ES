@@ -16,7 +16,6 @@
     "AT SCHEDULE 'cron_expression'",
     "",
     "-- Input clauses:",
-    "WITH NO INPUT",
     "WITH INPUT (key = value, ...)",
     "FROM index [WHERE condition] [WITHIN duration]",
     "WITH INPUT method 'url' [HEADERS (...)] [BODY '...'] [TIMEOUT (...)]",
@@ -27,7 +26,7 @@
     "ALWAYS DO",
     "NEVER DO",
     "WHEN expression DO",
-    "WHEN SCRIPT 'script' [USING LANG 'lang'] [WITH PARAMS (...)] [RETURNS TRUE|FALSE] DO",
+    "WHEN SCRIPT 'script' [USING LANG 'lang'] [WITH PARAMS (...)] [RETURNS TRUE] DO",
     "",
     "-- Action definitions:",
     "action_name [AS] LOG 'message' AT level [FOREACH 'path' LIMIT n]",
@@ -49,13 +48,8 @@
       "variants": ["AT SCHEDULE '0 0 * * * ?'", "AT SCHEDULE '0 */5 * * * ?'"]
     },
     {
-      "name": "WITH NO INPUT",
-      "description": "No input data - actions triggered unconditionally.",
-      "optional": true
-    },
-    {
       "name": "WITH INPUT",
-      "description": "Static payload or HTTP request input.",
+      "description": "Static payload or HTTP request input. A watcher needs an input: give a static payload to one that reads no data.",
       "optional": true
     },
     {
@@ -158,13 +152,14 @@
   ],
   "notes": [
     "Supported time units: MILLISECONDS, SECONDS, MINUTES, HOURS, DAYS, WEEKS, MONTHS, YEARS",
-    "Supported HTTP methods: HEAD, GET, POST, PUT, DELETE (PATCH not supported)",
+    "Supported HTTP methods: GET, POST, PUT, DELETE (HEAD and PATCH not supported)",
     "The AS keyword before action definitions is optional",
     "HTTP requests can use full URL string or decomposed components (PROTOCOL, HOST, PORT, PATH, PARAMS)",
     "Use mustache templates ({{...}}) for dynamic values in messages and bodies",
     "Log levels: DEBUG, INFO, WARN, ERROR"
   ],
   "limitations": [
+    "The WHERE compares a VARCHAR column by its words, not by its whole value as a query does: filter on a KEYWORD column",
     "Email action not supported",
     "Slack action not supported",
     "PagerDuty action not supported",

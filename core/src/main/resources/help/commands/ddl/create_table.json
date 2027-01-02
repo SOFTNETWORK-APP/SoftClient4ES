@@ -150,9 +150,15 @@
     "PRIMARY KEY generates a SET processor in the default pipeline",
     "SCRIPT columns generate SCRIPT processors in the default pipeline",
     "DEFAULT values generate SET processors with conditional execution",
-    "If no PRIMARY KEY is specified, an auto-generated ID field is created"
+    "If no PRIMARY KEY is specified, an auto-generated ID field is created",
+    "AS SELECT: the new table takes the source's PRIMARY KEY only when the query reads one index and names every key column, or groups by key columns alone; otherwise, SELECT * included, it has none (since 0.26.0). To copy a table with its key, create it first, then INSERT INTO ... SELECT",
+    "OR REPLACE builds the new table in a temporary index named <table>~tmp~<8 hex> (since 0.26.0): a role limited to the table's name needs its rights on <table>~tmp~* too, or the table is deleted first",
+    "OR REPLACE ... AS SELECT fails when Elasticsearch refuses a row, and the existing table is unchanged (since 0.26.0)"
   ],
-  "limitations": [],
+  "limitations": [
+    "A table created with PARTITION BY is an index template: INSERT INTO, COPY INTO, SELECT, UPDATE, DELETE, ALTER, TRUNCATE and DROP TABLE answer a 404 when they name it. Write to its partitions (logs-2025-12) with another client",
+    "OR REPLACE ... AS SELECT over a JOIN, a derived table or a set operation other than UNION ALL (which AS SELECT refuses) deletes the existing table before its new rows are written"
+  ],
   "seeAlso": ["ALTER TABLE", "DROP TABLE", "TRUNCATE TABLE", "SHOW TABLE", "DESCRIBE TABLE"],
   "minVersion": null,
   "aliases": ["CREATE INDEX"]

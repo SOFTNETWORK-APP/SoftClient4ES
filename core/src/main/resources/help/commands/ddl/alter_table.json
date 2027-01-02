@@ -208,7 +208,7 @@
   ],
   "notes": [
     "DROP COLUMN only removes the mapping, existing data is not deleted",
-    "RENAME COLUMN and SET DATA TYPE operations trigger a reindex",
+    "ADD COLUMN, DROP COLUMN, RENAME COLUMN and SET DATA TYPE trigger a reindex, as does an option, a mapping or a setting the gateway does not know how to change in place: the index is re-created with its aliases, is missing for a moment, and does not get the rows written meanwhile. Pause the writes to the table",
     "Adding columns with DEFAULT creates/updates the ingest pipeline",
     "Use IF EXISTS/IF NOT EXISTS to make scripts idempotent",
     "SET SCHEMA CACHE TTL writes _meta.schema_cache_ttl, so it is equivalent to SET MAPPING _meta.schema_cache_ttl = 'duration'; durations use the HOCON spellings (30s, 10m, 1h, or milliseconds) and anything else is rejected when the statement is parsed",

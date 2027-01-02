@@ -213,6 +213,10 @@ FROM jdbc_join_emp e
 JOIN jdbc_join_dept d ON e.dept_id = d.dept_id;
 ```
 
+> **The `SELECT` names the columns.** In an `INSERT` whose `SELECT` holds a `JOIN`, the column list after the table is not
+> read: each value goes to the column its `SELECT` item is named after, and no error says so. Give every computed item the
+> name of its target: `INSERT INTO rollup (dept_name, headcount) SELECT d.dept_name, COUNT(*) AS headcount FROM …`.
+
 ### CREATE TABLE … AS SELECT … JOIN (CTAS)
 
 ```sql
@@ -224,7 +228,11 @@ JOIN jdbc_join_dept d ON e.dept_id = d.dept_id;
 
 ### CREATE OR REPLACE TABLE … AS
 
-Real REPLACE — drops then recreates, so re-running a narrower query shrinks the table:
+> ⚠️ **In engine `0.26.0` and earlier, this statement can destroy a table**: one whose name is the part
+> before the dot (`logs` for `logs.daily`), or the one it replaces when a computed column has no name.
+> Read [what to do instead](known_limitations.md#create-or-replace-table--as-select-with-a-join-can-destroy-a-table) first. The same goes for the dot in the target of an `INSERT … SELECT … JOIN`.
+
+Real REPLACE — the query runs first, then the table is dropped and created again with its rows, so re-running a narrower query shrinks the table. A query that fails leaves the existing table as it was; an error while the new rows are written does not: run the statement again. If it reads the table it replaces, the old rows are lost by then: copy that table first. (A statement Elasticsearch runs on its own, without a JOIN, keeps the existing table until the new one is ready: see [Replacing a table](ddl_statements.md#replacing-a-table).)
 
 ```sql
 CREATE OR REPLACE TABLE jdbc_row1_replace_ctas_target AS

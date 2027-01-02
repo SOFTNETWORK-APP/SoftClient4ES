@@ -225,7 +225,7 @@ client.updateSettings("my-index", invalidJson) match {
   case ElasticSuccess(true) => 
     println("Settings updated")
   case ElasticSuccess(false) => 
-    println("Update failed (index may be closed)")
+    println("Settings updated, but re-opening the index was not acknowledged")
   case ElasticFailure(error) if error.statusCode.contains(400) =>
     println(s"Validation error: ${error.message}")
   case ElasticFailure(error) =>

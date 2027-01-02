@@ -987,7 +987,7 @@ CREATE OR REPLACE TABLE demo_users (
 	age INT,
 	PRIMARY KEY (id)
 )
-OPTIONS = (...)
+OPTIONS (...)
 ```
 
 ### Change Output Format

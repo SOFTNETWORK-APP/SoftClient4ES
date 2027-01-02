@@ -4,7 +4,7 @@
   "shortDescription": "Sample standard deviation of values",
   "syntax": [
     "STDDEV_SAMP(column)",
-    "STDDEV_SAMP(column) OVER (PARTITION BY partition_expr, ...)"
+    "STDDEV_SAMP(column) OVER ([PARTITION BY partition_expr, ...])"
   ],
   "description": "Computes the sample standard deviation (Bessel-corrected, divides by n-1). Equivalent to STDDEV.",
   "parameters": [
@@ -27,7 +27,8 @@
   "notes": [
     "Identical semantics to STDDEV (ANSI default is sample).",
     "NULL values are ignored.",
-    "Requires Elasticsearch 7.7+."
+    "Works on Elasticsearch 6+.",
+    "As a window it answers one value per partition (the whole result's under OVER ()) on every row: no running total. An ORDER BY that would change it, a frame or a LIMIT inside OVER is refused (since 0.26.0)"
   ],
   "seeAlso": ["STDDEV", "STDDEV_POP", "VAR_SAMP"],
   "aliases": []

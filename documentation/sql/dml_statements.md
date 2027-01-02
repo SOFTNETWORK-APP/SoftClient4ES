@@ -57,6 +57,8 @@ VALUES (v1, v2, ...), (v3, v4, ...), ...;
 
 INSERT operations:
 
+- name their columns: `INSERT INTO table_name VALUES (…)` is refused (*"Some rows have invalid number of
+  values"*), and only an `INSERT … SELECT` may leave the column list out
 - use the table’s **primary key** to generate `_id`
 - pass documents through the **table pipeline**
 - support:
@@ -64,7 +66,6 @@ INSERT operations:
 	- ARRAY<STRUCT>
 	- DEFAULT values
 	- SCRIPT AS generated columns
-	- NOT NULL constraints
 
 ---
 
@@ -95,7 +96,7 @@ INSERT INTO dql_users (id, name, birthdate, profile) VALUES
 
 - `profile` → Elasticsearch `object`
 - `name.raw` → multi-field
-- DEFAULT, SCRIPT, NOT NULL → applied via pipeline
+- DEFAULT, SCRIPT → applied via pipeline
 - PK → `_id` generated automatically
 
 ---
@@ -104,6 +105,7 @@ INSERT INTO dql_users (id, name, birthdate, profile) VALUES
 
 - Fields not provided in the `VALUES` clause are simply omitted from the document (Elasticsearch does not store `NULL`).
 - A `NULL` given to a PRIMARY KEY column is refused with a 400 naming the column, before any row is written (*since `0.26.0`*; a 500 before).
+- `NOT NULL` is recorded in the definition of the table and is not checked: a row without the column is stored.
 - Unknown fields are rejected if the index mapping is strict.
 - All values are validated against the Elasticsearch mapping (type, format, date patterns, etc.).
 - Nested structures (`STRUCT`, `ARRAY<STRUCT>`) must match the expected JSON shape.
@@ -193,13 +195,14 @@ Determines:
 
 ### **5. Build Document Source**
 - For VALUES: convert to JSON array
-- For SELECT: scroll the query and convert rows to JSON; a document holds the SELECT's columns only
+- For SELECT: read the rows of the query and convert them to JSON; a document holds the SELECT's columns only
   (*since `0.25.0`*: a SELECT of computed columns only also copied every field of the source
   document)
-- The documents are the rows the SELECT answers when it is run on its own: a `GROUP BY`, an
+- The documents are the rows the SELECT answers when it is run on its own (*since `0.26.0`*, see
+  [Tables filled by an earlier version](#tables-filled-by-an-earlier-version)): a `GROUP BY`, an
   aggregate, a `LIMIT` and a window function with a `LIMIT` are read by the one search the query
   issues, and a `LIMIT` above `max_result_window` (10,000) is paged instead of failing. A `GROUP
-  BY`'s `NULL` group is one of those rows (*since `0.26.0`*): into a target with a PRIMARY KEY, a
+  BY`'s `NULL` group is one of those rows: into a target with a PRIMARY KEY, a
   `GROUP BY` or aggregate SELECT answering a row whose key column is `NULL` is refused with a 400
   naming the column, before any document is written (a document id cannot be `NULL`); filter that
   row out (`WHERE <key> IS NOT NULL`). A target whose document id keeps a `NULL` key apart
@@ -238,7 +241,8 @@ Uses the Bulk API with:
 - PK-based `_id`
 - partitioning
 - pipeline execution
-- upsert if DO UPDATE
+- upsert if DO UPDATE: the columns the statement leaves out keep their stored value, except those with a
+  `DEFAULT` and the computed ones (see [Known limitations](known_limitations.md#upserts-and-updates-over-default-and-computed-columns))
 
 Returns:
 
@@ -256,6 +260,14 @@ DmlResult(inserted = N, rejected = M)
 - Nested structures (`STRUCT`, `ARRAY<STRUCT>`) are supported as long as the selected expressions produce valid JSON structures for the target fields.
 - No type validation is performed at the SQL layer; type errors are reported by Elasticsearch at indexing time.
 
+### Tables filled by an earlier version
+
+Up to `0.25.0`, an `INSERT … SELECT` or a `CREATE TABLE … AS SELECT` could store other rows than its
+SELECT answered: with a `GROUP BY` or an aggregate, one document per source row; with a `LIMIT`, every
+row; and a computed column as a list of one value (`[4]`, or `[null]` for a `NULL`). To repair such a
+table, empty it (`TRUNCATE TABLE`), then run the statement again. Without that, a table whose key is a
+computed column keeps the old rows beside the new ones.
+
 ---
 
 ## UPDATE ... SET ... [WHERE]
@@ -272,9 +284,12 @@ WHERE condition;
 
 - `UPDATE` is implemented using Elasticsearch `update-by-query`.
 - Expressions are supported in SET clauses (e.g. `SET x = x + 1`).
+- The computed columns (`SCRIPT AS`) are not computed again (see
+  [Known limitations](known_limitations.md#upserts-and-updates-over-default-and-computed-columns)).
 - `SET field = NULL` removes the field from the document (Elasticsearch does not store SQL NULL).
-- Only top-level scalar fields or entire nested objects can be replaced.
+- Scalar fields, a field of a `STRUCT` (`SET profile.verified = true`) and entire nested objects can be replaced.
 - Updating a specific element inside an `ARRAY<STRUCT>` is not supported.
+- The `WHERE` compares a `VARCHAR` as the `WHERE` of a `DELETE` does (see below).
 - Fields not present in the mapping cannot be added unless dynamic mapping is enabled.
 - `UPDATE` targets exactly one table — the one named right after the `UPDATE` keyword. There is
   no `FROM` clause; writing one is a parse error rather than being ignored:
@@ -302,6 +317,9 @@ WHERE condition;
 - `WHERE` is optional.
 	- If provided, only matching documents are deleted.
 	- If omitted, **all documents in the index are deleted** (equivalent to `TRUNCATE TABLE`).
+	- `=`, `<>`, `IN` and `NOT IN` compare the whole value of a `VARCHAR`, as in a `SELECT` (*since
+	  `0.26.0`*). Earlier versions compared its words: `DELETE FROM t WHERE label <> 'Paris Nord'` deleted
+	  the row `Paris Nord` too.
 - Deleting a nested field or an element inside an array is not supported; only whole documents can be removed.
 - `DELETE` targets exactly one table. A table list or a `JOIN` is a parse error — precisely
   because the omitted-`WHERE` rule above deletes everything, so a silently dropped clause is the
@@ -345,6 +363,10 @@ COPY INTO performs:
 3. **Primary key extraction**
 	- PK → `_id`
 	- composite PK → the values joined by `||`
+	- a row whose key column is `null` fails the statement with a 400 naming the column (*since
+	  `0.26.0`*; a 500 before), except where the table's id keeps a `NULL` key apart
+	- a row that leaves its only key column out is rejected, and counted in `rejected`; in a composite
+	  key, the column left out reads as an empty text (`1||`)
 4. **Partitioning extraction**
 	- suffix index name based on date; `COPY INTO` a table created with `PARTITION BY` answers a 404,
 	  see [known limitations](known_limitations.md#a-table-created-with-partition-by-is-not-reached-by-its-name)

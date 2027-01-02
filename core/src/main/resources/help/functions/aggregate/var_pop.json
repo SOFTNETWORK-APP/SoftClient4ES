@@ -4,7 +4,7 @@
   "shortDescription": "Population variance of values",
   "syntax": [
     "VAR_POP(column)",
-    "VAR_POP(column) OVER (PARTITION BY partition_expr, ...)"
+    "VAR_POP(column) OVER ([PARTITION BY partition_expr, ...])"
   ],
   "description": "Computes the population variance (divides by n). Use when the input is the entire population, not a sample.",
   "parameters": [
@@ -27,7 +27,8 @@
   "notes": [
     "Population variant — divides by n, not n-1.",
     "NULL values are ignored.",
-    "Works on Elasticsearch 6+."
+    "Works on Elasticsearch 6+.",
+    "As a window it answers one value per partition (the whole result's under OVER ()) on every row: no running total. An ORDER BY that would change it, a frame or a LIMIT inside OVER is refused (since 0.26.0)"
   ],
   "seeAlso": ["VARIANCE", "VAR_SAMP", "STDDEV_POP"],
   "aliases": []

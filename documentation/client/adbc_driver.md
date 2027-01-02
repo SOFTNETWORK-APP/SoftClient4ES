@@ -90,6 +90,8 @@ JOIN jdbc_join_dept d ON e.dept_id = d.dept_id;
 
 Set this as the statement's SQL (`stmt.setSqlQuery(...)`) and read the Arrow stream as shown in [Usage](#usage). For the full JOIN matrix, see the Cross-Index JOIN walkthrough (`../sql/joins.md`).
 
+A JOIN can also fill a table, with `CREATE TABLE … AS SELECT` or `INSERT … SELECT`: run it with `executeUpdate()`. `INSERT … SELECT … ON CONFLICT (cols) DO UPDATE`, on the `PRIMARY KEY` of the target, updates the rows a plain `INSERT` wrote (*since ADBC driver `0.3.6`*; it stored a second row for the key). `ON CONFLICT` on a `CREATE TABLE` is refused.
+
 ---
 
 ## The schema before the rows

@@ -40,7 +40,8 @@
     "Without WHERE clause, all documents will be deleted",
     "Use TRUNCATE TABLE for deleting all documents (more efficient)",
     "Uses Elasticsearch delete_by_query API",
-    "Deletions are not atomic across multiple documents"
+    "Deletions are not atomic across multiple documents",
+    "In the WHERE, =, <>, IN and NOT IN compare the whole value of a VARCHAR column, as in a SELECT (since 0.26.0; earlier versions compared its words)"
   ],
   "limitations": [
     "NOT requires an explicit comparison: NOT persistent is rejected, NOT persistent = true is accepted"

@@ -278,7 +278,7 @@ POW(x, y)
 
 **Inputs:**
 - `x` - `NUMERIC` (base)
-- `y` - `NUMERIC` (exponent)
+- `y` - `INT` literal (exponent)
 
 **Output:**
 - `DOUBLE`, whatever `x`, as DuckDB types it (*since `0.25.0`*: `NUMERIC`, which a

@@ -133,7 +133,7 @@ Statements separated by `;` are executed **sequentially**:
 ```scala
 gateway.run("""
   CREATE TABLE users (...);
-  INSERT INTO users VALUES (...);
+  INSERT INTO users (...) VALUES (...);
   SELECT * FROM users;
 """)
 ```
@@ -387,7 +387,8 @@ Aggregation values follow the same table:
   `Long`, a keyword key its text (a keyword spelling a date or a time stays text). A `DATE` key that
   is not exactly a day, or a `TIME` key that is not a time of day of 1970-01-01, keeps the reading
   `0.24.0` gave it (a `DATE` key: a timestamp at UTC under the default format, its text in the
-  column's format under a format other than ISO).
+  column's format under a format other than ISO). The rows with no key form one group, whose key is
+  NULL (*since `0.26.0`*, see [GROUP BY and HAVING](../sql/dql_statements.md#group-by-and-having)).
 - A metric is read by its column's type, exactly: `COUNT` is a `Long` on every client, `MIN` /
   `MAX` of an integer an `Integer` (a `Long` for a `long`), of a date its `java.time` value at UTC,
   of a boolean a `Boolean`. A value the class cannot hold unchanged (a sum beyond `Long`, a
@@ -403,9 +404,12 @@ Aggregation values follow the same table:
   column's doc value (a `date` by its instant, as Elasticsearch buckets it) or, for a function named
   by a SELECT alias, its script. A partition column the SELECT does not project is answered whatever
   else the SELECT holds, a computed column that takes the partition column's name too, and the rows
-  of a statement without `*` hold only the SELECT's columns. A row with no value of the partition
-  column, or several, reads NULL under that partition's windows only; a partition column declared
-  `ARRAY`, or a field of a list of objects, is refused.
+  of a statement without `*` hold only the SELECT's columns. The rows with no value of the partition
+  column are one partition, as in SQL (*since `0.26.0`*; before, their windows answered NULL); a row with several
+  values reads NULL under that partition's windows only; a partition column declared `ARRAY`, or a
+  field of a list of objects, is refused (see the partitions
+  [that read NULL](../sql/known_limitations.md#windows-partitions-that-read-null) and the keys
+  [that are refused](../sql/known_limitations.md#windows-partition-keys-that-are-refused-and-array_aggs-size)).
 
 ---
 

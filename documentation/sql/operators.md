@@ -2,7 +2,7 @@
 
 # Operators (detailed)
 
-**Navigation:** [Query Structure](request_structure.md) · [Operator Precedence](operator_precedence.md) · [Keywords](keywords.md)
+**Navigation:** [DQL Statements](dql_statements.md) · [Operator Precedence](operator_precedence.md) · [Keywords](keywords.md)
 
 This file provides a per-operator description and concrete SQL examples for each operator supported by the engine.
 
@@ -613,7 +613,8 @@ Equality comparison.
 
 On a `VARCHAR` the whole value is compared, as on a `KEYWORD` (*since `0.26.0`*; before, its words were:
 `= 'Paris Nord'` matched nothing and `= 'nord'` matched `Paris Nord`). See
-[FIELDS for Multi-fields](ddl_statements.md#fields-for-multi-fields) for its cost.
+[FIELDS for Multi-fields](ddl_statements.md#fields-for-multi-fields) for its cost. To find the rows whose
+text holds a word, use [`MATCH … AGAINST`](functions_string.md#full-text-search-function).
 
 **Syntax:**
 ```sql
@@ -731,9 +732,9 @@ SELECT * FROM t WHERE b = n;                         -- b BOOLEAN read as 1 / 0
 - Outside a query — a computed column (`SCRIPT AS`, including the ones a `CREATE TABLE … AS
   SELECT` copies), an ingest pipeline, a materialized view's transform — a text side keeps
   `0.24.0`'s verdict: `NULLIF(k, 0)` is refused there, because a pipeline would silently drop a
-  document whose text converts to nothing. The boolean rows apply everywhere, except that a
-  materialized view's `WHERE` that orders a `BOOLEAN` against a number (`b > 0`) fails at creation
-  (see [Materialized view limitations](materialized_views.md#limitations)). A conditional that
+  document whose text converts to nothing. The boolean rows apply everywhere but to a bare
+  `BOOLEAN` column ordered against a number in a `WHERE` (`b > 0`): Elasticsearch refuses the query,
+  and a materialized view with that `WHERE` fails at creation (see [Materialized view limitations](materialized_views.md#limitations)). A conditional that
   reads a quoted argument as a number is that number there too (see
   [Conditional functions](functions_conditional.md)), so `NULLIF(COALESCE(n, '3'), k)`,
   `NULLIF(k, COALESCE(n, '3'))` and `NULLIF(COALESCE(n, '3'), '2024-01-15')` are refused in a
@@ -810,7 +811,7 @@ SELECT * FROM emp WHERE manager IS NOT NULL;
 ### Operator: `<`, `<=`, `>`, `>=`
 
 **Description:**  
-Relational comparisons.
+Relational comparisons. Over a `VARCHAR` they compare its words, as [`LIKE`](#operator-like) does.
 
 **Syntax:**
 ```sql
@@ -1060,6 +1061,7 @@ alias and left unquoted. See
 Checks if an expression lies between two boundaries (inclusive).
 - For numeric expressions, `BETWEEN` works as standard SQL.
 - For distance expressions (`ST_DISTANCE`), it supports units (`m`, `km`, `mi`, etc.).
+- Over a `VARCHAR`, it compares its words, as [`LIKE`](#operator-like) does.
 
 **Syntax:**
 ```sql
@@ -1171,7 +1173,9 @@ SELECT * FROM products WHERE price BETWEEN 10 AND 20;
 ### Operator: `IS NULL`
 
 **Description:**  
-Null check predicate.
+Null check predicate. It answers the same in a `WHERE` and inside a computed expression — a `CASE WHEN`,
+the argument of an aggregate, a `GROUP BY` or `ORDER BY` key, a computed column (`SCRIPT AS`) (*since
+`0.26.0`*: inside one it was false on every row).
 
 **Syntax:**
 ```sql
@@ -1179,7 +1183,9 @@ expr IS NULL
 ```
 
 **Inputs:**
-- `expr` - Expression to test for NULL
+- `expr` - A column, or a `::` cast of one (`d::DATE IS NULL` tests `d`). For any other expression, write
+  [`ISNULL(expr)`](functions_conditional.md#isnull), but not over a `TRY_CAST`: see
+  [TRY_CAST](functions_type_conversion.md#try_cast--safe_cast)
 
 **Return type:**
 - `BOOLEAN`
@@ -1249,7 +1255,9 @@ expr IS NOT NULL
 ```
 
 **Inputs:**
-- `expr` - Expression to test for non-NULL
+- `expr` - A column, or a `::` cast of one. For any other expression, write
+  [`ISNOTNULL(expr)`](functions_conditional.md#isnotnull), but not over a `TRY_CAST`: see
+  [TRY_CAST](functions_type_conversion.md#try_cast--safe_cast)
 
 **Return type:**
 - `BOOLEAN`
@@ -1314,8 +1322,9 @@ Pattern match using `%` and `_`.
 - `%` matches zero or more characters (converted to `.*` in regex)
 - `_` matches exactly one character (converted to `.` in regex)
 
-`LIKE`, `RLIKE`, `<`, `<=`, `>`, `>=` and `BETWEEN` over a `VARCHAR` compare its words, not the whole
-value; use a `KEYWORD` column.
+`LIKE`, `RLIKE`, `<`, `<=`, `>`, `>=` and `BETWEEN` over a `VARCHAR` compare its words, in lower case by
+default, not the whole value: `name LIKE 'Jo%'` finds nothing. Use a `KEYWORD` column, or the `KEYWORD`
+sub-field of the `VARCHAR` (`name.raw LIKE 'Jo%'`). The columns of the examples are `KEYWORD`.
 
 **Syntax:**
 ```sql
@@ -1354,7 +1363,7 @@ SELECT * FROM codes WHERE code LIKE '___';
 ```sql
 -- Starts with and ends with
 SELECT * FROM products WHERE name LIKE 'iPhone%Pro';
--- Matches: 'iPhone 14 Pro', 'iPhone 15 Pro Max', etc.
+-- Matches: 'iPhone 14 Pro', 'iPhone 15 Pro', not 'iPhone 15 Pro Max'
 
 -- Multiple wildcards
 SELECT * FROM emails WHERE address LIKE '%@%.com';
@@ -1362,7 +1371,7 @@ SELECT * FROM emails WHERE address LIKE '%@%.com';
 
 -- Single character wildcard
 SELECT * FROM users WHERE username LIKE 'user_0_';
--- Matches: 'user_01', 'user_02', ..., 'user_99'
+-- Matches: 'user_01', 'user_02', ..., 'user_09'
 
 -- Pattern with specific positions
 SELECT * FROM phone_numbers WHERE number LIKE '555-____';
@@ -1371,9 +1380,9 @@ SELECT * FROM phone_numbers WHERE number LIKE '555-____';
 
 **Case Sensitivity:**
 ```sql
--- Case-insensitive (depends on collation)
+-- Case-sensitive over a KEYWORD
 SELECT * FROM users WHERE name LIKE 'john%';
--- May or may not match 'JOHN', 'John', 'john'
+-- Matches 'john', not 'John' or 'JOHN'
 
 -- Force case-insensitive with LOWER (the pattern is a literal: write it in lower case)
 SELECT * FROM users WHERE LOWER(name) LIKE 'john%';
@@ -1421,7 +1430,14 @@ SELECT * FROM products WHERE MATCH(name) AGAINST ('phone');
 ### Operator: `RLIKE`
 
 **Description:**  
-Regular-expression match (Java regex semantics).
+Regular-expression match against the **whole value** (over a `VARCHAR`, the whole of one of its words).
+Over a column, the pattern is the one of an Elasticsearch `regexp` query, not a Java one:
+- write `.*` before or after the pattern to find a part of the value;
+- `^` and `$` are ordinary characters, not anchors, and `(?i)` is not supported;
+- `. ? + * | { } [ ] ( ) " \ # @ & < > ~` are operators: write `\\` before one to match the character.
+
+Over a function of a column (`LOWER(name) RLIKE 'iphone.*'`), the pattern is a Java regular expression,
+matched against the whole value too.
 
 **Syntax:**
 ```sql
@@ -1430,130 +1446,128 @@ expr RLIKE pattern
 
 **Inputs:**
 - `expr` - String expression to test
-- `pattern` - Regular expression pattern (Java regex syntax)
+- `pattern` - Regular expression pattern, a string literal
 
 **Return type:**
 - `BOOLEAN`
 
-**Examples:**
+**Examples** (the columns are `KEYWORD`):
 
 **Basic Regex Patterns:**
 ```sql
--- Email validation
-SELECT * FROM users WHERE email RLIKE '.*@example\\.com$';
+-- Email addresses of one domain
+SELECT * FROM users WHERE email RLIKE '.*\\@example\\.com';
 -- Matches emails ending with @example.com
 
 -- Phone number pattern
-SELECT * FROM contacts WHERE phone RLIKE '^\\d{3}-\\d{3}-\\d{4}$';
+SELECT * FROM contacts WHERE phone RLIKE '[0-9]{3}-[0-9]{3}-[0-9]{4}';
 -- Matches: '555-123-4567'
 
 -- Starts with pattern
-SELECT * FROM products WHERE name RLIKE '^iPhone';
+SELECT * FROM products WHERE name RLIKE 'iPhone.*';
 -- Matches names starting with 'iPhone'
 
 -- Ends with pattern
-SELECT * FROM files WHERE filename RLIKE '\\.(jpg|png|gif)$';
+SELECT * FROM files WHERE filename RLIKE '.*\\.(jpg|png|gif)';
 -- Matches image files
 ```
 
 **Character Classes:**
 ```sql
 -- Alphanumeric
-SELECT * FROM codes WHERE code RLIKE '^[A-Z0-9]+$';
+SELECT * FROM codes WHERE code RLIKE '[A-Z0-9]+';
 -- Matches uppercase letters and numbers only
 
 -- Digits only
-SELECT * FROM ids WHERE id RLIKE '^\\d+$';
+SELECT * FROM ids WHERE id RLIKE '[0-9]+';
 -- Matches numeric IDs
 
 -- Letters only
-SELECT * FROM names WHERE name RLIKE '^[a-zA-Z]+$';
+SELECT * FROM names WHERE name RLIKE '[a-zA-Z]+';
 -- Matches alphabetic names only
 ```
 
 **Quantifiers:**
 ```sql
 -- Exact count
-SELECT * FROM zipcodes WHERE code RLIKE '^\\d{5}$';
+SELECT * FROM zipcodes WHERE code RLIKE '[0-9]{5}';
 -- Matches exactly 5 digits: '12345'
 
 -- Range
-SELECT * FROM passwords WHERE password RLIKE '^.{8,20}$';
+SELECT * FROM passwords WHERE password RLIKE '.{8,20}';
 -- Matches 8 to 20 characters
 
 -- One or more
-SELECT * FROM tags WHERE tag RLIKE '^#[a-z]+$';
+SELECT * FROM tags WHERE tag RLIKE '\\#[a-z]+';
 -- Matches hashtags: '#tag', '#example'
 
--- Zero or more
-SELECT * FROM urls WHERE url RLIKE '^https?://.*';
+-- Zero or one
+SELECT * FROM urls WHERE url RLIKE 'https?://.*';
 -- Matches http:// or https:// URLs
 ```
 
 **Grouping and Alternation:**
 ```sql
 -- Multiple options
-SELECT * FROM products WHERE name RLIKE 'iPhone|iPad|iPod';
+SELECT * FROM products WHERE name RLIKE '(iPhone|iPad|iPod).*';
 -- Matches any Apple i-device
 
 -- Grouped patterns
-SELECT * FROM users WHERE email RLIKE '^(admin|support|info)@.*';
+SELECT * FROM users WHERE email RLIKE '(admin|support|info)\\@.*';
 -- Matches emails starting with admin@, support@, or info@
 
 -- Complex grouping
-SELECT * FROM codes WHERE code RLIKE '^(US|CA|MX)-[0-9]{4}$';
+SELECT * FROM codes WHERE code RLIKE '(US|CA|MX)-[0-9]{4}';
 -- Matches: 'US-1234', 'CA-5678', 'MX-9012'
 ```
 
-**Anchors:**
+**Whole Value:**
 ```sql
--- Start of string
-SELECT * FROM usernames WHERE username RLIKE '^admin';
--- Matches usernames starting with 'admin'
+-- The pattern covers the whole value
+SELECT * FROM codes WHERE code RLIKE '[A-Z]{3}-[0-9]{4}';
+-- Matches 'ABC-1234', not 'ABC-1234-X'
 
--- End of string
-SELECT * FROM emails WHERE email RLIKE '@company\\.com$';
--- Matches emails ending with @company.com
-
--- Whole string match
-SELECT * FROM codes WHERE code RLIKE '^[A-Z]{3}-[0-9]{4}$';
--- Matches exactly: 'ABC-1234'
+-- Contains
+SELECT * FROM codes WHERE code RLIKE '.*[A-Z]{3}-[0-9]{4}.*';
+-- Matches 'ABC-1234' and 'ABC-1234-X'
 ```
 
 **Advanced Patterns:**
 ```sql
 -- URL validation
 SELECT * FROM links 
-WHERE url RLIKE '^https?://[a-zA-Z0-9.-]+\\.[a-z]{2,}(/.*)?$';
+WHERE url RLIKE 'https?://[a-zA-Z0-9.\\-]+\\.[a-z]{2,}(/.*)?';
 
 -- IPv4 address
 SELECT * FROM servers 
-WHERE ip_address RLIKE '^([0-9]{1,3}\\.){3}[0-9]{1,3}$';
+WHERE ip_address RLIKE '([0-9]{1,3}\\.){3}[0-9]{1,3}';
 
 -- Credit card (basic pattern)
 SELECT * FROM payments 
-WHERE card_number RLIKE '^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{4}$';
+WHERE card_number RLIKE '[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{4}';
 
 -- Date format (YYYY-MM-DD)
 SELECT * FROM records 
-WHERE date_str RLIKE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$';
+WHERE date_str RLIKE '[0-9]{4}-[0-9]{2}-[0-9]{2}';
 ```
 
 **NOT RLIKE:**
 ```sql
 -- Exclude pattern
-SELECT * FROM users WHERE email NOT RLIKE '.*@spam\\.com$';
+SELECT * FROM users WHERE email NOT RLIKE '.*\\@spam\\.com';
 
 -- Exclude invalid formats
 SELECT * FROM phone_numbers 
-WHERE number NOT RLIKE '^[0-9-]+$';
+WHERE number NOT RLIKE '[0-9-]+';
 ```
 
 **Case Insensitive:**
 ```sql
--- Use (?i) flag for case-insensitive
-SELECT * FROM products WHERE name RLIKE '(?i)^iphone';
+-- Compare the lower case
+SELECT * FROM products WHERE LOWER(name) RLIKE 'iphone.*';
 -- Matches: 'iPhone', 'IPHONE', 'iphone', etc.
+-- On Elasticsearch 6.8, whose scripts run no regular expression by default, write
+-- LOWER(name) LIKE 'iphone%'
 ```
 
 **Comparison with LIKE:**
@@ -1561,8 +1575,8 @@ SELECT * FROM products WHERE name RLIKE '(?i)^iphone';
 -- LIKE (simpler, limited wildcards)
 SELECT * FROM products WHERE name LIKE 'iPhone%';
 
--- RLIKE (powerful, full regex)
-SELECT * FROM products WHERE name RLIKE '^iPhone (1[0-5]|[0-9]) (Pro|Max).*';
+-- RLIKE (regular expression)
+SELECT * FROM products WHERE name RLIKE 'iPhone (1[0-5]|[0-9]) (Pro|Max).*';
 -- Matches: 'iPhone 14 Pro', 'iPhone 15 Pro Max', etc.
 ```
 
@@ -2226,7 +2240,7 @@ SELECT * FROM orders WHERE order_date = '2025-01-10';
 | `::TYPE`                 | `'123'::INT`             | PostgreSQL style, shorter   |
 | `CAST(expr AS TYPE)`     | `CAST('123' AS INT)`     | Standard SQL, more portable |
 | `CONVERT(expr, TYPE)`    | `CONVERT('123', INT)`    | MySQL style (if supported)  |
-| `TRY_CAST(expr AS TYPE)` | `TRY_CAST('abc' AS INT)` | Returns NULL on error       |
+| `TRY_CAST(expr AS TYPE)` | `TRY_CAST('abc' AS INT)` | NULL on error, but to a date or time type |
 
 **When to use `::`:**
 - PostgreSQL-compatible systems
@@ -2242,6 +2256,6 @@ SELECT * FROM orders WHERE order_date = '2025-01-10';
 - Uncertain data quality
 - User input
 - ETL/data import operations
-- When you want NULL instead of errors
+- When you want NULL instead of errors (except to a date or time type: see [TRY_CAST](functions_type_conversion.md#try_cast--safe_cast))
 
 [Back to index](README.md)

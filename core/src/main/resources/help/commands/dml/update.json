@@ -51,9 +51,11 @@
     "Without WHERE clause, all documents will be updated",
     "Uses Elasticsearch update_by_query API",
     "Changes are not atomic across multiple documents",
-    "Large updates may take significant time"
+    "Large updates may take significant time",
+    "In the WHERE, =, <>, IN and NOT IN compare the whole value of a VARCHAR column, as in a SELECT (since 0.26.0; earlier versions compared its words)"
   ],
   "limitations": [
+    "The computed columns (SCRIPT AS) are not computed again",
     "Cannot update PRIMARY KEY fields"
   ],
   "seeAlso": ["INSERT", "DELETE", "SELECT"],

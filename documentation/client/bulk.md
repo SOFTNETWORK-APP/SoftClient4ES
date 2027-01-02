@@ -9,7 +9,7 @@ The **BulkApi** trait provides high-performance bulk operations for Elasticsearc
 **Features:**
 - **High-performance streaming** with Akka Streams
 - **Multiple data sources**: In-memory, File-based (JSON, JSON Array, Parquet, Delta Lake)
-- **Automatic retry** with exponential backoff
+- **Automatic retry** with exponential backoff, as the same operation (*since `0.26.0`*: an update used to be sent again as a full document, which removed the fields it did not hold)
 - **Parallel processing** with configurable balance
 - **Real-time progress tracking** and metrics
 - **Detailed success/failure reporting**
@@ -22,7 +22,7 @@ The **BulkApi** trait provides high-performance bulk operations for Elasticsearc
 **Dependencies:**
 - Requires `RefreshApi` for index refresh operations
 - Requires `SettingsApi` for index settings management
-- Requires `IndexApi` for individual document operations (retry)
+- Requires `IndexApi` for individual document operations
 - Requires Akka Streams for reactive processing
 - Requires Hadoop for file operations (Parquet, Delta Lake)
 
@@ -145,7 +145,7 @@ def bulkWithResult[D](
   items: Source[D, NotUsed],
   toDocument: D => String,
   indexKey: Option[String] = None,
-  idKey: Option[String] = None,
+  idKey: Option[Set[String]] = None,
   suffixDateKey: Option[String] = None,
   suffixDatePattern: Option[String] = None,
   update: Option[Boolean] = None,
@@ -159,7 +159,7 @@ def bulkWithResult[D](
 - `items` - Source of documents to process
 - `toDocument` - Function to convert document to JSON string
 - `indexKey` - Optional field name containing index name
-- `idKey` - Optional field name containing document ID
+- `idKey` - Optional names of the fields holding the document ID (the values of several fields are joined by `||`)
 - `suffixDateKey` - Optional date field for index suffix (e.g., "2024-01-15")
 - `suffixDatePattern` - Date pattern for suffix formatting
 - `update` - If true, performs upsert operation
@@ -220,34 +220,39 @@ case class BulkMetrics(
 ```scala
 def bulkFromFile(
   filePath: String,
-  format: FileFormat = Json,
   indexKey: Option[String] = None,
-  idKey: Option[String] = None,
+  idKey: Option[Set[String]] = None,
   suffixDateKey: Option[String] = None,
   suffixDatePattern: Option[String] = None,
   update: Option[Boolean] = None,
   delete: Option[Boolean] = None,
-  callbacks: BulkCallbacks = BulkCallbacks.default
-)(implicit 
-  bulkOptions: BulkOptions, 
-  system: ActorSystem,
-  conf: Configuration = new Configuration()
-): Future[BulkResult]
+  parentIdKey: Option[String] = None,
+  callbacks: BulkCallbacks = BulkCallbacks.default,
+  bufferSize: Int = 500,
+  validateJson: Boolean = true,
+  skipInvalid: Boolean = true,
+  format: FileFormat = Unknown,
+  hadoopConf: Option[Configuration] = None
+)(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult]
 ```
 
 **Parameters:**
 - `filePath` - Path to the file (local or HDFS)
-- `format` - File format: `Json`, `JsonArray`, `Parquet`, or `Delta`
 - `indexKey` - Optional field name containing index name
-- `idKey` - Optional field name containing document ID
+- `idKey` - Optional names of the fields holding the document ID (the values of several fields are joined by `||`)
 - `suffixDateKey` - Optional date field for index suffix
 - `suffixDatePattern` - Date pattern for suffix formatting
 - `update` - If true, performs upsert operation
 - `delete` - If true, performs delete operation
+- `parentIdKey` - Optional field name holding the parent document ID
 - `callbacks` - Event callbacks for monitoring
+- `bufferSize` - Read buffer size
+- `validateJson` - Check that each JSON line is valid
+- `skipInvalid` - Ignore the JSON lines that are not valid
+- `format` - File format: `Json`, `JsonArray`, `Parquet` or `Delta`; detected from the file when omitted
+- `hadoopConf` - Optional Hadoop configuration, to read from HDFS for example
 - `bulkOptions` - Implicit bulk configuration
 - `system` - Implicit ActorSystem
-- `conf` - Implicit Hadoop Configuration (for Parquet/Delta)
 
 **Supported File Formats:**
 
@@ -274,7 +279,7 @@ case object Delta extends FileFormat      // Delta Lake tables
 val result = client.bulkFromFile(
   filePath = "/data/products.jsonl",
   format = Json,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 ).futureValue
 
 println(s"Indexed ${result.successCount} products from JSON")
@@ -298,7 +303,7 @@ println(s"Indexed ${result.successCount} products from JSON")
 val result = client.bulkFromFile(
   filePath = "/data/persons.json",
   format = JsonArray,
-  idKey = Some("uuid")
+  idKey = Some(Set("uuid"))
 ).futureValue
 
 println(s"Indexed ${result.successCount} persons with nested structures")
@@ -311,7 +316,7 @@ println(s"Indexed ${result.successCount} persons with nested structures")
 val result = client.bulkFromFile(
   filePath = "/data/products.parquet",
   format = Parquet,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 ).futureValue
 
 println(s"Indexed ${result.successCount} products from Parquet")
@@ -332,7 +337,7 @@ println(s"Throughput: ${result.metrics.throughput} docs/sec")
 val result = client.bulkFromFile(
   filePath = "/data/delta-products",
   format = Delta,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 ).futureValue
 
 println(s"Indexed ${result.successCount} products from Delta Lake")
@@ -345,14 +350,10 @@ println(s"Indexed ${result.successCount} products from Delta Lake")
 val result = client.bulkFromFile(
   filePath = "/data/logs.jsonl",
   format = Json,
-  idKey = Some("id"),
+  idKey = Some(Set("id")),
   suffixDateKey = Some("timestamp"),
   suffixDatePattern = Some("yyyy-MM-dd")
-)(
-  bulkOptions.copy(defaultIndex = "logs"),
-  system,
-  hadoopConf
-).futureValue
+)(bulkOptions.copy(defaultIndex = "logs"), system).futureValue
 
 // Creates indices: logs-2024-01-15, logs-2024-01-16, etc.
 println(s"Indexed ${result.successCount} logs across ${result.indices.size} indices")
@@ -366,7 +367,7 @@ result.indices.foreach(idx => println(s"  - $idx"))
 val result = client.bulkFromFile(
   filePath = "/data/product-updates.json",
   format = JsonArray,
-  idKey = Some("id"),
+  idKey = Some(Set("id")),
   update = Some(true)  // Upsert mode
 ).futureValue
 
@@ -401,7 +402,7 @@ val callbacks = BulkCallbacks(
 val result = client.bulkFromFile(
   filePath = "/data/large-dataset.parquet",
   format = Parquet,
-  idKey = Some("id"),
+  idKey = Some(Set("id")),
   callbacks = callbacks
 ).futureValue
 ```
@@ -410,7 +411,7 @@ val result = client.bulkFromFile(
 
 ```scala
 // Configure Hadoop for HDFS access
-implicit val hadoopConf: Configuration = new Configuration()
+val hadoopConf = new Configuration()
 hadoopConf.set("fs.defaultFS", "hdfs://namenode:8020")
 hadoopConf.set("dfs.client.use.datanode.hostname", "true")
 
@@ -418,7 +419,8 @@ hadoopConf.set("dfs.client.use.datanode.hostname", "true")
 val result = client.bulkFromFile(
   filePath = "hdfs://namenode:8020/data/products.parquet",
   format = Parquet,
-  idKey = Some("id")
+  idKey = Some(Set("id")),
+  hadoopConf = Some(hadoopConf)
 ).futureValue
 
 println(s"Indexed ${result.successCount} products from HDFS")
@@ -430,7 +432,7 @@ println(s"Indexed ${result.successCount} products from HDFS")
 val result = client.bulkFromFile(
   filePath = "/data/products.json",
   format = JsonArray,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 ).futureValue
 
 // Handle failures
@@ -472,7 +474,7 @@ implicit val highPerformanceOptions: BulkOptions = BulkOptions(
 val result = client.bulkFromFile(
   filePath = "/data/large-products.parquet",
   format = Parquet,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 ).futureValue
 
 // Manual refresh after bulk
@@ -502,7 +504,7 @@ println(s"Size: ${tableInfo.sizeInBytes} bytes")
 val result = client.bulkFromFile(
   filePath = deltaPath,
   format = Delta,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 ).futureValue
 
 println(s"Indexed ${result.successCount} products from Delta Lake v${tableInfo.version}")
@@ -536,7 +538,8 @@ Returns an Akka Streams Source that emits real-time results for each document.
 def bulkSource[D](
   items: Source[D, NotUsed],
   toDocument: D => String,
-  idKey: Option[String] = None,
+  indexKey: Option[String] = None,
+  idKey: Option[Set[String]] = None,
   suffixDateKey: Option[String] = None,
   suffixDatePattern: Option[String] = None,
   update: Option[Boolean] = None,
@@ -573,7 +576,7 @@ val source: Source[Either[FailedDocument, SuccessfulDocument], NotUsed] =
   client.bulkSource(
     items = products,
     toDocument = toJson,
-    idKey = Some("id")
+    idKey = Some(Set("id"))
   )
 
 // Process results in real-time
@@ -633,7 +636,7 @@ csvSource
     client.bulkSource(
       items = Source(batch),
       toDocument = toJson,
-      idKey = Some("id")
+      idKey = Some(Set("id"))
     )
   }
   .runWith(Sink.foreach {
@@ -671,6 +674,56 @@ source
 
 ---
 
+### bulkUpsertWithResult
+
+*Since `0.26.0`*. Writes items you built yourself as an `INSERT ... ON CONFLICT (...) DO UPDATE` into a table created with SQL does.
+
+**Signature:**
+
+```scala
+def bulkUpsertWithResult(
+  items: Source[BulkItem, NotUsed],
+  target: Schema,
+  conflictColumns: Seq[String],
+  callbacks: BulkCallbacks = BulkCallbacks.default
+)(implicit bulkOptions: BulkOptions, system: ActorSystem): Future[BulkResult]
+```
+
+**Parameters:**
+- `items` - The items to write into the table, each with an `_id` of your own; only its updates are concerned
+- `target` - The schema of the table: the `schema` of the index `getIndex` answers (not a cached one)
+- `conflictColumns` - The columns of the `ON CONFLICT` clause
+- `callbacks`, `bulkOptions`, `system` - Same as `bulkWithResult`; `bulkOptions.defaultIndex` is the table
+
+**Behavior:**
+- When `conflictColumns` are the table's `PRIMARY KEY`, each item is written under the `_id` the table gives that key, the one every SQL statement uses; a row already stored under your `_id` is updated there, not stored twice. This costs one read of the table's pipeline, and one search per bulk request.
+- Otherwise your `_id`s are used.
+
+With any other method of this page, the `_id` an upsert writes is the values of the `idKey` columns, joined by `||`, as they are: see [Composite Primary Keys](../sql/ddl_statements.md#-composite-primary-keys) for the `_id` a table gives its rows.
+
+**Example:**
+
+```scala
+implicit val bulkOptions: BulkOptions = BulkOptions(defaultIndex = "products")
+
+// products was created with PRIMARY KEY (sku)
+client.getIndex("products") match {
+  case ElasticSuccess(Some(index)) =>
+    val items = List(
+      BulkItem("products", BulkAction.UPDATE, """{"sku":"S1","price":9.9}""", Some("my-id"), None)
+    )
+    client
+      .bulkUpsertWithResult(Source(items), index.schema, Seq("sku"))
+      .foreach(result => println(s"✅ Written: ${result.successCount}"))
+  case ElasticSuccess(None) =>
+    println("⚠️ No index 'products'")
+  case ElasticFailure(error) =>
+    println(s"❌ ${error.message}")
+}
+```
+
+---
+
 ### bulk (Deprecated)
 
 Legacy synchronous bulk method. **Use `bulkWithResult` instead.**
@@ -682,7 +735,8 @@ Legacy synchronous bulk method. **Use `bulkWithResult` instead.**
 def bulk[D](
   items: Source[D, NotUsed],
   toDocument: D => String,
-  idKey: Option[String] = None,
+  indexKey: Option[String] = None,
+  idKey: Option[Set[String]] = None,
   suffixDateKey: Option[String] = None,
   suffixDatePattern: Option[String] = None,
   update: Option[Boolean] = None,
@@ -711,7 +765,7 @@ try {
   val result = client.bulkFromFile(
     filePath = "/data/products.parquet",
     format = Parquet,
-    idKey = Some("id")
+    idKey = Some(Set("id"))
   ).futureValue
 } catch {
   case e: IllegalArgumentException if e.getMessage.contains("does not exist") =>
@@ -786,7 +840,7 @@ implicit val highPerformanceOptions: BulkOptions = BulkOptions(
 val result = client.bulkFromFile(
   filePath = "/data/massive-dataset.parquet",
   format = Parquet,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 ).futureValue
 
 // Manual refresh once at the end
@@ -812,7 +866,7 @@ implicit val reliableOptions: BulkOptions = BulkOptions(
 val result = client.bulkFromFile(
   filePath = "/data/critical-data.json",
   format = JsonArray,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 ).futureValue
 
 if (result.failedCount > 0) {
@@ -837,7 +891,7 @@ implicit val logOptions: BulkOptions = BulkOptions(
 val result = client.bulkFromFile(
   filePath = "/data/application-logs.jsonl",
   format = Json,
-  idKey = Some("id"),
+  idKey = Some(Set("id")),
   suffixDateKey = Some("timestamp"),
   suffixDatePattern = Some("yyyy-MM-dd")
 ).futureValue
@@ -860,7 +914,7 @@ val results = Future.sequence(
     client.bulkFromFile(
       filePath = file,
       format = Parquet,
-      idKey = Some("id")
+      idKey = Some(Set("id"))
     )
   }
 )
@@ -893,7 +947,7 @@ if (tableInfo.version > lastVersion) {
   val result = client.bulkFromFile(
     filePath = "/data/delta-products",
     format = Delta,
-    idKey = Some("id"),
+    idKey = Some(Set("id")),
     update = Some(true)  // Upsert mode
   ).futureValue
   
@@ -960,7 +1014,7 @@ implicit val narrowSchemaOptions: BulkOptions = BulkOptions(
 val result = client.bulkFromFile(
   filePath = "/data/products.json",
   format = JsonArray,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 )
 
 result.recover {
@@ -988,7 +1042,7 @@ result.recover {
 val result = client.bulkFromFile(
   filePath = "/data/products.parquet",
   format = Parquet,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 ).futureValue
 
 if (result.failedCount > 0) {
@@ -1033,7 +1087,7 @@ if (result.failedCount > 0) {
   val result = client.bulkFromFile(
     filePath = tempFile.getAbsolutePath,
     format = JsonArray,
-    idKey = Some("uuid")
+    idKey = Some(Set("uuid"))
   ).futureValue
   
   result.successCount shouldBe 1
@@ -1056,7 +1110,7 @@ if (result.failedCount > 0) {
   val result = client.bulkFromFile(
     filePath = "/test-data/products.parquet",
     format = Parquet,
-    idKey = Some("id")
+    idKey = Some(Set("id"))
   ).futureValue
   
   result.successCount should be > 0
@@ -1073,10 +1127,10 @@ if (result.failedCount > 0) {
 
 ```scala
 // ✅ Good - Use Parquet for large datasets
-client.bulkFromFile("/data/big-dataset.parquet", Parquet, idKey = Some("id"))
+client.bulkFromFile("/data/big-dataset.parquet", format = Parquet, idKey = Some(Set("id")))
 
 // ❌ Avoid - Json for large datasets (slow parsing)
-client.bulkFromFile("/data/big-dataset.json", Json, idKey = Some("id"))
+client.bulkFromFile("/data/big-dataset.json", format = Json, idKey = Some(Set("id")))
 ```
 
 **2. Validate Files Before Processing**
@@ -1099,7 +1153,7 @@ implicit val options: BulkOptions = BulkOptions(
   maxBulkSize = 10000
 )
 
-val result = client.bulkFromFile("/data/huge-file.parquet", Parquet, Some("id")).futureValue
+val result = client.bulkFromFile("/data/huge-file.parquet", format = Parquet, idKey = Some(Set("id"))).futureValue
 result.indices.foreach(client.refresh)  // Manual refresh once
 ```
 
@@ -1114,7 +1168,7 @@ val callbacks = BulkCallbacks(
     println(s"File processing: ${result.successCount} success, ${result.failedCount} failed")
 )
 
-client.bulkFromFile("/data/file.parquet", Parquet, Some("id"), callbacks = callbacks)
+client.bulkFromFile("/data/file.parquet", format = Parquet, idKey = Some(Set("id")), callbacks = callbacks)
 ```
 
 **5. Use Delta Lake for Incremental Updates**
@@ -1131,7 +1185,7 @@ val currentVersion = DeltaFileSource.getTableInfo("/data/delta").version
 def smartBulkFromFile(
   filePath: String,
   format: FileFormat,
-  idKey: Option[String]
+  idKey: Option[Set[String]]
 )(implicit system: ActorSystem, hadoopConf: Configuration): Future[BulkResult] = {
   
   // Auto-tune based on available metadata
@@ -1234,11 +1288,11 @@ def smartBulkFromFile(
       }
   }
   
-  client.bulkFromFile(filePath, format, idKey)
+  client.bulkFromFile(filePath, format = format, idKey = idKey)
 }
 
 // Usage
-smartBulkFromFile("/data/products.parquet", Parquet, Some("id"))
+smartBulkFromFile("/data/products.parquet", Parquet, Some(Set("id")))
   .foreach { result =>
     println(s"✅ Indexed ${result.successCount} documents at ${result.metrics.throughput} docs/sec")
   }
@@ -1269,13 +1323,11 @@ implicit val options: BulkOptions = BulkOptions(
   disableRefresh = true
 )
 
-implicit val hadoopConf: Configuration = new Configuration()
-
 // Load from Parquet
 client.bulkFromFile(
   filePath = "/data/products.parquet",
   format = Parquet,
-  idKey = Some("id")
+  idKey = Some(Set("id"))
 ).foreach { result =>
   result.indices.foreach(client.refresh)
   println(s"Indexed ${result.successCount} docs at ${result.metrics.throughput} docs/sec")
@@ -1285,7 +1337,7 @@ client.bulkFromFile(
 client.bulkFromFile(
   filePath = "/data/delta-products",
   format = Delta,
-  idKey = Some("id"),
+  idKey = Some(Set("id")),
   update = Some(true)
 ).foreach { result =>
   println(s"Updated ${result.successCount} products from Delta Lake")
@@ -1295,7 +1347,7 @@ client.bulkFromFile(
 client.bulkFromFile(
   filePath = "/data/persons.json",
   format = JsonArray,
-  idKey = Some("uuid")
+  idKey = Some(Set("uuid"))
 ).foreach { result =>
   println(s"Indexed ${result.successCount} persons with nested structures")
 }
