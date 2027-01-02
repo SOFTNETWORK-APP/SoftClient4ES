@@ -938,6 +938,9 @@ Type changes fall into two categories:
 
 `ADD COLUMN`, `DROP COLUMN` and `RENAME COLUMN` reindex the table in the same way, and so does an option, a mapping or a setting the gateway does not know how to change in place (`default_pipeline` and `final_pipeline` included).
 
+⚠️ In engine `0.26.0` and earlier, this reindex changes the stored rows: a computed column is computed
+again, and a renamed column loses its values. [Read this first](known_limitations.md#an-alter-table-that-reindexes-changes-the-stored-rows).
+
 Apart from a migration that would lose documents (above), this is the only case where an `ALTER TABLE` operation can be rejected for safety reasons.  
 All other ALTER operations (adding/dropping columns, renaming, modifying options, modifying nested fields, etc.) are allowed.
 

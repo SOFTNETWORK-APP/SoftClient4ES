@@ -92,6 +92,39 @@ DROP TABLE staged;
 
 The next release corrects both.
 
+## An `ALTER TABLE` that reindexes changes the stored rows
+
+⚠️ **Engine `0.26.0` and earlier, on every client.** `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN` and a
+change of type copy the table ([ALTER TABLE](ddl_statements.md#alter-table)).
+The copy does not leave the rows as they were:
+
+- **Every computed column is computed again.** `created TIMESTAMP SCRIPT AS (CURRENT_TIMESTAMP)` takes the
+  time of the `ALTER TABLE`, on every row. A column that keeps the value you insert beside another that
+  normalises it takes the normalised one. `CREATE MATERIALIZED VIEW` has the same effect on a source table
+  without an ingest timestamp, [to which it adds a column](materialized_views.md), and `CREATE TABLE … AS SELECT`
+  on the table it creates, which takes the computed columns of its source.
+- **A dropped or renamed column comes back.** Its values stay in the rows, so the column is there again,
+  with the type Elasticsearch gives them (`TEXT` for a `KEYWORD`). After `RENAME COLUMN phone TO mobile`,
+  `mobile` is `NULL` on every row.
+
+To rename a column, or to change a table whose computed columns hold values you want to keep, copy it
+yourself through a table that has no computed column:
+
+```sql
+CREATE TABLE users_copy (id INT, mobile KEYWORD, created TIMESTAMP, PRIMARY KEY (id));
+
+INSERT INTO users_copy (id, mobile, created)
+SELECT id, phone AS mobile, created FROM users;
+
+CREATE OR REPLACE TABLE users AS SELECT id, mobile, created FROM users_copy;
+
+DROP TABLE users_copy;
+```
+
+`users` keeps its values, and has no computed column any more: give `created` in the `INSERT`.
+
+The next release corrects this.
+
 ## Works in this release
 
 - **Cross-index JOINs**: `INNER` / `LEFT` / `RIGHT` / `FULL` / `CROSS`, plus `JOIN UNNEST` on nested arrays — something Elasticsearch cannot do natively. (See the [JOIN matrix walkthrough](joins.md) for the per-tier rows and worked examples.)
