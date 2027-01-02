@@ -70,8 +70,10 @@ import co.elastic.clients.elasticsearch._types.{
 import co.elastic.clients.elasticsearch.cat.IndicesRequest
 import co.elastic.clients.elasticsearch.core.bulk.{
   BulkOperation,
+  CreateOperation,
   DeleteOperation,
   IndexOperation,
+  OperationType,
   UpdateAction,
   UpdateOperation
 }
@@ -1225,6 +1227,7 @@ trait JavaClientBulkApi extends BulkApi with JavaClientHelpers {
       override def index: String = {
         a match {
           case op if op.isIndex  => op.index().index()
+          case op if op.isCreate => op.create().index()
           case op if op.isDelete => op.delete().index()
           case op if op.isUpdate => op.update().index()
           case _ =>
@@ -1254,7 +1257,11 @@ trait JavaClientBulkApi extends BulkApi with JavaClientHelpers {
         Try(apply().bulk(request)) match {
           case Success(response) =>
             if (response.errors()) {
-              val failedItems = response.items().asScala.filter(_.status() >= 400)
+              val (rowsLeft, failedItems) =
+                response.items().asScala.filter(_.status() >= 400).partition { item =>
+                  BulkErrorAnalyzer
+                    .isRowLeft(item.operationType() == OperationType.Create, item.status())
+                }
               if (failedItems.nonEmpty) {
                 val errorMessages =
                   failedItems
@@ -1262,7 +1269,7 @@ trait JavaClientBulkApi extends BulkApi with JavaClientHelpers {
                     .map(i => s"(${i.index()}, ${i.id()}) -> ${i.error().reason()}")
                     .mkString(", ")
                 logger.error(s"Bulk operation failed for items: $errorMessages")
-              } else {
+              } else if (rowsLeft.isEmpty) {
                 logger.warn("Bulk operation reported errors but no failed items found")
               }
             }
@@ -1312,11 +1319,12 @@ trait JavaClientBulkApi extends BulkApi with JavaClientHelpers {
     val results: Seq[Either[FailedDocument, SuccessfulDocument]] =
       result.items().asScala.toSeq.zipWithIndex.map { case (item, position) =>
         if (Option(item.error()).isEmpty)
-          Right(
-            SuccessfulDocument(
-              id = item.id(),
-              index = item.index()
-            )
+          accepted(
+            originalBatch,
+            position,
+            item.index(),
+            item.id(),
+            noop = item.result() == "noop"
           )
         else {
           val errorStatus = item.status()
@@ -1391,6 +1399,36 @@ trait JavaClientBulkApi extends BulkApi with JavaClientHelpers {
           )
           .build()
 
+      case BulkAction.CREATE_AT =>
+        val row: JsonNode = document
+        val unchanged: JsonNode = mapper.createObjectNode()
+        new BulkOperation.Builder()
+          .update(
+            new UpdateOperation.Builder()
+              .index(bulkItem.index)
+              .id(id.orNull)
+              .action(
+                new UpdateAction.Builder[JsonNode, JsonNode]()
+                  .doc(unchanged)
+                  .upsert(row)
+                  .build()
+              )
+              .build()
+          )
+          .build()
+
+      case BulkAction.CREATE =>
+        val doc: JsonNode = document
+        new BulkOperation.Builder()
+          .create(
+            new CreateOperation.Builder[JsonNode]()
+              .index(bulkItem.index)
+              .id(id.orNull)
+              .document(doc)
+              .build()
+          )
+          .build()
+
       case BulkAction.DELETE =>
         val deleteId = id.getOrElse {
           throw new IllegalArgumentException(s"Missing id for delete on index ${bulkItem.index}")
@@ -1424,6 +1462,14 @@ trait JavaClientBulkApi extends BulkApi with JavaClientHelpers {
           action = BulkAction.INDEX,
           parent = None
         )
+      case op if op.isCreate =>
+        BulkItem(
+          index = op.create().index(),
+          id = Option(op.create().id()),
+          document = mapper.writeValueAsString(op.create().document()),
+          action = BulkAction.CREATE,
+          parent = None
+        )
       case op if op.isDelete =>
         BulkItem(
           index = op.delete().index(),
@@ -1433,11 +1479,14 @@ trait JavaClientBulkApi extends BulkApi with JavaClientHelpers {
           parent = None
         )
       case op if op.isUpdate =>
+        val update = op.update[JsonNode, JsonNode]()
+        // only a CREATE_AT holds its row there
+        val created = Option(update.action().upsert())
         BulkItem(
-          index = op.update().index(),
-          id = Some(op.update().id()),
-          document = mapper.writeValueAsString(op.update().action().doc()),
-          action = BulkAction.UPDATE,
+          index = update.index(),
+          id = Some(update.id()),
+          document = mapper.writeValueAsString(created.getOrElse(update.action().doc())),
+          action = if (created.isDefined) BulkAction.CREATE_AT else BulkAction.UPDATE,
           parent = None
         )
       case _ =>

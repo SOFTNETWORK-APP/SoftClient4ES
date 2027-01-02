@@ -2,7 +2,7 @@ package app.softnetwork.elastic.client
 
 import akka.actor.ActorSystem
 import app.softnetwork.elastic.client.result._
-import app.softnetwork.elastic.sql.query.{FileFormat, Json}
+import app.softnetwork.elastic.sql.query.{FileFormat, Json, OnConflict}
 import org.apache.hadoop.conf.Configuration
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.matchers.should.Matchers
@@ -53,6 +53,20 @@ class ElasticClientDelegatorCopyIntoSpec extends AnyWordSpec with Matchers with 
       copyIntoCalls = copyIntoCalls :+ ((source, target, doUpdate, fileFormat, hadoopConf))
       Future.successful(ElasticSuccess(DmlResult(inserted = 1L, rejected = 0L)))
     }
+
+    var statements
+      : List[(String, String, Option[OnConflict], Option[FileFormat], Option[Configuration])] = Nil
+
+    override private[client] def copyIntoOf(
+      source: String,
+      target: String,
+      onConflict: Option[OnConflict],
+      fileFormat: Option[FileFormat],
+      hadoopConf: Option[Configuration]
+    )(implicit system: ActorSystem): Future[ElasticResult[DmlResult]] = {
+      statements = statements :+ ((source, target, onConflict, fileFormat, hadoopConf))
+      Future.successful(ElasticSuccess(DmlResult(inserted = 1L, rejected = 0L)))
+    }
   }
 
   "ElasticClientDelegator" should {
@@ -77,6 +91,19 @@ class ElasticClientDelegatorCopyIntoSpec extends AnyWordSpec with Matchers with 
 
       recording.copyIntoCalls shouldBe List(
         ("/tmp/source.json", "target_index", true, Some(Json), Some(conf))
+      )
+      result shouldBe ElasticSuccess(DmlResult(inserted = 1L, rejected = 0L))
+    }
+
+    "run the COPY INTO statement, with each of its clauses, on the delegate" in {
+      val recording = new RecordingClient
+      val delegator = new ElasticClientDelegator {
+        override val delegate: ElasticClientApi = recording
+      }
+      val sql = "COPY INTO t FROM '/tmp/s.json' FILE_FORMAT = JSON ON CONFLICT (k) DO NOTHING"
+      val result = Await.result(delegator.run(sql), Duration(10, TimeUnit.SECONDS))
+      recording.statements shouldBe List(
+        ("/tmp/s.json", "t", Some(OnConflict(Some(List("k")), doUpdate = false)), Some(Json), None)
       )
       result shouldBe ElasticSuccess(DmlResult(inserted = 1L, rejected = 0L))
     }

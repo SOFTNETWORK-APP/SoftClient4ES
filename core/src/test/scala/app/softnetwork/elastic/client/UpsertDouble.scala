@@ -29,7 +29,8 @@ import scala.jdk.CollectionConverters._
 
 /** An Elasticsearch as an upsert reads and writes it, without Docker: `GET <index>` answers
   * `document`; a search answers the rows its `ids` (and `_index`) ask for, up to its `size`; a row
-  * written is stored under the `_id` it is sent with, and found once its index is refreshed.
+  * written is stored under the `_id` it is sent with, and found once its index is refreshed; an
+  * item that only creates its row answers a 409 where its `_id` holds one.
   *
   * @param rows
   *   the rows stored before: index, `_id`, `_source`
@@ -45,6 +46,8 @@ import scala.jdk.CollectionConverters._
   *   the pipelines, by name
   * @param pipelineRefusals
   *   what the first reads of a pipeline are refused with, one each
+  * @param refuses
+  *   the documents the mapping refuses
   */
 private[elastic] class UpsertDouble(
   document: String = UpsertDouble.document(Seq("k")),
@@ -54,7 +57,8 @@ private[elastic] class UpsertDouble(
   partial: List[String] = Nil,
   window: Int = 10000,
   pipelines: Map[String, String] = Map(UpsertDouble.Pipeline -> UpsertDouble.pipeline("k")),
-  pipelineRefusals: List[Int] = Nil
+  pipelineRefusals: List[Int] = Nil,
+  refuses: String => Boolean = _ => false
 ) extends NopeClientApi {
 
   override protected def logger: Logger = UpsertDouble.log
@@ -69,6 +73,12 @@ private[elastic] class UpsertDouble(
   @volatile var written: Vector[(String, String, String)] = Vector.empty
 
   def writtenIds: Seq[String] = written.map(_._2)
+
+  /** The action of each item written. */
+  @volatile var actions: Vector[BulkAction.BulkAction] = Vector.empty
+
+  /** The `_id` of each item that found its row stored. */
+  @volatile var conflicts: Vector[String] = Vector.empty
 
   /** The rows a search finds. */
   @volatile var held: Seq[(String, String, String)] = rows
@@ -142,9 +152,34 @@ private[elastic] class UpsertDouble(
   ): Source[Either[FailedDocument, SuccessfulDocument], NotUsed] =
     items.map { item =>
       synchronized {
-        written = written :+ ((item.index, item.id.orNull, item.document))
+        val id = item.id.getOrElse("")
+        def taken: Boolean =
+          (held ++ written).exists { case (index, at, _) => index == item.index && at == id }
+        def refused(reason: String, kind: String, status: Int) =
+          Left(
+            FailedDocument(
+              id,
+              item.index,
+              item.document,
+              BulkError(reason, kind, status),
+              retryable = false
+            )
+          )
+        if (BulkAction.onlyCreates(item.action) && taken) {
+          conflicts = conflicts :+ id
+          refused(
+            s"[$id]: version conflict, document already exists (current version [1])",
+            "version_conflict_engine_exception",
+            409
+          )
+        } else if (refuses(item.document))
+          refused("failed to parse field [v] of type [integer]", "mapper_parsing_exception", 400)
+        else {
+          written = written :+ ((item.index, item.id.orNull, item.document))
+          actions = actions :+ item.action
+          Right(SuccessfulDocument(id, item.index))
+        }
       }
-      Right(SuccessfulDocument(item.id.getOrElse(""), item.index))
     }
 }
 

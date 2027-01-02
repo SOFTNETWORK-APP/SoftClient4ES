@@ -516,7 +516,7 @@ class AggregateWindowOverSpec extends AnyFlatSpec with Matchers {
     // the text is the very text of the control (the same body with no ORDER BY, WCRc); the window's own
     // `OVER (ORDER BY n)` stays
     def ctasText(sql: String): String =
-      s"INSERT INTO u AS ${bodyOf(sql).sql} ON CONFLICT DO NOTHING"
+      s"INSERT INTO u AS ${bodyOf(sql).sql}"
     val control = ctasText(s"CREATE TABLE u AS $rnBody")
     control should include("OVER (ORDER BY n ASC)")
     Seq(

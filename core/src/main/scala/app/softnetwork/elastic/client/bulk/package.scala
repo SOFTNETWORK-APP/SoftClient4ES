@@ -34,6 +34,18 @@ package object bulk {
     val INDEX: BulkAction.Value = Value(0, "INDEX")
     val UPDATE: BulkAction.Value = Value(1, "UPDATE")
     val DELETE: BulkAction.Value = Value(2, "DELETE")
+
+    /** An INDEX that leaves the row already stored under its `_id` as it is */
+    val CREATE: BulkAction.Value = Value(3, "CREATE")
+
+    /** A CREATE under an `_id` of its own, where its table's pipeline would write another one: sent
+      * as an update that inserts its row, or changes nothing (`{"doc":{},"upsert":<row>}`)
+      */
+    private[client] val CREATE_AT: BulkAction.Value = Value(4, "CREATE_AT")
+
+    /** Whether an action leaves a stored row as it is. */
+    private[client] def onlyCreates(action: BulkAction): Boolean =
+      action == CREATE || action == CREATE_AT
   }
 
   case class BulkItem(
@@ -210,6 +222,13 @@ package object bulk {
   def docAsUpsert(doc: String): String = s"""{"doc":$doc,"doc_as_upsert":true}"""
 
   object BulkErrorAnalyzer {
+
+    /** Whether the answer to an item that only creates its row (`BulkAction.onlyCreates`) says that
+      * one is stored under its `_id`, and was left as it is: the outcome the statement asks for, no
+      * failure.
+      */
+    private[client] def isRowLeft(created: Boolean, status: Int): Boolean =
+      created && status == 409
 
     /** Determines whether a bulk error is retryable based on the status.
       *
