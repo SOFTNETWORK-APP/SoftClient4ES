@@ -244,12 +244,15 @@ class CreateTableOptionsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     c.templates shouldBe empty
   }
 
-  it should "be refused when the pipeline is the one of another table" in {
+  it should "leave the pipeline of another table to it, and give the table its own" in {
     val c = new Cluster
     ok(c, "CREATE TABLE a (id INT, v INT DEFAULT 1, PRIMARY KEY (id))")
-    refused(c, table("b", "a_ddl_default_pipeline")).message should include(
-      "ALTER PIPELINE b_ddl_default_pipeline ADD PROCESSOR"
-    )
+    val others = c.live("a_ddl_default_pipeline")
+    ok(c, table("b", "a_ddl_default_pipeline", "id INT, w INT DEFAULT 2")) shouldBe
+    ownPipelineOf("b", "a")
+    c.live("a_ddl_default_pipeline") shouldBe others
+    pipelineOf(c, "b") shouldBe "b_ddl_default_pipeline"
+    c.live("b_ddl_default_pipeline") should include("ctx.w == null")
   }
 
   it should "say what Elasticsearch answers when the pipeline cannot be read" in {
@@ -619,36 +622,48 @@ class CreateTableOptionsSpec extends AnyFlatSpec with Matchers with BeforeAndAft
     }
   }
 
-  /** A statement on `one` writes that pipeline as its own: it does not ask who runs it. */
-  "A table left on the pipeline core named for another one" should "be said to be" in {
-    def ofOne(table: String, setting: String): DdlResult = DdlResult(
-      true,
-      Seq(
-        s"The pipeline 'one_ddl_$setting' is the one of a table named one: a statement that " +
-        s"changes it there changes the rows written to $table too. Leave $setting out of the " +
-        s"settings: $table then has a pipeline of its own"
-      )
+  /** What the answer says of `table`, whose settings name the default pipeline of `other`. */
+  private def ownPipelineOf(table: String, other: String): DdlResult = DdlResult(
+    true,
+    Seq(
+      s"The table $table runs a pipeline of its own, '${table}_ddl_default_pipeline': " +
+      s"'${other}_ddl_default_pipeline' is the name of the pipeline of a table named $other. The " +
+      s"processors added to '${other}_ddl_default_pipeline' are not in " +
+      s"'${table}_ddl_default_pipeline'"
     )
+  )
+
+  "A table that names the pipeline core gives another one" should "have its own" in {
     val c = new Cluster
     val columns = "id INT, a INT DEFAULT 1"
     ok(c, s"CREATE TABLE one ($columns, PRIMARY KEY (id))")
     val before = c.calls.size
-    ok(c, table("two", "one_ddl_default_pipeline", columns)) shouldBe
-    ofOne("two", "default_pipeline")
+    ok(c, table("two", "one_ddl_default_pipeline", columns)) shouldBe ownPipelineOf("two", "one")
     c.requestsSince(before) shouldBe
-    List("exists(two)", "getPipeline(one_ddl_default_pipeline)", "create(two)")
+    List("exists(two)", "createPipeline(two_ddl_default_pipeline)", "create(two)")
+    pipelineOf(c, "two") shouldBe "two_ddl_default_pipeline"
     withClue("nobody has it: ") {
       val fresh = new Cluster
       ok(fresh, table("two", "one_ddl_default_pipeline", columns)) shouldBe
-      ofOne("two", "default_pipeline")
+      ownPipelineOf("two", "one")
+      fresh.live.keySet should contain("two_ddl_default_pipeline")
+      fresh.live.keySet should not contain "one_ddl_default_pipeline"
     }
-    withClue("a final one: ") {
+    withClue("a final one, whose processors no column declares: ") {
       c.live("one_ddl_final_pipeline") = users
       ok(
         c,
         "CREATE TABLE three (id INT, PRIMARY KEY (id)) " +
         "OPTIONS (settings = (final_pipeline = 'one_ddl_final_pipeline'))"
-      ) shouldBe ofOne("three", "final_pipeline")
+      ) shouldBe DdlResult(
+        true,
+        Seq(
+          "The pipeline 'one_ddl_final_pipeline' is the one of a table named one: a statement " +
+          "that changes it there changes the rows written to three too. Leave final_pipeline " +
+          "out of the settings: three then has a pipeline of its own"
+        )
+      )
+      c.live("one_ddl_final_pipeline") shouldBe users
     }
     withClue("not its own: ") {
       ok(c, replacing(table("one", "one_ddl_default_pipeline", columns))) shouldBe DdlResult(true)

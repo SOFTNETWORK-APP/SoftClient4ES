@@ -2084,7 +2084,7 @@ class TableExecutor(
       single.exists(joinedExpressions(_).exists(readsTarget))
     ) return Left(selfReadRefusal(indexName))
 
-    val (table, population): (Table, Option[Insert]) =
+    val (declared, population): (Table, Option[Insert]) =
       single match {
         case Some(single) =>
           single.from.tables.map(_.name).toSet.headOption match {
@@ -2154,6 +2154,7 @@ class TableExecutor(
         case _ =>
           (create.schema, None)
       }
+    val (table, ownPipeline) = withOwnPipeline(declared)
 
     validateScriptReferences(table) match {
       case Left(reason) =>
@@ -2168,7 +2169,7 @@ class TableExecutor(
       case Right(_) if selfRead && table.partitionBy.isDefined => Left(selfReadRefusal(indexName))
       case Right(_) =>
         declaredPipelines(table).foldLeft[Either[ElasticError, Target]](
-          Right(Target(table, population, warnings = pipelinesOfOthers(table)))
+          Right(Target(table, population, warnings = ownPipeline ++ pipelinesOfOthers(table)))
         ) {
           case (Right(target), pipeline) =>
             namedPipeline(table, pipeline, replacing).map { named =>
@@ -2291,24 +2292,62 @@ class TableExecutor(
       }
   }
 
+  /** The table other than `table` whose pipeline of the type `pipelineType` core names `pipeline`.
+    */
+  private def otherTableOf(
+    pipeline: String,
+    pipelineType: IngestPipelineType,
+    table: Table
+  ): Option[String] = {
+    val suffix = ownPipelineName("", pipelineType)
+    Some(pipeline.stripSuffix(suffix)).filter { other =>
+      other.nonEmpty && other != pipeline && other != table.name
+    }
+  }
+
+  /** `table`, with a default pipeline of its own when its settings name the one core gives ANOTHER
+    * table, as the output of that table's SHOW CREATE TABLE does once the table is renamed; and
+    * what the answer says of it.
+    *
+    * The processors of that pipeline are those the columns declare, and `table` declares its own:
+    * on the other's pipeline, a statement on either table would change the rows of both. Not a
+    * final pipeline: no column declares its processors, so the table would lose them. No request.
+    */
+  private def withOwnPipeline(table: Table): (Table, Seq[String]) = {
+    val others = for {
+      name  <- table.defaultPipelineName
+      other <- otherTableOf(name, IngestPipelineType.Default, table)
+    } yield name -> other
+    others match {
+      case Some((name, other)) =>
+        val own = ownPipelineName(table.name, IngestPipelineType.Default)
+        (
+          table.copy(settings = table.settings - "default_pipeline"),
+          Seq(
+            s"The table ${table.name} runs a pipeline of its own, '$own': '$name' is the name of " +
+            s"the pipeline of a table named $other. The processors added to '$name' are not in " +
+            s"'$own'"
+          )
+        )
+      case _ => (table, Nil)
+    }
+  }
+
   /** What the answer of a CREATE TABLE says of each pipeline `table` runs whose name is the one
-    * core gives a pipeline of another table, as the output of its SHOW CREATE TABLE does: a
-    * statement on that table writes it as its own, whoever runs it. No request.
+    * core gives a pipeline of another table: a statement on that table writes it as its own,
+    * whoever runs it. No request.
     */
   private def pipelinesOfOthers(table: Table): Seq[String] = {
     val named = Seq(
       "default_pipeline" -> table.defaultPipelineName,
       "final_pipeline"   -> table.finalPipelineName
     )
-    val suffixes =
-      Seq(IngestPipelineType.Default, IngestPipelineType.Final).map(ownPipelineName("", _))
     named.flatMap { case (setting, pipeline) =>
       for {
-        name   <- pipeline.toList
-        suffix <- suffixes
-        if name.endsWith(suffix) && name != suffix && name.stripSuffix(suffix) != table.name
+        name         <- pipeline.toList
+        pipelineType <- Seq(IngestPipelineType.Default, IngestPipelineType.Final)
+        other        <- otherTableOf(name, pipelineType, table).toList
       } yield {
-        val other = name.stripSuffix(suffix)
         s"The pipeline '$name' is the one of a table named $other: a statement that changes it " +
         s"there changes the rows written to ${table.name} too. Leave $setting out of the " +
         s"settings: ${table.name} then has a pipeline of its own"

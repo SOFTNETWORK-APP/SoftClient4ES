@@ -836,6 +836,24 @@ trait CreateOrReplaceSpec extends AnyFlatSpecLike with ElasticDockerTestKit with
           withClue(s"$table dropped [$sql]: ") { ok(sql) shouldBe DdlResult(true) }
         }
       }
+      // no PRIMARY KEY: each table keeps its `_id` in a column of its own name
+      withClue("the one SHOW CREATE TABLE writes, the table renamed: ") {
+        ok("DROP TABLE cort_ev3")
+        ok("CREATE OR REPLACE TABLE cort_ev2 (id INT, v INT DEFAULT 3)")
+        val others = pipelineNamed("cort_ev2_ddl_default_pipeline")
+        val schema = client.loadSchema("cort_ev2").get
+        ok(schema.copy(name = "cort_ev3", settings = copyableSettings(schema.settings)).sql) match {
+          case DdlResult(true, Seq(warning)) =>
+            warning should include("runs a pipeline of its own, 'cort_ev3_ddl_default_pipeline'")
+          case answer => fail(s"expected one warning, got $answer")
+        }
+        pipelineNamed("cort_ev2_ddl_default_pipeline") shouldBe others
+        Seq("cort_ev2", "cort_ev3").foreach { table =>
+          ok(s"INSERT INTO $table (id) VALUES (9)")
+          count(table) shouldBe 1L
+          cells(s"SELECT id, v FROM $table", "id", "v") shouldBe Seq(Seq("9", "3"))
+        }
+      }
     }
   }
 
