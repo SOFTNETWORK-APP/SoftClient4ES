@@ -18,7 +18,7 @@ package app.softnetwork.elastic.client
 
 import akka.actor.ActorSystem
 import app.softnetwork.elastic.client.result._
-import app.softnetwork.elastic.sql.PainlessContextType
+import app.softnetwork.elastic.sql.{PainlessContext, PainlessContextType}
 import app.softnetwork.elastic.sql.query.{SingleSearch, Statement}
 import com.typesafe.config.ConfigFactory
 import org.scalatest.BeforeAndAfterAll
@@ -214,6 +214,30 @@ class GatewayRefusalBoundarySpec
     Seq(extendedStats, temporal).foreach {
       case ElasticFailure(error) => error.statusCode shouldBe Some(400)
       case other                 => fail(s"expected an ElasticFailure, got $other")
+    }
+  }
+
+  it should "answer a pattern no script can hold, which only the translation sees, as a 400" in {
+    val translating = new NopeClientApi {
+      override protected def logger: Logger = LoggerFactory.getLogger(getClass)
+
+      override private[client] implicit def singleSearchToJsonQuery(
+        sqlSearch: SingleSearch
+      )(implicit timestamp: Long, contextType: PainlessContextType): String =
+        sqlSearch.where
+          .flatMap(_.criteria)
+          .map(_.painless(Some(PainlessContext(contextType))))
+          .getOrElse("")
+    }
+    // a `?` no driver bound
+    Seq(" LIMIT 5", "").foreach { limit =>
+      translating.run(s"SELECT id FROM t WHERE REGEXP_LIKE(s, ?)$limit").futureValue match {
+        case ElasticFailure(error) =>
+          error.message should include("takes its pattern from a string literal")
+          error.statusCode shouldBe Some(400)
+          error.operation shouldBe Some("dql")
+        case other => fail(s"expected an ElasticFailure, got $other")
+      }
     }
   }
 

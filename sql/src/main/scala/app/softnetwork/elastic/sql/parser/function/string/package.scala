@@ -67,17 +67,17 @@ package object string {
           Position(sub, str, from.map { case _ ~ f => f.value.toInt }.getOrElse(1))
       }
 
+    /** A pattern or a flag `REGEXP_LIKE` cannot read is refused here, wherever the call stands: a
+      * `CASE`, a `COALESCE` or a computed column asks no validation of what it holds.
+      */
     lazy val regexp: PackratParser[StringFunction[SQLBool]] =
-      RegexpLike.regex ~ start ~ valueExpr ~ separator ~ valueExpr ~ (separator ~ literal).? ~ end ^^ {
+      RegexpLike.regex ~ start ~ valueExpr ~ separator ~ valueExpr ~ (separator ~> literal).? ~ end >> {
         case _ ~ _ ~ str ~ _ ~ pattern ~ flags ~ _ =>
-          RegexpLike(
-            str,
-            pattern,
-            flags match {
-              case Some(_ ~ f) => Some(MatchFlags(f.value))
-              case _           => None
-            }
-          )
+          val call = RegexpLike(str, pattern, flags.map(f => MatchFlags(f.value)))
+          call.validate() match {
+            case Left(reason) => err(reason)
+            case Right(_)     => success(call)
+          }
       }
 
     lazy val length: PackratParser[StringFunction[SQLBigInt]] =

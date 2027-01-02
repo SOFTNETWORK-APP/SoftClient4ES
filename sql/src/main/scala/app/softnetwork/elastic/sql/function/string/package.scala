@@ -18,12 +18,17 @@ package app.softnetwork.elastic.sql.function
 
 import app.softnetwork.elastic.sql.{
   query,
+  ComparisonRule,
   Expr,
   IntValue,
   LiteralParam,
   PainlessContext,
   PainlessScript,
+  ParamValue,
+  RegexLiteral,
+  StringValue,
   TokenRegex,
+  UnreadablePattern,
   Updateable,
   Value
 }
@@ -100,26 +105,36 @@ package object string {
 
   case object RegexpLike extends Expr("REGEXP_LIKE") with StringOp {
     override lazy val words: List[String] = List(sql, "REGEXP")
-    override def painless(context: Option[PainlessContext]): String = ".matches"
   }
 
+  /** The third argument of `REGEXP_LIKE`: `i` any case, `c` this case only (the default; of the two
+    * the last one wins, as in MySQL and Oracle), `n` or `s` a `.` that matches a line end too, `m`
+    * a `^` and a `$` that match at each line.
+    */
   case class MatchFlags(flags: String) extends PainlessScript {
-    override def sql: String = s"'$flags'"
-    override def painless(context: Option[PainlessContext]): String = flags.toCharArray
-      .map {
-        case 'i' => "java.util.regex.Pattern.CASE_INSENSITIVE"
-        case 'c' => "0"
-        case 'n' => "java.util.regex.Pattern.DOTALL"
-        case 'm' => "java.util.regex.Pattern.MULTILINE"
-        case _   => ""
-      }
-      .filter(_.nonEmpty)
-      .mkString(" | ") match {
-      case "" => "0"
-      case s  => s
+    override def sql: String = StringValue(flags).sql
+
+    /** The flags of a Painless regular expression. `u` beside `i`: without it Java knows the case
+      * of the ASCII letters only, and `É` is not `é`.
+      */
+    override def painless(context: Option[PainlessContext]): String = {
+      val anyCase = flags.filter(f => f == 'i' || f == 'c').lastOption.contains('i')
+      val dotAll = flags.exists(f => f == 'n' || f == 's')
+      val multiLine = flags.exists(_ == 'm')
+      (if (anyCase) "iu" else "") + (if (dotAll) "s" else "") + (if (multiLine) "m" else "")
     }
 
     override def nullable: Boolean = false
+
+    override def validate(): Either[String, Unit] =
+      flags.find(f => "cimns".indexOf(f.toInt) < 0) match {
+        case Some(f) =>
+          Left(
+            s"REGEXP_LIKE does not read the flag '$f': its flags are i (any case), c (this case, " +
+            "the default), n or s (. matches a line end too) and m (^ and $ match at each line)"
+          )
+        case None => Right(())
+      }
   }
 
   sealed trait StringFunction[Out <: SQLType] extends TransformFunction[SQLVarchar, Out] {
@@ -605,6 +620,14 @@ package object string {
     }
   }
 
+  /** `REGEXP_LIKE(text, pattern[, flags])`: does `pattern`, a Java regular expression, match a PART
+    * of `text`? NULL when either is NULL.
+    *
+    * 🔴 Painless compiles a regular expression with the script, from a `/…/` literal and from
+    * nothing else, so the pattern is a constant, and each distinct one is a distinct script, that
+    * Elasticsearch compiles and caches. [[RegexLiteral.find]] writes it, and says why it is refused
+    * when it is: the parser asks it ([[validate]]) wherever the call stands.
+    */
   case class RegexpLike(
     str: PainlessScript,
     pattern: PainlessScript,
@@ -616,23 +639,82 @@ package object string {
 
     override def args: List[PainlessScript] = List(str, pattern) ++ matchFlags.toList
 
-    override def nullable: Boolean = str.nullable || pattern.nullable
+    /** A NULL literal as the text or as the pattern. */
+    private[this] def alwaysNull: Boolean =
+      ArithmeticExpression.nullLiteral(str) || ArithmeticExpression.nullLiteral(pattern)
+
+    /** A `?` a prepared statement has not bound yet: accepted, as everywhere, until it runs. */
+    private[this] def unbound: Boolean = pattern match {
+      case ParamValue => true
+      case i: app.softnetwork.elastic.sql.Identifier =>
+        i.name.trim.isEmpty && i.functions == List(ParamValue)
+      case _ => false
+    }
+
+    private[this] def literalText: Boolean = ComparisonRule.stringLiteral(str).isDefined
+
+    override def nullable: Boolean = alwaysNull || !literalText
+
+    /** The `/…/` literal of the pattern and its flags, or why the pattern is refused. */
+    private[this] lazy val patternLiteral: Either[String, String] =
+      ComparisonRule.stringLiteral(pattern) match {
+        case Some(text) =>
+          RegexLiteral
+            .find(text, matchFlags.map(_.painless(None)).getOrElse(""))
+            .left
+            .map(reason => s"REGEXP_LIKE cannot read the pattern '$text': $reason")
+        case None =>
+          Left(
+            s"REGEXP_LIKE takes its pattern from a string literal, not from ${pattern.sql}: " +
+            "Elasticsearch compiles a regular expression before it reads a document. Write the " +
+            "pattern between single quotes, or, to find the text a column holds, " +
+            s"POSITION(${pattern.sql} IN ${str.sql}) > 0"
+          )
+      }
+
+    override def painless(context: Option[PainlessContext]): String =
+      if (alwaysNull) "null" else super.painless(context)
+
+    /** Only the text is a value of the script: the pattern and the flags are its literal. */
+    override protected def ownArgumentPainless(
+      index: Int,
+      context: Option[PainlessContext]
+    ): Option[String] =
+      if (index == 0) None else Some("")
+
+    /** Can the text be NULL with no NULL test around this call? [[FunctionN.painless]] tests a
+      * column; the value of a function over one (`UPPER(a)`, `COALESCE(a, b)`) stands in a nameless
+      * identifier that does not say it can be NULL.
+      */
+    private[this] def untested(text: String): Boolean =
+      !str.nullable && !literalText && !SQLTypeUtils.boundText(text)
 
     override def toPainlessCall(
       callArgs: List[String],
       context: Option[PainlessContext]
     ): String = {
-      callArgs match {
-        case List(arg0, arg1) => s"java.util.regex.Pattern.compile($arg1).matcher($arg0).find()"
-        case List(arg0, arg1, arg2) =>
-          s"java.util.regex.Pattern.compile($arg1, $arg2).matcher($arg0).find()"
-        case _ => throw new IllegalArgumentException("REGEXP_LIKE requires 2 or 3 arguments")
+      val literal = patternLiteral match {
+        case Right(l)     => l
+        case Left(reason) => throw new UnreadablePattern(reason)
+      }
+      // `(def)`: beside the `null` of a NULL test, a `boolean` does not compile
+      def find(text: String): String = s"(def)($text =~ $literal)"
+      callArgs.headOption.map(_.trim) match {
+        case Some(text) if untested(text) =>
+          val value = context match {
+            case Some(ctx) if !FunctionN.isName(text) => ctx.bindLocal(text, "lv")
+            case _                                    => SQLTypeUtils.asOneValue(text)
+          }
+          s"($value == null ? null : ${overReceiver(value, context)(find)})"
+        case Some(text) => overReceiver(text, context)(find)
+        case None => throw new IllegalArgumentException("REGEXP_LIKE requires 2 or 3 arguments")
       }
     }
 
     override def validate(): Either[String, Unit] =
       args.map(_.validate()).filter(_.isLeft) match {
-        case Nil    => Right(())
+        case Nil if alwaysNull || unbound => Right(())
+        case Nil                          => patternLiteral.map(_ => ())
         case errors => Left(errors.map { case Left(err) => err }.mkString("\n"))
       }
 

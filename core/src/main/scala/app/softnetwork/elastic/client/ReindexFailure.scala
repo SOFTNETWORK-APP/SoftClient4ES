@@ -21,11 +21,11 @@ import com.fasterxml.jackson.databind.JsonNode
 
 import scala.jdk.CollectionConverters._
 
-/** Story TF-4 (D6) -- the ONE message of a reindex Elasticsearch refused document by document
-  * (#292). Each client reads the failures its response carries (the Java clients'
-  * `response.failures()`; the REST clients' and Jest's `failures` array, of a 2xx or of a 4xx body)
-  * into [[ReindexFailure.Item]] s; the message names Elasticsearch's reasons, never a host nor a
-  * raw response body, and the error carries the first failure's status.
+/** Story TF-4 (D6) -- the ONE message of a reindex, or of an update by query, Elasticsearch refused
+  * document by document (#292). Each client reads the failures its response carries (the Java
+  * clients' `response.failures()`; the REST clients' and Jest's `failures` array, of a 2xx or of a
+  * 4xx body) into [[ReindexFailure.Item]] s; the message names Elasticsearch's reasons, never a
+  * host nor a raw response body, and the error carries the first failure's status.
   */
 private[client] object ReindexFailure {
 
@@ -45,7 +45,29 @@ private[client] object ReindexFailure {
     * and its `caused_by` type, in the order they came, at most [[MaxGroups]] (the first reason of
     * each), then how many groups are left. The status is the first failure's.
     */
-  def error(source: String, target: String, failures: Seq[Item]): ElasticError = {
+  def error(source: String, target: String, failures: Seq[Item]): ElasticError =
+    refused(s"Reindex from '$source' to '$target'", "reindex", target, failures)
+
+  /** [[error]] of an update by query: `Update of '<index>' failed: <n> document(s) refused: …`, and
+    * what to do of a row another write changed meanwhile.
+    */
+  def updateError(index: String, failures: Seq[Item]): ElasticError = {
+    val error = refused(s"Update of '$index'", "updateByQuery", index, failures)
+    if (failures.exists(_.causeType == "version_conflict_engine_exception"))
+      error.copy(message =
+        s"${error.message}. Another write changed a row meanwhile. The rows already written keep " +
+        "their new values: run the UPDATE again only if that gives them the same ones (SET a = 1, " +
+        "not SET n = n + 1)"
+      )
+    else error
+  }
+
+  private def refused(
+    what: String,
+    operation: String,
+    index: String,
+    failures: Seq[Item]
+  ): ElasticError = {
     val groups = failures
       .foldLeft(Vector.empty[((String, Option[String]), Item)]) { (acc, item) =>
         val key = (item.causeType, item.causedBy.map(_._1))
@@ -59,12 +81,10 @@ private[client] object ReindexFailure {
     val more = groups.size - named.size
     val rest = if (more > 0) s"; and $more more" else ""
     ElasticError(
-      message =
-        s"Reindex from '$source' to '$target' failed: ${failures.size} document(s) refused: ${named
-          .mkString("; ")}$rest",
+      message = s"$what failed: ${failures.size} document(s) refused: ${named.mkString("; ")}$rest",
       statusCode = failures.headOption.flatMap(_.status),
-      index = Some(target),
-      operation = Some("reindex")
+      index = Some(index),
+      operation = Some(operation)
     )
   }
 

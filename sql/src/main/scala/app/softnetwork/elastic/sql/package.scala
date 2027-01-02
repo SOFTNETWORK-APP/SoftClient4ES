@@ -731,6 +731,11 @@ package object sql {
       new String(out)
     }
 
+    /** Does `rendered` match a regular expression (`=~`, `==~`: Painless spells nothing else with a
+      * `~`)? Elasticsearch stops one that reads a text too often, whatever the script.
+      */
+    def holdsRegex(rendered: String): Boolean = withoutLiterals(rendered).contains("=~")
+
     /** Walks `rendered` once and hands the caller every index that is CODE -- i.e. lies outside
       * both a string literal and a comment.
       *

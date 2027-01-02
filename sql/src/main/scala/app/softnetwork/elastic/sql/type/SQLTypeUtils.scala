@@ -1184,7 +1184,7 @@ object SQLTypeUtils {
       rendered,
       armSourceType(arm, rendered, context),
       to,
-      mayRenderNull(arm, context),
+      mayRenderNull(arm, rendered, to, context),
       context
     )
   }
@@ -1208,6 +1208,20 @@ object SQLTypeUtils {
       case identifier: Identifier => identifier.functions.headOption.exists(_.nullable)
       case _                      => false
     }))
+
+  /** [[mayRenderNull]] of an operand rendered as `rendered`, converted to `to`. A function of a
+    * number guards its own argument (`(p == null) ? null : …`), which its identifier does not say:
+    * `((double) …)` of that NULL is a NullPointerException on each row without the number
+    * (`COALESCE(ROUND(x), ABS(n))`). `? null :` is the one form a rendering gives a NULL.
+    */
+  def mayRenderNull(
+    operand: PainlessScript,
+    rendered: String,
+    to: SQLType,
+    context: Option[PainlessContext]
+  ): Boolean =
+    mayRenderNull(operand, context) ||
+    (to.isNumber && convertsArms(context) && rendered.contains("? null :"))
 
   /** Is what `arm` renders still unknown (`Any`: no schema attached, a `date_nanos` or unmapped
     * column)? Such an arm is NOT converted ([[convertArm]] leaves it as it renders): converting it
@@ -1236,6 +1250,10 @@ object SQLTypeUtils {
     * 🔴 A COMPOUND rendering is converted as ONE operand: a conversion is appended to it
     * (`….toInstant()…`), and appended to an unparenthesised conditional (`p3 ? p2 : p4`) it
     * converted the last branch only. A rendering the conversion leaves alone keeps its bytes.
+    *
+    * 🔴 Converted to a number where it is not NULL, such a conditional is read as a `def` first:
+    * `((long) (p == null ? null : …))` does not compile, whatever was tested before it ("Cannot
+    * cast null to a primitive type [long]"). `COALESCE(ABS(n), 0)` over an INT failed on it.
     */
   def convertRendered(
     rendered: String,
@@ -1247,7 +1265,9 @@ object SQLTypeUtils {
     // a string is a `String` whatever its text type: `String.valueOf` would only cost a call
     if (from.isUnknown || (from.isText && to.isText)) rendered
     else {
-      val operand = asOneValue(rendered)
+      val one = asOneValue(rendered)
+      val operand =
+        if (!nullable && to.isNumber && openConditional(rendered)) s"((def)$one)" else one
       val converted = coerce(operand, from, to, nullable, context)
       if (converted == operand) rendered else converted
     }
@@ -1263,11 +1283,27 @@ object SQLTypeUtils {
   }
 
   /** Does `r` hold a space outside every parenthesis, bracket and string literal? */
-  private def hasTopLevelSpace(r: String): Boolean = {
+  private def hasTopLevelSpace(r: String): Boolean = hasTopLevel(r)(r.charAt(_) == ' ')
+
+  /** Is `rendered` a conditional that no parenthesis encloses (`c ? a : b`)? What follows it is
+    * then read as a part of its last branch. A null-safe access (`ctx.a?.b`) is not one.
+    */
+  def openConditional(rendered: String): Boolean =
+    hasTopLevel(rendered) { i =>
+      rendered.charAt(i) == '?' && !(i + 1 < rendered.length && rendered.charAt(i + 1) == '.')
+    }
+
+  /** Is there an index `at` tells of outside every parenthesis, bracket, string literal and regular
+    * expression of `r`? A `/` opens a regular expression where a value may begin, and divides where
+    * one has ended, as Painless reads it.
+    */
+  private def hasTopLevel(r: String)(at: Int => Boolean): Boolean = {
     var depth = 0
     var quote: Char = 0
+    var last: Char = 0
     var i = 0
     var found = false
+    def dividesHere: Boolean = last.isLetterOrDigit || "_$)]\"'/".indexOf(last.toInt) >= 0
     while (!found && i < r.length) {
       val c = r.charAt(i)
       if (quote != 0) {
@@ -1275,12 +1311,13 @@ object SQLTypeUtils {
         else if (c == quote) quote = 0
       } else
         c match {
-          case '"' | '\'' => quote = c
-          case '(' | '['  => depth += 1
-          case ')' | ']'  => depth -= 1
-          case ' '        => found = depth == 0
-          case _          =>
+          case '"' | '\''          => quote = c
+          case '/' if !dividesHere => quote = c
+          case '(' | '['           => depth += 1
+          case ')' | ']'           => depth -= 1
+          case _                   => found = depth == 0 && at(i)
         }
+      if (c != ' ') last = c
       i += 1
     }
     found

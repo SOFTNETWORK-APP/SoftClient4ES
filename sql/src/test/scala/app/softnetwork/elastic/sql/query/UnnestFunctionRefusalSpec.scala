@@ -161,9 +161,10 @@ class UnnestFunctionRefusalSpec extends AnyFlatSpec with Matchers {
     val byFamily = exercised.groupBy(_.family).map { case (f, cs) => f -> cs.size }
     info(s"exercised ${exercised.size} of ${candidates.size} candidates: $byFamily")
     info(s"not exercised: ${notExercised.mkString(", ")}")
-    // Floors = the counts MEASURED at BASE 9bf185f1 (story IDENT-5): they guard the population
-    // against shrinking silently (a template or registry change), not the verdict.
-    exercised.size should be >= 2427
+    // Floors = the counts MEASURED: they guard the population against shrinking silently (a
+    // template or registry change), not the verdict. 2467 before REGEXP_LIKE and REGEXP refused a
+    // pattern that is no literal, or a flag they do not know: no script holds one.
+    exercised.size should be >= 2381
     Seq("temporal", "string", "math", "conversion", "conditional", "arithmetic", "geo")
       .foreach(f => byFamily.getOrElse(f, 0) should be > 0)
     // The three ranking windows take no column: they are the only spellings no shape reaches.
@@ -202,7 +203,7 @@ class UnnestFunctionRefusalSpec extends AnyFlatSpec with Matchers {
       } else accepted += 1
     }
     info(s"SELECT refused $refused, answered by the reader $byReader, not a script field $accepted")
-    refused should be >= 4500
+    refused should be >= 4352
     // CAST / TRY_CAST / SAFE_CAST / CONVERT to a text, a number, a DATE or a TIMESTAMP, `::` and
     // DATE_TRUNC, over the five element columns under two aliases
     byReader should be >= 100

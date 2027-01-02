@@ -128,9 +128,10 @@ class UnnestWindowArgumentSpec extends AnyFlatSpec with Matchers {
       s"windows over UNNEST cells: refused $refused, accepted $accepted, other rule $notExercised"
     )
     info(s"accepted / judged by family: ${acceptedByFamily.toSeq.sortBy(_._1).mkString(", ")}")
-    // Floors = the counts MEASURED at RENDER on this tree: they guard the population against
-    // shrinking silently, and BOTH sides must be populated or the row proves nothing.
-    refused should be >= 2920
+    // Floors = the counts MEASURED: they guard the population against shrinking silently, and BOTH
+    // sides must be populated or the row proves nothing. 2920 before REGEXP_LIKE and REGEXP refused
+    // a pattern that is no literal, or a flag they do not know.
+    refused should be >= 2860
     accepted should be >= 1160
     // the bare column and every arithmetic operator are wrapped: all accepted
     Seq("bare", "arithmetic").foreach { family =>

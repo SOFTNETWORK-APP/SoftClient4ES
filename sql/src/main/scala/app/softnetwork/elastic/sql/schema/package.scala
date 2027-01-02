@@ -759,6 +759,14 @@ package object schema {
       moved
     }
 
+    /** This processor as an UPDATE runs it over a stored row: it fails the write when its script
+      * holds a regular expression. Elasticsearch stops a pattern that reads a text too often
+      * (`script.painless.regex.limit-factor`), and the failure of a script is ignored otherwise:
+      * the column would keep its old value, and the UPDATE say it wrote the new one.
+      */
+    private[elastic] def failingOnRegex: ScriptProcessor =
+      if (PainlessOperandForm.holdsRegex(source)) copy(ignoreFailure = false) else this
+
     /** The stored SQL text ([[script]], `_meta.script.sql`) parsed by the `scriptValue` production
       * the DDL grammar uses; `None`, with a WARN, for a text that grammar does not accept. The ONE
       * parse of a stored script: [[validationExpr]] 's and [[rederivedWith]] 's.

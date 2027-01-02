@@ -57,6 +57,7 @@ import app.softnetwork.elastic.utils.CronIntervalCalculator
 import co.elastic.clients.elasticsearch._types.SlicedScroll
 import co.elastic.clients.elasticsearch._types.mapping.TypeMapping
 import co.elastic.clients.elasticsearch._types.{
+  BulkIndexByScrollFailure,
   Conflicts,
   ExpandWildcard,
   FieldSort,
@@ -349,6 +350,21 @@ trait JavaClientIndicesApi extends IndicesApi with JavaClientHelpers {
         .open(new OpenRequest.Builder().index(index).build())
     )(_.acknowledged())
 
+  /** A document a reindex or an update by query could not write. The client answers a response that
+    * holds some as it answers any other, whatever its HTTP status: each request reads them.
+    */
+  private def refusedDocument(failure: BulkIndexByScrollFailure): ReindexFailure.Item = {
+    val cause = Option(failure.cause())
+    ReindexFailure.Item(
+      causeType = cause.flatMap(c => Option(c.`type`())).getOrElse("unknown"),
+      reason = cause.flatMap(c => Option(c.reason())).getOrElse(""),
+      causedBy = cause
+        .flatMap(c => Option(c.causedBy()))
+        .map(cb => (Option(cb.`type`()).getOrElse("unknown"), Option(cb.reason()).getOrElse(""))),
+      status = Some(failure.status())
+    )
+  }
+
   override private[client] def executeReindex(
     sourceIndex: String,
     targetIndex: String,
@@ -374,19 +390,7 @@ trait JavaClientIndicesApi extends IndicesApi with JavaClientHelpers {
         )
     ) { response =>
       // TF-4 (D6): the documents Elasticsearch refused, into the ONE message
-      val failures = response.failures().asScala.toList.map { failure =>
-        val cause = failure.cause()
-        ReindexFailure.Item(
-          causeType = Option(cause).flatMap(c => Option(c.`type`())).getOrElse("unknown"),
-          reason = Option(cause).flatMap(c => Option(c.reason())).getOrElse(""),
-          causedBy = Option(cause)
-            .flatMap(c => Option(c.causedBy()))
-            .map(cb =>
-              (Option(cb.`type`()).getOrElse("unknown"), Option(cb.reason()).getOrElse(""))
-            ),
-          status = Some(failure.status())
-        )
-      }
+      val failures = response.failures().asScala.toList.map(refusedDocument)
       if (failures.nonEmpty) {
         val error = ReindexFailure.error(sourceIndex, targetIndex, failures)
         logger.error(error.message)
@@ -463,8 +467,7 @@ trait JavaClientIndicesApi extends IndicesApi with JavaClientHelpers {
     jsonQuery: String,
     pipelineId: Option[String],
     refresh: Boolean
-  ): ElasticResult[Long] = {
-
+  ): ElasticResult[Long] =
     executeJavaAction(
       operation = "updateByQuery",
       index = Some(index),
@@ -479,9 +482,19 @@ trait JavaClientIndicesApi extends IndicesApi with JavaClientHelpers {
           .build()
       )
     ) { response =>
-      response.updated()
+      val failures = response.failures().asScala.toList.map(refusedDocument)
+      if (failures.nonEmpty) {
+        val error = ReindexFailure.updateError(index, failures)
+        logger.error(error.message)
+        Left(error)
+      } else {
+        val updated: Long = response.updated()
+        Right(updated)
+      }
+    }.flatMap[Long] {
+      case Left(error)    => ElasticFailure(error)
+      case Right(updated) => ElasticSuccess(updated)
     }
-  }
 }
 
 /** Elasticsearch client implementation of Alias API using the Java Client

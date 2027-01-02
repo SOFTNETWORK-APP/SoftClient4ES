@@ -867,9 +867,8 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
     * `left1.matches("A.*")` gives `dynamic method [java.lang.String, matches/1] not found`, and
     * `java.util.regex.Pattern.compile("A.*").matcher(left1).matches()` gives `static method
     * [java.util.regex.Pattern, compile/1] not found` -- Painless deliberately whitelists NO
-    * `Pattern.compile`, so a regex may only enter through a `/.../` literal. (⚠️ That refutation
-    * also condemns `REGEXP_LIKE`'s emission at `function/string/package.scala:469`, which uses
-    * `Pattern.compile` -- PRE-EXISTING, untouched here, recorded for the lead.)
+    * `Pattern.compile`, so a regex may only enter through a `/.../` literal, which [[RegexLiteral]]
+    * writes for a `LIKE`, an `RLIKE` and a `REGEXP_LIKE` alike.
     *
     * So the common patterns -- which is what a BI tool emits -- decompose into whitelisted `String`
     * methods, and only a pattern that genuinely needs a regex falls back to the literal. The regex
@@ -930,8 +929,12 @@ sealed trait Expression extends FunctionChain with ElasticFilter with Criteria {
         }
       }
     }
-    val regex = if (sqlWildcards) toRegex(pattern) else pattern
-    s"($param ==~ /${regex.replace("/", "\\/")}/)"
+    (if (sqlWildcards) RegexLiteral.literal(toRegex(pattern))
+     else RegexLiteral.whole(pattern)) match {
+      case Right(regex) => s"($param ==~ $regex)"
+      case Left(reason) =>
+        throw new UnreadablePattern(s"Cannot read the pattern '$rawPattern': $reason")
+    }
   } /*{
       operator match {
         case IsNull | IsNotNull => "null"
