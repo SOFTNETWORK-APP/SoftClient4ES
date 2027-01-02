@@ -300,20 +300,44 @@ class AlterTablePipelineRewriteSpec
   }
 
   it should "keep the pipeline's own on_failure, version and _meta on the in-place path" in {
-    // the declared script changed out of band, re-asserted by an ALTER that reindexes nothing
-    val drifted = stored(status).replace("(param1 + param2)", "(param1 + param2 + 100)")
-    val cluster =
-      new Cluster("8.18.3", Map(livePipeline -> withFields(drifted, pipelineFields: _*)))
+    // the script another version made of the same SQL, derived again by an ALTER that reindexes
+    // nothing
+    def earlier(json: String): String =
+      json.replace("(param1 + param2)", "(param1 + param2 + 0)")
+    val cluster = new Cluster(
+      "8.18.3",
+      Map(livePipeline -> withFields(earlier(stored(status)), pipelineFields: _*)),
+      index = earlier(indexJson)
+    )
     val res = cluster.run("ALTER TABLE t SET SETTING refresh_interval = '2s'").futureValue
     withClue(s"$res ") { res.isSuccess shouldBe true }
     cluster.migrated shouldBe empty // the control: the in-place path
     cluster.written should contain(livePipeline)
-    cluster.live(livePipeline) should not include "param2 + 100"
+    cluster.live(livePipeline) should not include "param2 + 0"
+    processorsOf(cluster.live(livePipeline)) should contain(status)
     pipelineFields.foreach { case (k, v) =>
       field(cluster.live(livePipeline), k) shouldBe Some(
         mapper.writeValueAsString(mapper.readTree(v))
       )
     }
+  }
+
+  it should "leave a declared script changed out of band on the in-place path, and write it on the other" in {
+    // 0.26.0 wrote the declaration again in both
+    val drifted = stored(status).replace("(param1 + param2)", "(param1 + param2 + 100)")
+    val cluster = new Cluster("8.18.3", Map(livePipeline -> drifted))
+    cluster
+      .run("ALTER TABLE t SET SETTING refresh_interval = '2s'")
+      .futureValue
+      .isSuccess shouldBe true
+    cluster.written shouldBe empty
+    cluster.live(livePipeline) shouldBe drifted
+    cluster
+      .run("ALTER TABLE t ADD COLUMN x INT SCRIPT AS (a * 2)")
+      .futureValue
+      .isSuccess shouldBe true
+    cluster.migrated should have size 1
+    cluster.live(livePipeline) should not include "param2 + 100"
   }
 
   it should "rewrite the description elasticsql wrote, whatever the pipeline is named" in {

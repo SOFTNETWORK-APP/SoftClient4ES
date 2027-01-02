@@ -753,11 +753,14 @@ package object schema {
     /** This processor writing `column` with `source` ([[Column.update]] moves a column's path), the
       * parse it was re-derived from kept ([[rederivedFrom]]).
       */
-    private[schema] def retargeted(column: String, source: String): ScriptProcessor = {
-      val moved = copy(column = column, source = source)
-      moved.rederivedFrom = rederivedFrom
-      moved
-    }
+    private[schema] def retargeted(column: String, source: String): ScriptProcessor =
+      // itself where nothing moves: its parse ([[validationExpr]]) is kept too
+      if (column == this.column && source == this.source) this
+      else {
+        val moved = copy(column = column, source = source)
+        moved.rederivedFrom = rederivedFrom
+        moved
+      }
 
     /** The stored SQL text ([[script]], `_meta.script.sql`) parsed by the `scriptValue` production
       * the DDL grammar uses; `None`, with a WARN, for a text that grammar does not accept. The ONE
@@ -768,7 +771,8 @@ package object schema {
       if (reparsed.isEmpty)
         logger.warn(
           s"The stored expression of computed column '$column' cannot be parsed [$script]; " +
-          "its column references are not checked and its script is not re-derived."
+          "its column references are not checked, its script is not re-derived and an UPDATE " +
+          "leaves the column as it is."
         )
       reparsed
     }
@@ -979,14 +983,254 @@ package object schema {
     * same carve-out `validateScriptReferences` makes.
     */
   private def unsatisfiedScriptReferences(column: Column, projection: Schema): Seq[String] =
+    scriptReads(column).getOrElse(Nil).filter(path => projection.find(path).isEmpty)
+
+  /** The columns `column`'s EXECUTING script reads, in the order the walk finds them and without
+    * duplicates; `None` when it has no such script, or one whose stored text cannot be parsed.
+    */
+  private def scriptReads(column: Column): Option[Seq[String]] =
     column.script
       .filterNot(_.materialized)
-      .toSeq
       .flatMap(_.validationExpr)
-      .flatMap(ScriptReferences.of)
-      .map(_._1.path)
-      .filter(path => projection.find(path).isEmpty)
-      .distinct
+      .map(expr => ScriptReferences.of(expr).map(_._1.path).distinct)
+
+  /** The objects that hold `path`, outermost first: `a` and `a.b` for `a.b.c`. */
+  private def holders(path: String): Seq[String] =
+    path.indices.collect { case i if path.charAt(i) == '.' => path.substring(0, i) }
+
+  /** Whether the object at `outer` holds `inner`. */
+  private def holds(outer: String, inner: String): Boolean =
+    inner.length > outer.length && inner.charAt(outer.length) == '.' && inner.startsWith(outer)
+
+  /** A column a script or a `DEFAULT` gives its value.
+    *
+    * @param reads
+    *   the columns its script reads ([[scriptReads]]); none without a script
+    */
+  private case class WrittenColumn(column: Column, reads: Seq[String]) {
+    val path: String = MultiSearch.fullPath(column)
+
+    /** Whether a value written at `written` changes this column: its script reads that column, a
+      * part of it or the object that holds it, or `written` is the object that holds this column.
+      */
+    def follows(written: String): Boolean =
+      holds(written, path) ||
+      reads.exists(read => read == written || holds(written, read) || holds(read, written))
+
+    /** Whether its script reads the value the column itself is given: `LOWER(email)` on `email`. */
+    val readsItself: Boolean = reads.exists(read => read == path || holds(read, path))
+  }
+
+  private object WrittenColumn {
+
+    /** `column` when it is computed here from columns `table` declares, with the script that writes
+      * it at its path ([[placedScript]]). `None` for a `STORED` one, for one whose stored text
+      * cannot be parsed, and for one whose script reads a column `table` does not declare (a
+      * materialized view's reads its source's): the stored row does not hold that operand.
+      */
+    def computed(column: Column, table: Schema): Option[WrittenColumn] =
+      for {
+        reads <- scriptReads(column)
+        if reads.forall(path => table.find(path).isDefined)
+        script <- column.script
+        placed <- placedScript(column, script, table)
+      } yield WrittenColumn(
+        if (placed eq script) column else column.copy(script = Some(placed)),
+        reads
+      )
+  }
+
+  /** `script`, the script of `column`, when it writes the column at its path. A stored script of a
+    * `STRUCT`'s field may not, and never gave the field a value: versions before 0.27.0 wrote a
+    * field three levels deep at its last two names, and their `ALTER TABLE` stored the references
+    * of [[displacedSource]]. Such a script is derived again from its SQL; `None` when it cannot be.
+    */
+  private def placedScript(
+    column: Column,
+    script: ScriptProcessor,
+    table: Schema
+  ): Option[ScriptProcessor] =
+    if (column.struct.isEmpty || script.expr.isDefined || script.materialized) Some(script)
+    else {
+      val path = MultiSearch.fullPath(column)
+      def placed(s: ScriptProcessor): Boolean = ScriptTarget.of(s.source).contains(path)
+      val derived = script.rederived(table, path, column.keepsWrittenText)
+      if (placed(script) && !displaced(column, script.source, derived.source)) Some(script)
+      else Some(derived).filter(placed)
+    }
+
+  /** What an `ALTER TABLE` of a version before 0.27.0 stored for `source`, the script of `column`,
+    * a `STRUCT`'s field: every `ctx.<name>` in it replaced, the beginning of a longer name included
+    * (`ctx.addr.a` became `ctx.addr.addr.a`, and `ctx.year_of` became `ctx.meta.year_of` in the
+    * script of `meta.y`).
+    */
+  private def displacedSource(column: Column, source: String): String =
+    source.replace(ScriptTarget.reference(column.name), ScriptTarget.reference(column.path))
+
+  /** Whether `source`, a stored script of `column`, names a column where [[displacedSource]] sends
+    * one that `right`, the script of the same SQL, names. The columns are compared and not the
+    * texts: each version writes its own Painless for one expression.
+    */
+  private def displaced(column: Column, source: String, right: String): Boolean = {
+    val named = ScriptTarget.pathsOf(right)
+    val moved = ScriptTarget.pathsOf(displacedSource(column, right)) -- named
+    moved.nonEmpty && ScriptTarget.pathsOf(source).exists(moved)
+  }
+
+  /** Whether `p`, a processor that computes `column`, is a script that writes another place than
+    * its path, or reads a [[displaced]] column, `right` being the script of its SQL.
+    */
+  private def misplaced(column: Column, p: IngestProcessor, right: String): Boolean =
+    ScriptTarget.sourceOf(p).exists { source =>
+      ScriptTarget.of(source).exists(_ != MultiSearch.fullPath(column)) ||
+      displaced(column, source, right)
+    }
+
+  /** What `columns` read of each other: THE order of every pipeline that computes them, the table's
+    * own ([[Table.defaultPipeline]]) and an UPDATE's ([[Table.recomputing]]).
+    *
+    * A column that reads itself (`email SCRIPT AS (LOWER(email))`) holds two values in turn, the
+    * one the row gives and the one computed from it, and the order alone says which one another
+    * column reads: `raw SCRIPT AS (email)` declared before it keeps the value given. Such a reader
+    * stays on the side of it where it is.
+    *
+    * @param stored
+    *   the position of each column in the pipeline the table has, by path: it says on which side a
+    *   reader is, before the order of `columns` does, which is the one of their names in a table
+    *   read back from Elasticsearch. Empty for a new table
+    */
+  private class Dependencies(
+    val columns: List[WrittenColumn],
+    stored: Map[String, Int] = Map.empty
+  ) {
+
+    private val byPath: Map[String, WrittenColumn] = columns.map(c => c.path -> c).toMap
+
+    private val rank: Map[String, Int] = columns.map(_.path).zipWithIndex.toMap
+
+    /** Whether the column at `reader` reads the one at `path` before `path` is computed from
+      * itself.
+      */
+    private def readsGiven(reader: String, path: String): Boolean =
+      byPath(path).readsItself && ((stored.get(reader), stored.get(path)) match {
+        case (Some(i), Some(j)) => i < j
+        case _                  => rank(reader) < rank(path)
+      })
+
+    /** Each column with each one it follows ([[WrittenColumn.follows]]), itself left out. */
+    private val reading: List[(String, String)] = {
+      val held = columns
+        .flatMap(c => holders(c.path).map(_ -> c.path))
+        .groupBy(_._1)
+        .map { case (holder, parts) => holder -> parts.map(_._2) }
+      columns.flatMap { c =>
+        val read = c.reads ++ c.reads.flatMap(holders) ++ holders(c.path) ++
+          c.reads.flatMap(held.getOrElse(_, Nil))
+        read.distinct.filter(p => p != c.path && rank.contains(p)).map(c.path -> _)
+      }
+    }
+
+    /** The columns the one at `path` is computed after, directly or through others, `after` giving
+      * those of each column.
+      */
+    private def upstreamOf(
+      path: String,
+      after: Map[String, Seq[String]],
+      found: Set[String] = Set.empty
+    ): Set[String] =
+      after
+        .getOrElse(path, Nil)
+        .foldLeft(found)((seen, p) => if (seen(p)) seen else upstreamOf(p, after, seen + p))
+
+    /** The columns each one is computed after: those it follows, and the readers of the value it is
+      * given ([[readsGiven]]), which do not follow it. Beside them, these readers, each with the
+      * column it reads. A reader that also follows the column through another one is not of them:
+      * it comes after both, and reads the value computed.
+      */
+    private val (sources, readingGiven): (Map[String, Seq[String]], Set[(String, String)]) = {
+      val (ofGiven, ofComputed) =
+        reading.partition { case (reader, path) => readsGiven(reader, path) }
+      val followed =
+        ofComputed.groupBy(_._1).map { case (reader, edges) => reader -> edges.map(_._2) }
+      val (after, kept) = ofGiven.foldLeft((followed, Set.empty[(String, String)])) {
+        case ((known, readers), (reader, path)) =>
+          if (upstreamOf(reader, known).contains(path)) (known, readers)
+          else
+            (known.updated(path, known.getOrElse(path, Nil) :+ reader), readers + (reader -> path))
+      }
+      (columns.map(c => c.path -> after.getOrElse(c.path, Nil).distinct.sortBy(rank)).toMap, kept)
+    }
+
+    /** The columns whose given value the one at `path` reads. */
+    def givenTo(path: String): Set[String] =
+      readingGiven.collect { case (reader, read) if reader == path => read }
+
+    /** These columns in the order of a table whose pipeline computes them at the positions
+      * `stored`.
+      */
+    def storedAt(stored: => Map[String, Int]): Dependencies =
+      if (columns.exists(_.readsItself)) new Dependencies(columns, stored) else this
+
+    private val upstream: Map[String, Set[String]] =
+      columns.map(c => c.path -> upstreamOf(c.path, sources)).toMap
+
+    /** The columns that read the one at `path` and that it reads, directly or through others. */
+    def circleOf(path: String): Seq[String] =
+      upstream(path).filter(p => p != path && upstream(p)(path)).toSeq.sortBy(rank)
+
+    /** The columns to compute before the one at `path`: those it follows, but those that follow it
+      * too, of which none comes first.
+      */
+    def before(path: String): Seq[String] = sources(path).filterNot(p => upstream(p)(path))
+
+    /** [[columns]], each after the ones it follows and otherwise as declared: columns that are in
+      * such an order already are answered in it.
+      */
+    lazy val inOrder: List[WrittenColumn] =
+      if (byPath.size < columns.size) columns
+      else {
+        val placed = scala.collection.mutable.LinkedHashSet.empty[String]
+        def place(path: String): Unit =
+          if (!placed.contains(path)) {
+            before(path).foreach(place)
+            placed += path
+            ()
+          }
+        columns.foreach(c => place(c.path))
+        placed.toList.map(byPath)
+      }
+
+    /** [[inOrder]], the columns a write can compute again, then those that read each other: each
+      * one's old value is an operand of the others.
+      */
+    lazy val (recomputable, circular): (List[WrittenColumn], List[WrittenColumn]) =
+      inOrder.partition(c => circleOf(c.path).isEmpty)
+  }
+
+  /** A step of a pipeline: `processors` write `path`, from the columns `reads`. */
+  private case class WriteStep(path: String, reads: Seq[String], processors: Seq[IngestProcessor])
+
+  /** The processors of `steps`, a date one leaves to another as it is stored. An ingest script
+    * reads a date as Elasticsearch stores it, a text or a number, and fails on the object another
+    * script has just written: where a LATER step reads the date a script writes, that script leaves
+    * its text instead ([[ScriptTarget.storingText]]), the very one Elasticsearch would store. Every
+    * other step is answered as it is.
+    */
+  private def datesAsStored(
+    steps: Seq[WriteStep],
+    isDate: String => Boolean
+  ): Seq[IngestProcessor] =
+    steps
+      .foldRight((List.empty[WriteStep], Set.empty[String])) { case (step, (later, read)) =>
+        val readLater = read(step.path) || holders(step.path).exists(read)
+        val written =
+          if (readLater && isDate(step.path))
+            step.copy(processors = step.processors.map(ScriptTarget.storingText(_, step.path)))
+          else step
+        (written :: later, read ++ step.reads)
+      }
+      ._1
+      .flatMap(_.processors)
 
   /** TF-2d (D6) -- the key of a MERGED table's `_meta` ([[mergedSchema]]) carrying what its members
     * disagree on and the merged columns cannot say:
@@ -997,7 +1241,10 @@ package object schema {
     *     types (`Column.mappingType`), with those types ([[mixedMappings]]);
     *   - [[MergedTextsKey]]: each field path some member maps as an analyzed text, with what a
     *     comparison of its whole value must know and the merged column does not say
-    *     ([[AnalyzedText]]), or `false` where the whole value cannot be compared.
+    *     ([[AnalyzedText]]), or `false` where the whole value cannot be compared;
+    *   - [[MergedComputedKey]]: each computed column the members do not compute alike, with the
+    *     expressions they compute it by ([[Table.computedFrom]]);
+    *   - [[MergedPipelinesKey]]: the pipelines the members compute their columns with.
     *
     * Private to the process: [[Table.indexMappings]] and [[Table.sql]] drop it, so a `CREATE TABLE
     * … AS SELECT … FROM <pattern>` never writes it into its target, nor does `SHOW CREATE TABLE`
@@ -1017,6 +1264,14 @@ package object schema {
     * say it.
     */
   private val MergedTextsKey: String = "texts"
+
+  /** [[MergedKey]] 's entry: the computed columns the members do not compute alike, by path, each
+    * with the SQL texts of its scripts.
+    */
+  private val MergedComputedKey: String = "computed"
+
+  /** [[MergedKey]] 's entry: the default pipelines of the members, by name. */
+  private val MergedPipelinesKey: String = "pipelines"
 
   /** The separator of the types of one path in [[MergedMappingsKey]]: no Elasticsearch type name
     * holds it. One `StringValue` per path, never a `StringValues`: each `StringValues` built
@@ -1112,6 +1367,23 @@ package object schema {
       case _ => Map.empty
     }
 
+  /** The computed columns the members of a merged table do not compute alike, by path, with the SQL
+    * texts of their scripts, parsed from the table's `mappings` (`Table.computedApart`).
+    */
+  private def mergedComputedOf(mappings: ListMap[String, Value[_]]): Map[String, Seq[String]] =
+    mergedEntryOf(mappings).flatMap(_.get(MergedComputedKey)) match {
+      case Some(ObjectValue(paths)) =>
+        paths.iterator.collect { case (path, ObjectValue(texts)) => path -> texts.keys.toSeq }.toMap
+      case _ => Map.empty
+    }
+
+  /** The default pipelines of the members of a merged table, parsed from the table's `mappings`. */
+  private def mergedPipelinesOf(mappings: ListMap[String, Value[_]]): Seq[String] =
+    mergedEntryOf(mappings).flatMap(_.get(MergedPipelinesKey)) match {
+      case Some(ObjectValue(names)) => names.keys.toSeq
+      case _                        => Nil
+    }
+
   /** `mappings` without the [[MergedKey]] entry of their `_meta`: what a table WRITES (its index
     * mapping, its DDL). The same `mappings` when they carry none.
     */
@@ -1124,16 +1396,23 @@ package object schema {
     }
 
   /** `table` (a merged one, [[mergedSchema]]) carrying its members' [[MergedKey]] entry: `window`,
-    * `mixed` and `texts`, each only when it holds something; `table` itself when none does.
+    * `mixed`, `texts`, `computed` and `pipelines`, each only when it holds something; `table`
+    * itself when none does.
     */
   private def withMergedEntry(
     table: Table,
     window: Option[Int],
     mixed: Seq[(String, Set[String])],
-    texts: Seq[(String, Option[AnalyzedText])]
+    texts: Seq[(String, Option[AnalyzedText])],
+    computed: Seq[(String, Seq[String])],
+    pipelines: Seq[String]
   ): Table =
-    if (window.isEmpty && mixed.isEmpty && texts.isEmpty) table
+    if (window.isEmpty && mixed.isEmpty && texts.isEmpty && computed.isEmpty && pipelines.isEmpty)
+      table
     else {
+      // a set of names, as an object: no `StringValues` (see `MergedTypesSeparator`)
+      def named(names: Seq[String]): Value[_] =
+        ObjectValue(listMapOf[String, Value[_]](names.iterator.map(_ -> BooleanValue(true))))
       // each path's types as one string (`MergedTypesSeparator`), the paths in one pass
       val paths: ListMap[String, Value[_]] =
         listMapOf[String, Value[_]](mixed.iterator.map { case (path, types) =>
@@ -1151,7 +1430,17 @@ package object schema {
                  path -> AnalyzedText.written(text)
                })
              ): Value[_])
-           ))
+           )) ++
+        (if (computed.isEmpty) Nil
+         else
+           List(
+             MergedComputedKey -> (ObjectValue(
+               listMapOf[String, Value[_]](computed.iterator.map { case (path, scripts) =>
+                 path -> named(scripts)
+               })
+             ): Value[_])
+           )) ++
+        (if (pipelines.isEmpty) Nil else List(MergedPipelinesKey -> named(pipelines)))
       val meta: ListMap[String, Value[_]] = table.mappings.get("_meta") match {
         case Some(ObjectValue(value)) => value
         case _                        => ListMap.empty
@@ -1258,6 +1547,28 @@ package object schema {
         )
       }
     }
+    // the computed columns the members do not compute alike, which an UPDATE through the merged name
+    // cannot compute again: one pipeline runs on the rows of every member
+    val apart = scala.collection.mutable.LinkedHashMap.empty[String, Seq[String]]
+    var computing = false
+    lazy val pipelines = members.map(_._2.defaultPipelineName)
+    // every member computes the column by one expression, over operands it maps alike. One Painless
+    // in all of them says it at no cost; the operands are compared only where the texts differ, as
+    // between two versions of elasticsql
+    def computedAlike(mapped: Seq[Column]): Boolean = {
+      val scripts = mapped.flatMap(_.script)
+      val first = scripts.head
+      def sameOperands: Boolean =
+        mapped.forall(sameMapping(mapped.head, _)) &&
+        scriptReads(mapped.head).exists(_.forall { read =>
+          val operands = members.map(_._2.find(read))
+          operands.forall(o => o.isDefined && sameMapping(operands.head.get, o.get))
+        })
+      scripts.size == members.size &&
+      pipelines.forall(_.isDefined == pipelines.head.isDefined) &&
+      scripts.forall(s => s.script == first.script && s.materialized == first.materialized) &&
+      (scripts.forall(_.source == first.source) || sameOperands)
+    }
     def merge(perMember: Seq[List[Column]], parent: String): List[Column] = {
       // each member's columns by name, built once: a lookup per field and member is linear in the
       // pattern's width (a `find` per field and member was quadratic: 2 s for 200 indices of 2,000
@@ -1295,6 +1606,11 @@ package object schema {
               else None
             if (merged.analyzedText != text) texts.put(path, text)
           }
+          if (mapped.exists(_.script.exists(!_.materialized))) {
+            computing = true
+            if (!computedAlike(mapped))
+              apart.put(path, mapped.flatMap(_.script).map(_.script).distinct)
+          }
           merged
         }
         .toList
@@ -1315,7 +1631,9 @@ package object schema {
         Table(name, columns = columns.sortBy(_.name)).update(),
         window,
         mixed.toSeq,
-        texts.toSeq
+        texts.toSeq,
+        apart.toSeq,
+        if (computing) pipelines.flatten.distinct else Nil
       ),
       disagreements
     )
@@ -1637,6 +1955,79 @@ package object schema {
       * asserted together rather than each on its own.
       */
     private val Assignment = """(?s).*(?:^|;|\})\s*ctx\.([A-Za-z0-9_.]+)\s*=[^=].*""".r
+
+    /** The Painless `p` holds, when it is a script processor with a source of its own. */
+    def sourceOf(p: IngestProcessor): Option[String] =
+      if (p.processorType == IngestProcessorType.Script)
+        p.properties.get("source").collect { case source: String => source }
+      else None
+
+    /** The column `p` writes: the one its script assigns ([[of]]), else the one it names. */
+    def columnOf(p: IngestProcessor): String = sourceOf(p).flatMap(of).getOrElse(p.column)
+
+    /** `p` running `source`, every other key of it kept. */
+    def withSource(p: IngestProcessor, source: String): IngestProcessor =
+      p match {
+        case script: ScriptProcessor => script.copy(source = source)
+        case stored: VerbatimProcessor =>
+          val node = stored.node
+          node.path(IngestProcessorType.Script.name) match {
+            case script: ObjectNode => script.put("source", source)
+            case _                  => node
+          }
+          stored.copy(stored = node)
+        case other => other
+      }
+
+    /** The columns `source` names, `ctx.<path>`, without the method it calls on one. */
+    def pathsOf(source: String): Set[String] =
+      NamedPath
+        .findAllMatchIn(PainlessOperandForm.withoutLiterals(source).replace("?.", "."))
+        .map { m =>
+          val path = m.group(1)
+          if (m.group(2) == null) path else path.substring(0, math.max(path.lastIndexOf('.'), 0))
+        }
+        .filter(_.nonEmpty)
+        .toSet
+
+    private val NamedPath = """\bctx\.([A-Za-z0-9_.]+)(\s*\()?""".r
+
+    /** `p`, which writes `column`, leaving there the text Elasticsearch stores for a date instead
+      * of the date its script made, which no other ingest script can read: a day as it prints, a
+      * date and time by `strict_date_optional_time_nanos` (three decimals at least, nine at most),
+      * its offset when it has one. `p` itself when its script makes no date, or leaves that text
+      * already ([[storesText]]).
+      */
+    def storingText(p: IngestProcessor, column: String): IngestProcessor =
+      sourceOf(p) match {
+        case Some(source) if of(source).contains(column) =>
+          val code = PainlessOperandForm.withoutLiterals(source)
+          // `LocalDate` names `LocalDateTime` too
+          val makesDate = Seq("ZoneId", "ZonedDateTime", "LocalDate").exists(code.contains(_))
+          if (!makesDate || storesText(p, column)) p
+          else {
+            val body = source.trim
+            val end = if (body.endsWith(";") || body.endsWith("}")) " " else "; "
+            withSource(p, source + end + textOf(column))
+          }
+        case _ => p
+      }
+
+    /** Whether `p` leaves the text of the date it writes in `column` ([[storingText]]). */
+    def storesText(p: IngestProcessor, column: String): Boolean =
+      sourceOf(p).exists(_.trim.endsWith(textOf(column)))
+
+    /** The end [[storingText]] gives a script. */
+    private def textOf(column: String): String = {
+      val ref = reference(column)
+      def text(offset: String, nanos: String): String =
+        s"{ $ref = $ref.getNano() % 1000000 == 0 ? " +
+        s"""$ref.format(DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS$offset")) : """ +
+        s"$ref.format(DateTimeFormatter.$nanos); }"
+      s"if ($ref instanceof ZonedDateTime) ${text("XXX", "ISO_OFFSET_DATE_TIME")} " +
+      s"else if ($ref instanceof LocalDateTime) ${text("", "ISO_LOCAL_DATE_TIME")} " +
+      s"else if ($ref instanceof LocalDate) { $ref = $ref.toString(); }"
+    }
   }
 
   /** The PUBLISHED entry point to the ingest-script assembly, for a caller outside this package
@@ -2481,24 +2872,15 @@ package object schema {
       // the only consumer that needs it, and because both sides derive it the same way from the
       // same string, a source `of` misreads still yields the SAME key on both sides and so cannot
       // manufacture a difference.
-      def identity(p: IngestProcessor): String =
-        if (p.processorType == IngestProcessorType.Script)
-          p.properties
-            .get("source")
-            .collect { case source: String => source }
-            .flatMap(ScriptTarget.of)
-            .getOrElse(p.column)
-        else p.column
-
       def key(p: IngestProcessor) =
-        s"${p.pipelineType.name}-${p.processorType.name}-${identity(p)}"
+        s"${p.pipelineType.name}-${p.processorType.name}-${ScriptTarget.columnOf(p)}"
 
       /** 🔴 `Seq.toMap` DROPS the loser of a key collision, and the loser is a REAL processor: the
         * whole diff for it vanishes and the ALTER silently applies fewer changes than were asked
         * for (issue #382, F3, found by independent review).
         *
         * Two processors can share a key. A GENERATED script processor for column `c` sits beside a
-        * hand-authored `ALTER PIPELINE … ADD PROCESSOR SCRIPT(… ctx.c = 2)`, and `identity`
+        * hand-authored `ALTER PIPELINE … ADD PROCESSOR SCRIPT(… ctx.c = 2)`, and `columnOf`
         * recovers `c` from both -- correctly, since both really do assign that column. Issue #382
         * ENLARGED the population by widening the boundary set with `}`, so a foreign source whose
         * assignment follows a block now recovers an identity where it used to fall back to the
@@ -2621,15 +3003,17 @@ package object schema {
       }
     }
 
-    def merge(other: IngestPipeline): IngestPipeline = {
-      other.processors.foldLeft(this) { (current, processor) =>
-        current.copy(processors =
-          current.processors.filterNot(p =>
+    /** This pipeline followed by `other`, whose processors take the place of this one's of the same
+      * type and column. `other` is kept whole: two processors of it may write one column.
+      */
+    def merge(other: IngestPipeline): IngestPipeline =
+      copy(processors =
+        processors.filterNot(p =>
+          other.processors.exists(processor =>
             p.processorType == processor.processorType && p.column == processor.column
-          ) :+ processor
-        )
-      }
-    }
+          )
+        ) ++ other.processors
+      )
 
     def describe: Seq[ListMap[String, Any]] = processors.map(_.describe)
 
@@ -2709,7 +3093,11 @@ package object schema {
       val kept = before.copy(processors =
         leading.map(verbatim.processors) ++ before.processors ++ trailing.map(verbatim.processors)
       )
-      val previous = Seq(before, kept).map(_.copy(name = name)) :+ this
+      // an ALTER applied in place leaves the processors in their own order
+      val read = copy(processors = processors.zip(verbatim.processors).map { case (p, stored) =>
+        if (undeclared.exists(_ eq p)) stored else p
+      })
+      val previous = Seq(before, kept).map(_.copy(name = name)) ++ Seq(this, read)
       PipelineRewrite(diff(compared), written, positions.map(verbatim.processors), stored, previous)
     }
   }
@@ -2901,6 +3289,10 @@ package object schema {
     lineage: ListMap[String, Seq[(String, String)]] =
       ListMap.empty // ✅ Key = path ID, Value = chain
   ) extends DdlToken {
+
+    /** The column's name under its DIRECT parent's. Where the column is read or written in a
+      * document, its path is `MultiSearch.fullPath`.
+      */
     def path: String = struct.map(st => s"${st.name}.$name").getOrElse(name)
     private def level: Int = struct.map(_.level + 1).getOrElse(0)
 
@@ -2939,6 +3331,8 @@ package object schema {
       ) ++ script
         .map { sc =>
           ObjectValue(
+            // `column` is not the full path: nothing reads it, and another value would copy every
+            // stored table that holds a field three levels deep at its next ALTER (`MappingsRules`)
             ListMap(
               "sql"      -> StringValue(sc.script),
               "column"   -> StringValue(path),
@@ -3003,14 +3397,19 @@ package object schema {
 
     def update(struct: Option[Column] = None): Column = {
       val updated = this.copy(struct = struct)
+      val target = MultiSearch.fullPath(updated)
       // update script accordingly with new path (`retargeted`: a re-derived script keeps the
       // parse it was rendered from, which the ALTER's validation walks, story TF-1c, D-TF-40)
       val updated_script =
         script.map { sc =>
           sc.retargeted(
-            column = updated.path,
+            column = target,
             source =
-              sc.source.replace(ScriptTarget.reference(name), ScriptTarget.reference(updated.path))
+              // a script read back from Elasticsearch already writes the path: rewritten again, the
+              // columns it reads whose name begins with this one's would be renamed
+              if (struct.isDefined && ScriptTarget.of(sc.source).contains(name))
+                sc.source.replace(ScriptTarget.reference(name), ScriptTarget.reference(target))
+              else sc.source
           )
         }
       updated.copy(
@@ -3029,7 +3428,8 @@ package object schema {
       */
     def resolveScript(schema: Schema): Column =
       copy(
-        script = script.map(_.resolvedAgainst(schema, path, keepsWrittenText)),
+        script =
+          script.map(_.resolvedAgainst(schema, MultiSearch.fullPath(this), keepsWrittenText)),
         multiFields = multiFields.map(_.resolveScript(schema))
       )
 
@@ -3040,7 +3440,7 @@ package object schema {
       */
     private[schema] def rederiveStoredScripts(schema: Schema): Column =
       copy(
-        script = script.map(_.rederived(schema, path, keepsWrittenText)),
+        script = script.map(_.rederived(schema, MultiSearch.fullPath(this), keepsWrittenText)),
         multiFields = multiFields.map(_.rederiveStoredScripts(schema))
       )
 
@@ -3051,6 +3451,9 @@ package object schema {
     private[schema] def holdsStoredScript: Boolean =
       script.exists(s => s.expr.isEmpty && !s.materialized) ||
       multiFields.exists(_.holdsStoredScript)
+
+    /** This column, then its sub-fields at every depth, as declared. */
+    private[schema] def withFields: List[Column] = this :: multiFields.flatMap(_.withFields)
 
     /** Story TF-1c (A-10, A-11) -- whether a text written into this column is stored AS IT IS
       * WRITTEN. THE predicate (#292) of the assignment cast's condition
@@ -3116,19 +3519,32 @@ package object schema {
     ) ++ multiFields.flatMap(_.asMap(table))
 
     def processors: Seq[IngestProcessor] =
-      script.filterNot(_.materialized).map(st => st.copy(column = path)).toSeq ++
+      ownProcessors ++ multiFields.flatMap(_.processors)
+
+    /** The processors that give this column its value, its sub-fields' not included: its script,
+      * then its `DEFAULT`, for a value the script does not give.
+      */
+    private[schema] def ownProcessors: Seq[IngestProcessor] = {
+      val target = MultiSearch.fullPath(this)
+      val computed: Seq[IngestProcessor] =
+        script.filterNot(_.materialized).map(st => st.copy(column = target)).toSeq
+      computed ++ defaultAt(target).toSeq
+    }
+
+    /** The processor of this column's `DEFAULT`, writing it at `target`. */
+    private[schema] def defaultAt(target: String): Option[SetProcessor] =
       defaultValue.map { dv =>
         SetProcessor(
-          column = path,
+          column = target,
           value = dv,
           doIf = Some {
-            if (path.contains("."))
-              s"""ctx.${path.split("\\.").mkString("?.")} == null"""
+            if (target.contains("."))
+              s"""ctx.${target.split("\\.").mkString("?.")} == null"""
             else
-              s"""ctx.$path == null"""
+              s"""ctx.$target == null"""
           }
         )
-      }.toSeq ++ multiFields.flatMap(_.processors)
+      }
 
     /** SCHEMA-7 (D2, A-60) -- THE Elasticsearch type of this column, for every consumer that turns
       * it into an Elasticsearch-side decision (#292): the mapping it is written with ([[node]]),
@@ -4075,6 +4491,296 @@ package object schema {
         }
     }
 
+    /** The columns a script or a `DEFAULT` gives a value when a row is inserted, and what their
+      * scripts read of each other.
+      */
+    private lazy val written: Dependencies = new Dependencies(
+      columns
+        .flatMap(_.withFields)
+        .filter(c => c.defaultValue.isDefined || c.script.exists(!_.materialized))
+        .map(c => WrittenColumn(c, scriptReads(c).getOrElse(Nil)))
+    )
+
+    /** The columns a write can compute again ([[WrittenColumn.computed]]), and what their scripts
+      * read of each other. Read once per table: a loaded one is kept by the schema cache.
+      */
+    private lazy val computedColumns: Dependencies =
+      new Dependencies(columns.flatMap(_.withFields).flatMap(WrittenColumn.computed(_, this)))
+
+    /** Where `pipeline`, this table's, gives each column its value, by path: the position of its
+      * script, the one this table holds when others write the column too, or of the `set` of a
+      * column without one.
+      */
+    private def positionsIn(pipeline: IngestPipeline): Map[String, Int] = {
+      val writing = pipeline.processors.zipWithIndex.groupBy { case (p, _) =>
+        ScriptTarget.columnOf(p)
+      }
+      written.columns.flatMap { c =>
+        val found = writing.getOrElse(c.path, Nil)
+        val position = c.column.script.filterNot(_.materialized) match {
+          case Some(own) =>
+            val scripts = found.flatMap { case (p, i) => ScriptTarget.sourceOf(p).map(_ -> i) }
+            scripts
+              // a date's script may leave its text after the script this table holds
+              .find { case (source, _) => source.trim.startsWith(own.source.trim) }
+              .orElse(scripts.headOption)
+              .map(_._2)
+          case None =>
+            found.collectFirst {
+              case (p, i) if p.processorType == IngestProcessorType.Set => i
+            }
+        }
+        position.map(c.path -> _)
+      }.toMap
+    }
+
+    /** The computed columns the indices of a merged table do not compute alike ([[mergedSchema]]),
+      * with the columns their scripts read: no write through the merged name computes them again.
+      */
+    private lazy val computedApart: List[WrittenColumn] =
+      mergedComputedOf(mappings).toList.flatMap { case (path, texts) =>
+        find(path).map(
+          WrittenColumn(
+            _,
+            texts.flatMap(Parser.parseScriptExpression).flatMap(ScriptReferences.of).map(_._1.path)
+          )
+        )
+      }
+
+    /** THE computed columns whose value changes when a write gives the columns `written` new values
+      * in a stored row, in the order they are to be computed: those that read one of them, directly
+      * or through another computed column. Each one's script is the one that writes it at its path.
+      * Every write that changes a part of a row asks it ([[recomputing]]).
+      *
+      *   - A column that reads itself (`SCRIPT AS (LOWER(email))` on `email`) is computed when, and
+      *     only when, the write gives it a value: from that value, as an INSERT does. Its stored
+      *     value is a result, not an operand.
+      *   - Any other computed column the write names keeps the value given, and the columns that
+      *     read it read that value (an UPDATE); with `keepsGiven` false it is computed again, over
+      *     the value given, as an INSERT does (an upsert).
+      *   - A column that reads the clock alone follows no column: it keeps the time of the
+      *     insertion, unless the write gives the whole object that holds it.
+      *   - One the indices of an alias or a pattern do not compute alike is never answered.
+      *
+      * It says WHICH columns to compute. What computes them is [[recomputing]] 's: the processors
+      * of the live pipeline, a date left as the text the next script reads. The scripts answered
+      * here hold neither.
+      *
+      * @param written
+      *   the paths the write gives a value, a sub-field's dotted (`address.city`): the LEAVES it
+      *   writes, when it merges an object into the stored one. An object's own path says that the
+      *   write replaces it whole, and a field of it that reads itself is then computed again, over
+      *   its stored result if the write does not give it
+      * @param keepsGiven
+      *   whether a computed column the write names keeps the value given
+      * @param computes
+      *   whether the write can compute the column; the columns that read one it cannot are not
+      *   changed by it
+      */
+    private[elastic] def computedFrom(
+      written: Iterable[String],
+      keepsGiven: Boolean = true,
+      computes: Column => Boolean = _ => true
+    ): Seq[Column] =
+      changedBy(written.toSet, keepsGiven, computedColumns)(computes)
+
+    /** [[computedFrom]], the columns computed in the order `order` sets. */
+    private def changedBy(
+      named: Set[String],
+      keepsGiven: Boolean,
+      order: Dependencies
+    )(computes: Column => Boolean): Seq[Column] = {
+      val apart = computedApart.map(_.path).toSet
+      order.recomputable
+        .foldLeft((named, Vector.empty[Column])) { case ((changed, columns), next) =>
+          if (isDue(next, named, changed, keepsGiven) && !apart(next.path) && computes(next.column))
+            (changed + next.path, columns :+ next.column)
+          else (changed, columns)
+        }
+        ._2
+    }
+
+    /** Whether a write that gives the columns `named` a value, and so changes the columns
+      * `changed`, has `column` computed again ([[computedFrom]]).
+      */
+    private def isDue(
+      column: WrittenColumn,
+      named: Set[String],
+      changed: Set[String],
+      keepsGiven: Boolean
+    ): Boolean =
+      if (column.readsItself) named(column.path) || holders(column.path).exists(named)
+      else if (named(column.path)) !keepsGiven
+      else changed.exists(column.follows)
+
+    /** The pipelines to read for a write that gives the columns `written` new values
+      * ([[recomputing]]): none when it changes no computed column. Two columns that read each other
+      * here may not do so in the order of the pipeline ([[Dependencies]]).
+      */
+    private[elastic] def pipelinesFor(written: Iterable[String]): Seq[String] = {
+      val named = written.toSet
+      def changed = computedFrom(named).nonEmpty ||
+        computedColumns.circular.exists(isDue(_, named, named, keepsGiven = true))
+      if (changed) insertPipelines else Nil
+    }
+
+    /** The pipelines the rows of this table are inserted through: its own, or each of those of the
+      * indices merged into it ([[mergedSchema]]).
+      */
+    private[elastic] def insertPipelines: Seq[String] =
+      mergedPipelinesOf(mappings) match {
+        case Nil    => defaultPipelineName.toSeq
+        case merged => merged
+      }
+
+    /** Where versions before 0.27.0 may have written `column`, a field of a `STRUCT`, instead of
+      * its path: at its last two names, and where [[displacedSource]] sends it. Never the path of
+      * another column.
+      */
+    private def formerPlaces(column: Column): List[String] =
+      if (column.struct.isEmpty) Nil
+      else {
+        val path = MultiSearch.fullPath(column)
+        val moved = ScriptTarget.pathsOf(displacedSource(column, ScriptTarget.reference(path)))
+        (column.path :: moved.toList).distinct.filter(at => at != path && find(at).isEmpty)
+      }
+
+    /** The processors `live`, a pipeline's by the column they write, holds for `column`: the
+      * scripts that compute it and the `set` of its `DEFAULT`, as Elasticsearch returned them,
+      * whatever was changed in them. `Nil` when no script of it computes the column. A script an
+      * earlier version displaced ([[misplaced]]) runs the source of `column`, which is in its
+      * place.
+      */
+    private def computing(
+      column: Column,
+      live: Map[String, Seq[IngestProcessor]]
+    ): Seq[IngestProcessor] =
+      column.script.toSeq.flatMap { computed =>
+        val path = MultiSearch.fullPath(column)
+        def placed(p: IngestProcessor): IngestProcessor =
+          if (misplaced(column, p, computed.source)) ScriptTarget.withSource(p, computed.source)
+          else p
+        // those that write it at its path, else where an earlier version did
+        val scripts = (path :: formerPlaces(column))
+          .map(at => live.getOrElse(at, Nil).filter(p => ScriptTarget.sourceOf(p).isDefined))
+          .find(_.nonEmpty)
+          .getOrElse(Nil)
+        if (scripts.isEmpty) Nil
+        else if (scripts.exists(ScriptTarget.columnOf(_) == path)) live(path).map(placed)
+        else {
+          // no `if`: the processors elasticsql writes for an UPDATE are sent without theirs
+          val default: Seq[IngestProcessor] = column.defaultValue.toSeq.map { value =>
+            SetProcessor(
+              pipelineType = IngestPipelineType.Custom,
+              column = path,
+              value = value,
+              doOverride = Some(false)
+            )
+          }
+          scripts.map(placed) ++ default
+        }
+      }
+
+    /** `assigned`, the processors that give a stored row the values of a write, followed by those
+      * that compute again the computed columns it changes ([[computedFrom]]), and the columns left
+      * as they are, each with the reason.
+      *
+      * The processors are the ones an INSERT runs, read from its pipeline and not from this table,
+      * which a cache may hold since before they were changed. Each old value is removed first: a
+      * script that fails is ignored, and the column is then absent, not stale. But that of a column
+      * that reads itself, which is the value given.
+      *
+      * For a row that is stored. One that a write adds is an INSERT's, for the whole pipeline of
+      * the table: these processors give no `DEFAULT` to a column the write leaves out, nor the time
+      * of the insertion, nor the `_id`.
+      *
+      * @param assigned
+      *   one processor at least per path given, a leaf where an object is merged ([[computedFrom]])
+      * @param live
+      *   the [[insertPipelines]], as Elasticsearch returned them
+      * @param keepsGiven
+      *   whether a computed column the write names keeps the value given (an UPDATE), or is
+      *   computed over it (an upsert, [[computedFrom]])
+      */
+    private[elastic] def recomputing(
+      assigned: Seq[IngestProcessor],
+      live: Seq[IngestPipeline],
+      keepsGiven: Boolean = true
+    ): (Seq[IngestProcessor], Seq[String]) = {
+      val named = assigned.map(_.column).toSet
+      // the order of a pipeline says what a column that reads itself gives its readers
+      val orders = live.map(p => computedColumns.storedAt(positionsIn(p)))
+      val order = orders.headOption.getOrElse(computedColumns)
+      val columnsOf = changedBy(named, keepsGiven, order) _
+      val due = columnsOf(_ => true)
+      // by path, what each pipeline runs for the columns that are due
+      val running: Map[String, Seq[Seq[IngestProcessor]]] =
+        if (due.isEmpty) Map.empty
+        else {
+          val byColumn = live.map(
+            _.processors
+              .filter(p =>
+                p.processorType == IngestProcessorType.Script ||
+                p.processorType == IngestProcessorType.Set
+              )
+              // the typed model knows the column of a script by its description too
+              .groupBy(p =>
+                ScriptTarget.columnOf(
+                  scala.util.Try(IngestProcessor(p.pipelineType, p.node)).getOrElse(p)
+                )
+              )
+          )
+          due.map(c => MultiSearch.fullPath(c) -> byColumn.map(computing(c, _))).toMap
+        }
+      def what(p: IngestProcessor): Map[String, Any] = p.properties - "description"
+      def alike(path: String): Boolean = running(path) match {
+        case first +: others =>
+          first.nonEmpty && others.forall(_.map(what) == first.map(what)) &&
+            orders.map(_.givenTo(path)).distinct.size == 1
+        case _ => false
+      }
+      val columns = columnsOf(c => alike(MultiSearch.fullPath(c)))
+      val changed = named ++ columns.map(MultiSearch.fullPath)
+      val left =
+        due.map(MultiSearch.fullPath).filterNot(alike).map { path =>
+          val reason =
+            if (running(path).isEmpty) s"no ingest pipeline of '$name' can be read"
+            else if (running(path).forall(_.isEmpty)) s"no ingest script of '$name' computes it"
+            else apartReason
+          s"'$path' ($reason)"
+        } ++ order.circular.filter(isDue(_, named, changed, keepsGiven)).map { c =>
+          val others = order.circleOf(c.path).map(path => s"'$path'").mkString(", ")
+          s"'${c.path}' (it and $others read each other)"
+        } ++ computedApart
+          .filter(isDue(_, named, changed, keepsGiven))
+          .map(c => s"'${c.path}' ($apartReason)")
+      if (columns.isEmpty) (assigned, left)
+      else {
+        val steps = assigned.map(p => WriteStep(p.column, Nil, Seq(p))) ++ columns.map { c =>
+          val column = WrittenColumn(c, scriptReads(c).getOrElse(Nil))
+          val old =
+            if (column.readsItself) Nil
+            else
+              Seq(
+                RemoveProcessor(
+                  pipelineType = IngestPipelineType.Custom,
+                  column = column.path,
+                  ignoreMissing = Some(true)
+                )
+              )
+          WriteStep(column.path, column.reads, old ++ running(column.path).head)
+        }
+        (datesAsStored(steps, isDate), left)
+      }
+    }
+
+    private def apartReason: String =
+      s"the indices of '$name' do not compute it alike: update each of them by its own name"
+
+    /** Whether an ingest script parses the column at `path` into a date. */
+    private def isDate(path: String): Boolean =
+      find(path).exists(c => SQLTypeUtils.parsesInProcessor(c.dataType))
+
     def sql: String = {
       // TF-2d (D6) -- a merged table's members' entry never leaves the process
       val mappings = withoutMergedKey(this.mappings)
@@ -4118,10 +4824,190 @@ package object schema {
       s"CREATE OR REPLACE TABLE $name (\n\t$cols$pkStr\n)${partitionBy.map(p => s"\n$p").getOrElse("")}$opts"
     }
 
-    def tableProcessors: Seq[IngestProcessor] =
-      columns.flatMap(_.processors) ++ partitionBy
+    /** The processors of the columns in the order `order` sets: each column after those its script
+      * reads, whatever the order they are declared in, and a date another script reads left as the
+      * text it is stored as.
+      *
+      *   - The columns are declared, described and mapped in their own order all the same, and a
+      *     table that needs neither keeps its pipeline.
+      *   - A REGULAR table only: a script of a materialized view reads the column of that name of
+      *     the view's SOURCE, which the view's own column would replace.
+      */
+    private def columnProcessorsIn(order: Dependencies): Seq[IngestProcessor] =
+      if (!isRegular || !columns.exists(_.withFields.exists(_.script.exists(!_.materialized))))
+        columns.flatMap(_.processors)
+      else
+        datesAsStored(
+          order.inOrder.map(c => WriteStep(c.path, c.reads, c.column.ownProcessors)),
+          storesText
+        )
+
+    /** Whether the script of the date at `path` leaves its text in the pipeline of this table.
+      * Never where the date says the place of a row, its `_id` or the index of its partition: the
+      * processor that reads it there takes another spelling.
+      */
+    private def storesText(path: String): Boolean =
+      isDate(path) && !primaryKey.contains(path) && !partitionBy.exists(_.column == path)
+
+    private def tableProcessorsIn(order: Dependencies): Seq[IngestProcessor] =
+      columnProcessorsIn(order) ++ partitionBy
         .map(_.processor(this))
         .toSeq ++ primaryKeyProcessors
+
+    def tableProcessors: Seq[IngestProcessor] = tableProcessorsIn(written)
+
+    /** What an ALTER TABLE that makes this table of `before` writes in place of `live`, a pipeline
+      * of `before`.
+      *
+      *   - One that copies the rows writes the whole pipeline, and the rows go through it: each
+      *     takes the `_id` it gives. So are corrected the pipelines of versions before 0.27.0,
+      *     which computed a column before one it reads, left a date the next script cannot read, or
+      *     wrote a field of a `STRUCT` at another place.
+      *   - One applied in place changes what it says and nothing else ([[inPlace]]).
+      *
+      * @param stored
+      *   the JSON `live` was read from ([[IngestPipeline.rewrite]])
+      * @param copied
+      *   whether the ALTER copies the rows
+      */
+    private[elastic] def rewriting(
+      before: Table,
+      live: IngestPipeline,
+      stored: String,
+      copied: Boolean
+    ): PipelineRewrite =
+      if (live.pipelineType != IngestPipelineType.Default)
+        live.rewrite(
+          before.declaredPipeline(live.pipelineType),
+          declaredPipeline(live.pipelineType),
+          stored
+        )
+      else {
+        val order = written.storedAt(positionsIn(live))
+        val declared = defaultPipelineIn(order)
+        val own = live.rewrite(before.defaultPipeline, declared, stored)
+        val former = before.formerIn(live)
+        val rewrite =
+          if (former.isEmpty) own
+          else {
+            val owned = before.defaultPipeline.processors ++ former
+            val replacing =
+              live.rewrite(before.defaultPipeline.copy(processors = owned), declared, stored)
+            // what an earlier version wrote with those processors, as ones it did not declare
+            replacing.copy(previous = replacing.previous ++ own.previous)
+          }
+        if (!copied) before.inPlace(this, live, rewrite)
+        else if (rewrite.diff.isEmpty && early(rewrite.written, order).isEmpty) {
+          // a diff compares the processors, not their order: they take each other's places, and one
+          // the table does not declare keeps its own, before the `_id` if it was
+          val stored =
+            IngestPipeline.verbatim(live.name, rewrite.stored, live.pipelineType).processors
+          val places = stored.indices.filterNot(i => rewrite.undeclared.contains(stored(i)))
+          rewrite.copy(
+            diff = early(live, order).map(p => ProcessorChanged(p, p, ProcessorDiff(None, Nil))),
+            written =
+              if (places.size != declared.processors.size) rewrite.written
+              else
+                rewrite.written.copy(processors = places.zip(declared.processors).foldLeft(stored) {
+                  case (processors, (i, p)) =>
+                    processors.updated(i, p)
+                })
+          )
+        } else rewrite
+      }
+
+    /** `rewrite`, of `live`, the default pipeline of this table, for an ALTER TABLE that makes
+      * `altered` of it and copies no row: `live` in its order, as Elasticsearch returned it, but
+      * for the columns the statement gives another script or `DEFAULT`, or none, and the scripts
+      * derived again from the same SQL. What it adds runs after the other columns, and before the
+      * partition and the `_id`.
+      *
+      * What an earlier version wrote wrong stays so: corrected, it might give a column of the key
+      * another value, and a row written again would be stored a second time, beside the first.
+      */
+    private def inPlace(
+      altered: Table,
+      live: IngestPipeline,
+      rewrite: PipelineRewrite
+    ): PipelineRewrite = {
+      def isOf(p: IngestProcessor)(q: IngestProcessor): Boolean =
+        p.processorType == q.processorType && ScriptTarget.columnOf(p) == ScriptTarget.columnOf(q)
+      def ofColumns(t: Table): IngestPipeline =
+        t.defaultPipeline.copy(processors = t.columns.flatMap(_.processors))
+      def declared(t: Table, p: IngestProcessor) =
+        t.find(p.column).map(c => (c.script.map(_.script), c.defaultValue))
+      val asked = ofColumns(this)
+        .diff(ofColumns(altered))
+        .filter { change =>
+          val p = change.processor
+          declared(this, p) != declared(altered, p) || (change match {
+            case ProcessorChanged(from, to, _) =>
+              !find(to.column).exists(c => ScriptTarget.sourceOf(to).exists(misplaced(c, from, _)))
+            case _ => false
+          })
+        }
+        .sortBy(change => altered.defaultPipeline.processors.indexWhere(isOf(change.processor)))
+      val stored = IngestPipeline.verbatim(live.name, rewrite.stored, live.pipelineType).processors
+      def owned(p: IngestProcessor): Boolean = !rewrite.undeclared.contains(p)
+      // the typed processor where it says all that is stored: the description names it
+      val running = live.processors.zip(stored).map { case (p, q) =>
+        if (owned(q) && p.node == q.node) p else q
+      }
+      val result = asked.foldLeft(running) { (processors, change) =>
+        val p = change.processor
+        (change, processors.indexWhere(q => owned(q) && isOf(p)(q))) match {
+          case (ProcessorAdded(_), -1) =>
+            val end = processors.indexWhere(q =>
+              q.processorType == IngestProcessorType.DateIndexName ||
+              ScriptTarget.columnOf(q) == "_id"
+            )
+            processors.patch(if (end < 0) processors.size else end, Seq(p), 0)
+          case (_, -1)                  => processors
+          case (ProcessorRemoved(_), i) => processors.patch(i, Nil, 1)
+          // a date left as a text stays so, and no other is
+          case (_, i) if ScriptTarget.storesText(processors(i), p.column) =>
+            processors.updated(i, ScriptTarget.storingText(p, p.column))
+          case (_, i) => processors.updated(i, p)
+        }
+      }
+      rewrite.copy(
+        diff = if (result.map(_.node) == stored.map(_.node)) Nil else asked,
+        written = rewrite.written.copy(processors = result)
+      )
+    }
+
+    /** The processors of `live`, the pipeline of this table, that an earlier version wrote for a
+      * field of a `STRUCT` and that this table, as it was loaded, does not declare: those at one of
+      * the [[formerPlaces]], and the script at the path of a field whose own, displaced since, is
+      * the one recorded.
+      */
+    private def formerIn(live: IngestPipeline): Seq[IngestProcessor] = {
+      val fields = columns.flatMap(_.withFields).filter(_.struct.isDefined)
+      val computed = fields.filter(_.script.exists(!_.materialized))
+      val scripts =
+        computed.flatMap(c => MultiSearch.fullPath(c) :: formerPlaces(c)).toSet --
+        computed.flatMap(_.script).flatMap(s => ScriptTarget.of(s.source))
+      val defaults =
+        fields.filter(c => c.defaultValue.isDefined && formerPlaces(c).contains(c.path)).map(_.path)
+      live.processors.filter { p =>
+        if (ScriptTarget.sourceOf(p).isDefined) scripts(ScriptTarget.columnOf(p))
+        else p.processorType == IngestProcessorType.Set && defaults.contains(p.column)
+      }
+    }
+
+    /** The processors of `pipeline`, the default one of this table, that compute a column before
+      * one that comes first in `order`.
+      */
+    private def early(pipeline: IngestPipeline, order: Dependencies): List[IngestProcessor] =
+      if (!isRegular) Nil
+      else {
+        val at = positionsIn(pipeline)
+        for {
+          column <- order.columns
+          i      <- at.get(column.path).toList
+          if order.before(column.path).exists(p => at.get(p).exists(_ > i))
+        } yield pipeline.processors(i)
+      }
 
     /** TF-2c (D10, A-15) -- the NULL-aware `_id` processor of [[primaryKey]] this table carries in
       * `processors` (`PrimaryKeyProcessor.nullAware`): a view's, passed by the extension or read
@@ -4661,7 +5547,12 @@ package object schema {
       * 'keyword'`) is copied as it is (SCHEMA-7). The sub-fields' `struct` links are re-derived by
       * the `update()` that ends [[mergeWithSearch]].
       */
-    private def copiedColumn(c: Column): Column = {
+    private def copiedColumn(column: Column): Column = {
+      // a script an earlier version displaced would be as wrong in the copy
+      val placed = column.script.map(s => placedScript(column, s, this).getOrElse(s))
+      val c =
+        if (placed.map(_.source) == column.script.map(_.source)) column
+        else column.copy(script = placed)
       val fields = c.multiFields.map(copiedColumn)
       if (c.listOverObject) c.copy(options = c.options - "type", multiFields = fields)
       else if (fields.corresponds(c.multiFields)(_ eq _)) c
@@ -4806,12 +5697,16 @@ package object schema {
       )
     }
 
-    lazy val defaultPipeline: IngestPipeline = {
-      val processorsFromColumns = tableProcessors.map(p => p.column -> p).toMap
+    lazy val defaultPipeline: IngestPipeline = defaultPipelineIn(written)
+
+    /** [[defaultPipeline]], its columns computed in the order `order` sets. */
+    private def defaultPipelineIn(order: Dependencies): IngestPipeline = {
+      val own = tableProcessorsIn(order)
+      val processorsFromColumns = own.map(p => p.column -> p).toMap
       IngestPipeline(
         name = defaultPipelineName.getOrElse(s"${name}_ddl_default_pipeline"),
         pipelineType = IngestPipelineType.Default,
-        processors = tableProcessors ++ processors
+        processors = own ++ processors
           .filter(p => p.pipelineType == IngestPipelineType.Default)
           .filterNot(p => processorsFromColumns.contains(p.column))
       )

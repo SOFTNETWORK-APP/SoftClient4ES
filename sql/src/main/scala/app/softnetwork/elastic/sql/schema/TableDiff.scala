@@ -228,8 +228,9 @@ case class ProcessorChanged(
   *   processors (`on_failure`, `version`, `_meta`, `description`)
   * @param previous
   *   what elasticsql may last have written as this pipeline: the previous declaration, the same
-  *   with the kept processors in place, and the pipeline as read. A stored `description` equal to
-  *   the one elasticsql renders for one of them is elasticsql's own, and is rewritten
+  *   with the kept processors in place, and the pipeline as read, its undeclared processors typed
+  *   or as stored. A stored `description` equal to the one elasticsql renders for one of them is
+  *   elasticsql's own, and is rewritten
   */
 final case class PipelineRewrite(
   diff: List[PipelineDiff],
@@ -237,7 +238,14 @@ final case class PipelineRewrite(
   undeclared: Seq[IngestProcessor],
   stored: String,
   previous: Seq[IngestPipeline]
-)
+) {
+
+  /** [[written]] without the processors the table does not declare: what the rows are copied
+    * through, for the live pipeline has run the others on them.
+    */
+  def declared: IngestPipeline =
+    written.copy(processors = written.processors.filterNot(undeclared.contains))
+}
 
 case class TableDiff(
   columns: List[ColumnDiff],

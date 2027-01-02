@@ -877,6 +877,9 @@ class TableExecutor(
           case Right(_) => // ok
         }
 
+        // compute diff
+        var diff = schema.diff(updatedTable)
+
         // load default pipeline diff if needed
         val defaultPipelineRewrite: Option[PipelineRewrite] =
           loadTablePipelineDiff(
@@ -884,7 +887,8 @@ class TableExecutor(
             updatedTable,
             IngestPipelineType.Default,
             updatedTable.defaultPipelineName,
-            schema.defaultPipelineName
+            schema.defaultPipelineName,
+            copied = diff.requiresReindex
           ) match {
             case ElasticSuccess(result) =>
               result
@@ -899,16 +903,14 @@ class TableExecutor(
             updatedTable,
             IngestPipelineType.Final,
             updatedTable.finalPipelineName,
-            schema.finalPipelineName
+            schema.finalPipelineName,
+            copied = diff.requiresReindex
           ) match {
             case ElasticSuccess(result) =>
               result
             case ElasticFailure(elasticError) =>
               return Future.successful(ElasticFailure(elasticError))
           }
-
-        // compute diff
-        var diff = schema.diff(updatedTable)
 
         // handle pipeline diffs
         defaultPipelineRewrite.map(_.diff) match {
@@ -2300,13 +2302,16 @@ class TableExecutor(
     *   the table as loaded, before the statement: it decides which live processors the table owns
     * @param after
     *   the table the statement makes
+    * @param copied
+    *   whether the statement copies the rows: see `Table.rewriting`
     */
   private def loadTablePipelineDiff(
     before: Table,
     after: Table,
     pipelineType: IngestPipelineType,
     updatedPipelineName: Option[String],
-    existingPipelineName: Option[String]
+    existingPipelineName: Option[String],
+    copied: Boolean
   ): ElasticResult[Option[PipelineRewrite]] = {
     val table = after
     updatedPipelineName match {
@@ -2336,11 +2341,7 @@ class TableExecutor(
             // the table did not declare (added with ALTER PIPELINE, through the Elasticsearch API,
             // or the whole of a pipeline set outside elasticsql) diffed as removed and the ALTER
             // deleted it. `rewrite` keeps them: see `IngestPipeline.rewrite`.
-            val rewrite = pipeline.rewrite(
-              before.declaredPipeline(pipelineType),
-              after.declaredPipeline(pipelineType),
-              json
-            )
+            val rewrite = after.rewriting(before, pipeline, json, copied)
             if (rewrite.undeclared.nonEmpty)
               logger.info(
                 s"Keeping ${rewrite.undeclared.size} processor(s) of the " +
@@ -2395,12 +2396,12 @@ class TableExecutor(
     finalPipelineRewrite: Option[PipelineRewrite]
   ): Either[ElasticError, Boolean] = {
 
-    val mappingUpdate =
+    def mappingUpdate =
       if (diff.mappings.nonEmpty || diff.columns.nonEmpty)
         api.setMapping(indexName, updated.indexMappings)
       else ElasticSuccess(true)
 
-    val settingsUpdate =
+    def settingsUpdate =
       if (diff.settings.nonEmpty)
         api.updateSettings(
           indexName,
@@ -2419,12 +2420,12 @@ class TableExecutor(
         )
       else ElasticSuccess(true)
 
-    val aliasUpdate =
+    def aliasUpdate =
       if (diff.aliases.nonEmpty)
         api.setAliases(indexName, updated.indexAliases)
       else ElasticSuccess(true)
 
-    val defaultPipelineCreateOrUpdate =
+    def defaultPipelineCreateOrUpdate =
       if (diff.defaultPipeline.nonEmpty) {
         updated.defaultPipelineName match {
           case Some(pipelineName) =>
@@ -2443,7 +2444,7 @@ class TableExecutor(
         }
       } else ElasticSuccess(true)
 
-    val finalPipelineCreateOrUpdate =
+    def finalPipelineCreateOrUpdate =
       if (diff.finalPipeline.nonEmpty) {
         updated.finalPipelineName match {
           case Some(pipelineName) =>
@@ -2460,12 +2461,15 @@ class TableExecutor(
         }
       } else ElasticSuccess(true)
 
+    // The pipelines first, and nothing after a failure: the mapping records the scripts of the
+    // table, so once it is written the same statement, run again, would find nothing left to change
+    // and the pipeline would keep the old ones.
     for {
+      _    <- defaultPipelineCreateOrUpdate.toEither
+      _    <- finalPipelineCreateOrUpdate.toEither
       _    <- mappingUpdate.toEither
       _    <- settingsUpdate.toEither
-      _    <- aliasUpdate.toEither
-      _    <- defaultPipelineCreateOrUpdate.toEither
-      last <- finalPipelineCreateOrUpdate.toEither
+      last <- aliasUpdate.toEither
     } yield last
   }
 
@@ -2513,7 +2517,11 @@ class TableExecutor(
         indexName,
         tmpIndex,
         oldSchema.defaultPipeline,
-        newSchema.defaultPipeline,
+        // the very processors the index is left with, which give the rows to come their `_id` too
+        defaultPipelineRewrite
+          .map(_.declared)
+          .filter(_.name == newSchema.defaultPipeline.name)
+          .getOrElse(newSchema.defaultPipeline),
         diff,
         defaultPipelineRewrite
       )
